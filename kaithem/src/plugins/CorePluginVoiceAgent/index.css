@@ -1,0 +1,247 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Voice Agent layout, on top of the global barrel.css theme.
+ *
+ * Deliberately small: barrel.css already provides the colours, fonts, form
+ * controls, .card, .flex-row/.flex-col and width helpers. Only the pieces
+ * barrel.css has no concept of -- the full-height shell, the live log, and
+ * the keyword rows -- are defined here. */
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--main-font);
+}
+
+voice-agent {
+  display: block;
+  height: 100%;
+}
+
+.va-shell {
+  height: 100dvh;
+}
+
+.va-main {
+  flex: 1 1 auto;
+  gap: var(--gap);
+  padding: var(--gap);
+  overflow-y: auto;
+}
+
+/* -- Header ---------------------------------------------------------- */
+
+.va-header {
+  align-items: center;
+  gap: var(--gap);
+  padding: var(--gap);
+  border-bottom: var(--border);
+  background: var(--box-bg);
+}
+
+.va-title {
+  margin: 0;
+  font-size: 1.1rem;
+}
+
+.va-subtitle {
+  margin: 0.15rem 0 0;
+  font-size: 0.8rem;
+  opacity: 0.7;
+}
+
+.va-pill {
+  flex: 0 0 auto;
+  padding: 0.15rem 0.55rem;
+  border: var(--border);
+  border-radius: 999px;
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+
+.va-pill-on {
+  color: var(--success-fg);
+}
+
+.va-pill-off {
+  opacity: 0.6;
+}
+
+.va-pill-active {
+  border-color: var(--accent-color);
+  color: var(--accent-color);
+}
+
+/* -- Buttons --------------------------------------------------------- */
+/* Plain <button> elements already inherit the full control look from
+ * barrel.css; only the accent variant used for the primary action is new. */
+
+.va-button-primary {
+  border-color: var(--accent-color);
+  color: var(--accent-color);
+}
+
+/* -- Sections -------------------------------------------------------- */
+
+.va-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+  padding: var(--gap);
+}
+
+.va-section h2 {
+  margin: 0;
+  font-size: 0.95rem;
+}
+
+.va-hint,
+.va-empty {
+  margin: 0;
+  font-size: 0.8rem;
+  opacity: 0.7;
+}
+
+.va-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.va-field label {
+  font-size: 0.82rem;
+  opacity: 0.8;
+}
+
+.va-banner {
+  padding: 0.4rem 0.6rem;
+  border-radius: var(--control-border-radius);
+}
+
+.va-banner.va-error {
+  background: color-mix(
+    in srgb,
+    var(--danger-color) 20%,
+    var(--box-bg)
+  );
+}
+
+.va-banner.va-notice {
+  background: color-mix(
+    in srgb,
+    var(--success-color) 20%,
+    var(--box-bg)
+  );
+}
+
+/* -- Keyword rows ---------------------------------------------------- */
+
+.va-keywords {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.va-keyword-row {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+
+.va-keyword-row input {
+  flex: 1 1 7rem;
+  min-width: 6rem;
+}
+
+.va-keyword-add {
+  border-top: var(--thin-border);
+  padding-top: var(--gap);
+}
+
+.va-arrow {
+  flex: 0 0 auto;
+  opacity: 0.6;
+}
+
+/* -- Live feed ------------------------------------------------------- */
+
+.va-feed-head {
+  align-items: center;
+  gap: var(--gap);
+}
+
+.va-switch {
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+  font-size: 0.82rem;
+}
+
+.va-log {
+  flex: 1 1 auto;
+  min-height: 10rem;
+  max-height: 45dvh;
+  overflow-y: auto;
+  padding: 0.3rem;
+  border: var(--border);
+  border-radius: var(--border-radius);
+  background: var(--control-bg);
+  font-family: var(--mono-font);
+  font-size: 0.8rem;
+}
+
+.va-log-entry {
+  display: flex;
+  gap: 0.4rem;
+  padding: 0.12rem 0.25rem;
+  border-radius: 0.25rem;
+}
+
+.va-log-time {
+  flex: 0 0 auto;
+  opacity: 0.5;
+}
+
+.va-log-label {
+  flex: 0 0 auto;
+  opacity: 0.8;
+}
+
+.va-log-text {
+  flex: 1 1 auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.va-log-entry.va-agent {
+  color: var(--accent-color);
+}
+
+.va-log-entry.va-keyword {
+  color: var(--warning-fg);
+}
+
+.va-log-entry.va-error {
+  color: var(--danger-fg);
+}
+
+.va-log-entry.va-info {
+  opacity: 0.7;
+}
+
+.va-manual-row {
+  gap: var(--gap);
+}
+
+.va-message {
+  padding: 1rem;
+}
+
+.va-message.va-error {
+  color: var(--danger-fg);
+}

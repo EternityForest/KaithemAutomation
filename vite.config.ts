@@ -119,6 +119,10 @@ export default defineConfig({
           __dirname,
           'kaithem/src/plugins/CorePluginWebConsole/html/index.html'
         ),
+        voice_agent: resolve(
+          __dirname,
+          'kaithem/src/plugins/CorePluginVoiceAgent/index.html'
+        ),
       },
       output: {
         assetFileNames: 'assets/[name]-[hash][extname]',

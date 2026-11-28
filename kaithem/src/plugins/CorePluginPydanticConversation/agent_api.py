@@ -21,6 +21,8 @@ from typing import Any
 
 import pydantic_ai.agent
 import structlog
+from pydantic_ai import ModelSettings
+from pydantic_ai.messages import ModelMessage
 
 from kaithem.api import ai
 from kaithem.src import quart_app as _quart_app
@@ -31,6 +33,9 @@ from .models import Usage
 from .tools import ToolContext, build_tools
 
 logger = structlog.get_logger(__name__)
+
+#: Default cap on the tokens a query or session may generate.
+DEFAULT_OUTPUT_TOKENS = 240
 
 
 @dataclass
@@ -226,3 +231,89 @@ def agent_query(
     )
     thread.start()
     return None
+
+
+class AgentSession:
+    """An ephemeral, multi-turn agent session with no persisted history.
+
+    Built from a conversation resource's settings exactly like a one shot
+    :func:`agent_query`, but the pydantic-ai agent is kept alive so several
+    prompts share one conversation context.  Nothing is written to disk, so
+    the agent keeps state only by saving it through its own tools.
+
+    Prompts are serialized, so a caller may ``ask`` from a worker thread
+    without interleaving two turns.  ``reset`` drops both the agent and its
+    history, which is what a caller does when a wake session times out.
+    """
+
+    def __init__(
+        self,
+        agent_id: str,
+        output_type: Any = None,
+        output_tokens: int = DEFAULT_OUTPUT_TOKENS,
+    ) -> None:
+        self.agent_id = agent_id
+        self.output_type = output_type
+        self.output_tokens = output_tokens
+        self._agent: pydantic_ai.agent.Agent[Any, Any] | None = None
+        self._model_id = ""
+        self._history: list[ModelMessage] = []
+        self._lock = threading.Lock()
+
+    @property
+    def model(self) -> str:
+        """The resolved model id, once the agent has been built."""
+        return self._model_id
+
+    def _ensure_agent(self) -> pydantic_ai.agent.Agent[Any, Any]:
+        if self._agent is None:
+            self._agent, self._model_id = _build_ephemeral(
+                self.agent_id, self.output_type
+            )
+        return self._agent
+
+    async def ask_async(self, prompt: str) -> Any:
+        """Send one prompt and return the model's output."""
+        agent = self._ensure_agent()
+        settings = (
+            ModelSettings(max_tokens=self.output_tokens)
+            if self.output_tokens
+            else None
+        )
+        result = await agent.run(
+            prompt,
+            message_history=list(self._history) or None,
+            model_settings=settings,
+            event_stream_handler=_discard_events,
+        )
+        self._history = list(result.all_messages())
+        return result.output
+
+    def ask(self, prompt: str) -> Any:
+        """Run :meth:`ask_async` from synchronous code."""
+        with self._lock:
+            return _run_sync(self.ask_async(prompt))
+
+    def reset(self) -> None:
+        """Forget the agent and its history, freeing the context."""
+        with self._lock:
+            self._agent = None
+            self._history = []
+
+
+def agent_session(
+    agent_id: str,
+    output_type: Any = None,
+    output_tokens: int = DEFAULT_OUTPUT_TOKENS,
+) -> AgentSession:
+    """Open an ephemeral, multi-turn session against a configured agent.
+
+    ``agent_id`` names a ``conversation`` resource.  Unlike
+    :func:`agent_query`, the returned session keeps its conversation
+    context between :meth:`AgentSession.ask` calls, so several prompts
+    build on each other.  Nothing is persisted, so the model must save
+    anything it wants to keep through its own tools, and the caller calls
+    :meth:`AgentSession.reset` to start over.  ``output_tokens`` caps the
+    tokens generated per turn.
+    """
+    return AgentSession(agent_id, output_type, output_tokens)

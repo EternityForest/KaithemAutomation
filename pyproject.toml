@@ -96,6 +96,11 @@ dependencies = [
     "sherpa-onnx==1.13.0",
     "sherpa-onnx-core==1.13.0",
     "soundfile>=0.13.1",
+    # On-device speech recognition for the VoiceAgent plugin.  The "mic"
+    # extra pulls soxr for resampling and sounddevice for live capture;
+    # sounddevice is also listed directly since we import it ourselves.
+    "cactus-compute[mic]>=4.0.0",
+    "sounddevice>=0.5.0",
     "textual-image",
     "urllib3-future",
     "scipy-stubs",

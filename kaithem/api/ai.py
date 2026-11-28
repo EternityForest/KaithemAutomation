@@ -21,6 +21,13 @@ agent, with none of the chat history::
 ``agent_query`` is provided by the ``CorePluginPydanticConversation``
 plugin and imported lazily, so this module still imports when the plugin
 is absent.
+
+:func:`agent_session` is the multi-turn sibling: it returns an ephemeral
+session whose context persists across ``ask`` calls until ``reset``::
+
+    session = ai.agent_session("assistant")
+    session.ask("Remember the number 7")
+    session.ask("What number?")
 """
 
 from __future__ import annotations
@@ -54,6 +61,7 @@ __all__ = [
     "MODEL_TAGS",
     "AgentRunInfo",
     "agent_query",
+    "agent_session",
     "get_api_base",
     "get_api_key",
     "get_conversations_dir",
@@ -93,3 +101,18 @@ def agent_query(
     ``callback(output, AgentRunInfo)``.
     """
     return _agent_api().agent_query(agent_id, prompt, output_type, callback)
+
+
+def agent_session(
+    agent_id: str,
+    output_type: Any = None,
+    output_tokens: int = 240,
+) -> Any:
+    """Open an ephemeral, multi-turn session against a configured agent.
+
+    ``agent_id`` names a ``conversation`` resource.  The returned session
+    keeps its conversation context between ``ask`` calls, unlike
+    :func:`agent_query`, and writes nothing to disk.  ``output_tokens``
+    caps the tokens generated per turn.
+    """
+    return _agent_api().agent_session(agent_id, output_type, output_tokens)
