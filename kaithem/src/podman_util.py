@@ -63,6 +63,38 @@ IMAGE_TMP_DIR = os.path.join(v, "tmp")
 # location changes without relying on shell-style env var expansion in the
 # conf file.
 _STORAGE_CONF = os.path.join(v, "podman", "conf", "storage.conf")
+_CONTAINERS_CONF = os.path.join(v, "podman", "conf", "containers.conf")
+
+os.makedirs("/dev/shm/kaithem-podman-run", exist_ok=True)
+os.makedirs("/dev/shm/kaithem-libpod-run", exist_ok=True)
+os.chmod("/dev/shm/kaithem-podman-run", 0o700)
+os.chmod("/dev/shm/kaithem-libpod-run", 0o700)
+
+
+CONTAINER_CONF_CONTENT = """
+[engine]\ntmpdir = "/dev/shm/kaithem-libpod-run
+"""
+
+STORAGE_CONF_CONTENT = """
+[storage]
+rootless_storage_path = "{storage_path}":
+driver = "overlay":
+runroot = "/dev/shm/kaithem-podman-run":
+[storage.options]\n"
+ignore_chown_errors = "true":
+[storage.options.pull_options]\n"
+use_hard_links="true":
+enable_partial_images="true":
+"""
+
+
+def ensure_content(path: str, content: str):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path) as f:
+        if f.read() == content:
+            return
+    with open(path, "w") as f:
+        f.write(content)
 
 
 def _write_storage_conf(storage_path: str) -> None:
@@ -73,16 +105,10 @@ def _write_storage_conf(storage_path: str) -> None:
     no matter how the subprocess is launched.  ``set_storage`` rewrites
     this file every time the storage location changes.
     """
-    os.makedirs(os.path.dirname(_STORAGE_CONF), exist_ok=True)
-    with open(_STORAGE_CONF, "w") as f:
-        f.write(
-            "[storage]\n"
-            f'rootless_storage_path = "{storage_path}"\n'
-            'driver = "overlay"\n'
-            "[storage.options.pull_options]\n"
-            'use_hard_links="true"\n'
-            'enable_partial_images="true"\n'
-        )
+    ensure_content(
+        _STORAGE_CONF, STORAGE_CONF_CONTENT.format(storage_path=storage_path)
+    )
+    ensure_content(_CONTAINERS_CONF, CONTAINER_CONF_CONTENT)
 
 
 try:
@@ -107,7 +133,15 @@ env_extras = {
     ),
     "KAITHEM_PODMAN_STORAGE": os.path.join(v, "podman", "storage"),
     "CONTAINERS_STORAGE_CONF": _STORAGE_CONF,
+    "CONTAINERS_CONF": _STORAGE_CONF,
 }
+
+
+for i in env_extras:
+    os.environ[i] = env_extras[i]
+
+# Not in global env, only give this to podman itself.
+env_extras["XDG_RUNTIME_DIR"] = "/dev/shm/kaithem-podman-run"
 
 
 def set_storage(path: str) -> None:
