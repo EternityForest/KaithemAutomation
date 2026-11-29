@@ -3,6 +3,7 @@
 export interface AudioDevice {
   index: string;
   name: string;
+  default_samplerate: string;
 }
 
 export interface KeywordMapping {
@@ -12,7 +13,7 @@ export interface KeywordMapping {
 
 export interface VoiceState {
   title: string;
-  device_index: string;
+  device_name: string;
   backend: string;
   wake_phrase: string;
   wake_timeout: number;
@@ -25,7 +26,7 @@ export interface VoiceState {
 
 export type VoiceConfigPatch = Partial<{
   title: string;
-  device_index: string;
+  device_name: string;
   backend: string;
   wake_phrase: string;
   wake_timeout: number | string;

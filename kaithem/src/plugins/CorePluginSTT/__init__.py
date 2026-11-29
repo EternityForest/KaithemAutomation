@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
-import subprocess
 import threading
 import time
 
 from kaithem.api.tags import ObjectTag
 from kaithem.src import alerts
+
+logger = logging.getLogger(__name__)
 
 model_sources: list[dict[str, float | int | str]] = [
     {"name": "sherpa-onnx-streaming-zipformer-en-2023-06-26", "size": 296},
@@ -110,31 +113,59 @@ class SherpaSTT:
 
         self.mute = 0
 
-        model_dir = model
-
         cache_dir = model_cache_dir or os.path.expandvars(
             "$XDG_CACHE_HOME/sherpa-onnx-models/"
         )
         os.makedirs(cache_dir, exist_ok=True)
 
-        model_dir = os.path.join(cache_dir, model_dir)
-        download_script = f"""
-        wget https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/{model}.tar.bz2
-        tar xvf {model}.tar.bz2
-        rm {model}.tar.bz2
-        """
+        model_dir = os.path.join(cache_dir, model)
 
-        x = find_matching("tokens", ".txt", os.path.join(model_dir))
+        # Download and extract archive if needed
+        x = find_matching("tokens", ".txt", model_dir)
         if not x:
             a = alerts.Alert(
                 "An STT Model is still downloading", priority="warning"
             )
             a.trip()
-            subprocess.check_call(download_script, shell=True, cwd=cache_dir)
-            a.clear()
-            a.close()
 
-        x = find_matching("tokens", ".txt", os.path.join(model_dir))
+            try:
+                # Run async download in a thread
+                loop = asyncio.new_event_loop()
+                try:
+                    asyncio.set_event_loop(loop)
+
+                    from kaithem.api.web_resources import get_web_resource
+
+                    archive_url = (
+                        f"https://github.com/k2-fsa/sherpa-onnx/releases/"
+                        f"download/asr-models/{model}.tar.bz2"
+                    )
+
+                    # Extract to model_dir - archive will be unpacked there
+                    extracted_dir = loop.run_until_complete(
+                        get_web_resource(
+                            web_url=archive_url,
+                            name=model,
+                            global_name=os.path.relpath(model_dir, cache_dir),
+                            unzip=True,
+                        )
+                    )
+
+                    logger.info(
+                        f"Downloaded and extracted STT model to {extracted_dir}"
+                    )
+
+                finally:
+                    loop.close()
+
+            except Exception as e:
+                logger.error(f"Failed to download STT model: {e}")
+                raise RuntimeError(f"Downloading STT model failed: {e}")
+            finally:
+                a.clear()
+                a.close()
+
+        x = find_matching("tokens", ".txt", model_dir)
         if not x:
             raise RuntimeError("Downloading STT model failed")
         encoder = os.path.join(

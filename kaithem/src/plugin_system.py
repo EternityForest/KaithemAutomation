@@ -71,22 +71,6 @@ def import_in_thread(m: str | importlib.machinery.ModuleSpec):
                 m.loader.exec_module(foo)
                 plugins[m.name] = foo
 
-            if hasattr(foo, "plugin_services"):
-                services: list[BasePluginInterface] = foo.plugin_services
-                if isinstance(services, list):
-                    for i in services:
-                        if not isinstance(i, BasePluginInterface):
-                            raise TypeError(  # noqa: TRY301
-                                f"Plugin {m} has invalid service {i}"
-                            )
-                        if i in providers:
-                            providers[i.service].append((i.priority, i))
-                        else:
-                            providers[i.service] = [(i.priority, i)]
-                        providers[i.service].sort(reverse=True)
-                else:
-                    logger.error(f"Plugin {m} has invalid services list.")
-
             evs.remove(e)
 
             logger.info(

@@ -46,7 +46,7 @@ interface LogEntry {
 
 /** The editable copy of a resource's settings, before it is saved. */
 interface Form {
-  device_index: string;
+  device_name: string;
   backend: string;
   wake_phrase: string;
   wake_timeout: string;
@@ -59,8 +59,8 @@ const MAX_LOG_ENTRIES = 200;
 
 function blankForm(): Form {
   return {
-    device_index: "",
-    backend: "cactus",
+    device_name: "",
+    backend: "cactus-vad",
     wake_phrase: "",
     wake_timeout: "3",
     agent_id: "",
@@ -71,7 +71,7 @@ function blankForm(): Form {
 
 function formFromState(state: VoiceState): Form {
   return {
-    device_index: state.device_index,
+    device_name: state.device_name,
     backend: state.backend,
     wake_phrase: state.wake_phrase,
     wake_timeout: String(state.wake_timeout),
@@ -206,7 +206,7 @@ export class VoiceAgent extends LitElement {
       this.meta = meta;
       this.devices = devices;
       this.shortcuts = shortcuts;
-      this.form = { ...blankForm(), backend: meta.backends[0] ?? "cactus" };
+      this.form = { ...blankForm(), backend: meta.backends[0] ?? "cactus-vad" };
 
       const state = await getState(this.module, this.resource);
       if (this.destroyed) {
@@ -314,7 +314,7 @@ export class VoiceAgent extends LitElement {
     this.notice = "";
     try {
       const patch: VoiceConfigPatch = {
-        device_index: this.form.device_index.trim(),
+        device_name: this.form.device_name.trim(),
         backend: this.form.backend,
         wake_phrase: this.form.wake_phrase.trim(),
         wake_timeout: this.form.wake_timeout.trim(),
@@ -475,17 +475,17 @@ export class VoiceAgent extends LitElement {
             id="va-device"
             class="w-full"
             list="${this.deviceListId}"
-            .value="${this.form.device_index}"
+            placeholder="System default"
+            .value="${this.form.device_name}"
             @input="${(e: Event) =>
               this.editForm({
-                device_index: (e.target as HTMLInputElement).value,
+                device_name: (e.target as HTMLInputElement).value,
               })}"
           >
           <datalist id="${this.deviceListId}">
-            <option value="">System default</option>
             ${this.devices.map(
               (device) =>
-                html`<option value="${device.index}">${device.name}</option>`,
+                html`<option value="${device.name}">${device.name}</option>`,
             )}
           </datalist>
         </div>
@@ -500,7 +500,7 @@ export class VoiceAgent extends LitElement {
                 backend: (e.target as HTMLSelectElement).value,
               })}"
           >
-            ${(this.meta?.backends ?? ["cactus"]).map(
+            ${(this.meta?.backends ?? ["cactus-vad"]).map(
               (backend) => html`<option value="${backend}">${backend}</option>`,
             )}
           </select>
@@ -680,7 +680,7 @@ export class VoiceAgent extends LitElement {
               .checked="${muted}"
               @change="${() => void this.toggleMute()}"
             >
-            ${muted ? "Transcription off" : "Transcription on"}
+            Disable transcription
           </label>
           <button type="button" @click="${() => (this.logs = [])}">
             Clear

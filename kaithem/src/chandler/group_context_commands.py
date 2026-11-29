@@ -9,7 +9,7 @@ import time as _time
 
 from scullery import workers
 
-from kaithem.api import plugin_interfaces
+import kaithem.src.plugins.CorePluginTTS as tts
 
 from .. import scriptbindings
 from . import core
@@ -222,9 +222,7 @@ class SpeakCommand(CueLogicStatelessFunction):
         context_group = self.get_parent_group()
 
         def f():
-            p = plugin_interfaces.TTSAPI.get_providers()[0]
-
-            m = p.get_model()
+            m = tts.get_model()
             if m:
                 m.speak(
                     str(text)[:1024],

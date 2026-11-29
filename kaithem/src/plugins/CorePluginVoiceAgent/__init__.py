@@ -13,11 +13,15 @@ and routes them through a small state machine:
 - With no wake phrase the session is always open, so every utterance is
   processed.
 
-Audio is captured with PortAudio (through ``sounddevice``) and transcribed
-by the ``cactus-compute`` package, which also honours the wake phrase and
-the keywords as recognition hints.  This module is the web layer: a REST
-API for devices and settings, one WebSocket per open console, the redirect
-to the Vite page, and the runtime registry keyed by ``(module, resource)``.
+Audio is captured with PortAudio (through ``sounddevice``), opened at the
+device's native sample rate and resampled to the 16 kHz mono float samples
+Cactus wants.  By default a Silero VAD model (via sherpa-onnx) detects
+utterance boundaries; each complete utterance is then transcribed in one
+shot by ``cactus.transcribe()``, avoiding the slow incremental-overlap
+approach.  The legacy ``cactus.stream`` backend is also available.  This
+module is the web layer: a REST API for devices and settings, one
+WebSocket per open console, the redirect to the Vite page, and the runtime
+registry keyed by ``(module, resource)``.
 """
 
 from __future__ import annotations
@@ -45,8 +49,14 @@ logger = structlog.get_logger(__name__)
 
 RESOURCE_TYPE = "voice_agent"
 
-#: Recognition backends offered in the UI.  Only Cactus ships today.
-BACKENDS: tuple[str, ...] = ("cactus",)
+#: Silero VAD model URL for utterance boundary detection.
+_SILERO_VAD_MODEL_URL = (
+    "https://github.com/k2-fsa/sherpa-onnx/releases/"
+    "download/asr-models/silero_vad.onnx"
+)
+
+#: Recognition backends offered in the UI.
+BACKENDS: tuple[str, ...] = ("cactus-vad",)
 
 DEFAULT_WAKE_TIMEOUT = 3.0
 DEFAULT_OUTPUT_TOKENS = 240
@@ -55,9 +65,9 @@ MAX_WAKE_TIMEOUT = 60.0
 MIN_OUTPUT_TOKENS = 16
 MAX_OUTPUT_TOKENS = 4096
 
-#: Cactus transcribes 16 kHz mono audio, roughly one chunk per second.
+#: Cactus transcribes 16 kHz mono audio; chunks are accumulated to roughly
+#: one second before they are handed to ``cactus.stream``.
 SAMPLE_RATE = 16000
-CHUNK_FRAMES = SAMPLE_RATE
 
 _API_PREFIX = "/voice-agent/api"
 _VITE_PAGE = "/static/vite/kaithem/src/plugins/CorePluginVoiceAgent/index.html"
@@ -151,8 +161,8 @@ class VoiceConfig:
     """The persisted, typed settings of one voice agent resource."""
 
     title: str = ""
-    device_index: str = ""
-    backend: str = "cactus"
+    device_name: str = ""
+    backend: str = "cactus-vad"
     wake_phrase: str = ""
     wake_timeout: float = DEFAULT_WAKE_TIMEOUT
     agent_id: str = ""
@@ -164,7 +174,7 @@ class VoiceConfig:
         """Build a validated config from a resource ``data`` dict."""
         return cls(
             title=str(raw.get("title") or "").strip(),
-            device_index=str(raw.get("device_index") or "").strip(),
+            device_name=str(raw.get("device_name") or "").strip(),
             backend=_coerce_backend(raw.get("backend")),
             wake_phrase=str(raw.get("wake_phrase") or "").strip(),
             wake_timeout=_coerce_float(
@@ -202,8 +212,8 @@ def _apply_partial(
     data = dict(raw)
     if "title" in partial:
         data["title"] = str(partial["title"] or "").strip()
-    if "device_index" in partial:
-        data["device_index"] = str(partial["device_index"] or "").strip()
+    if "device_name" in partial:
+        data["device_name"] = str(partial["device_name"] or "").strip()
     if "backend" in partial:
         data["backend"] = _coerce_backend(partial["backend"])
     if "wake_phrase" in partial:
@@ -232,7 +242,7 @@ def _apply_partial(
 def _stt_restart_needed(old: VoiceConfig, new: VoiceConfig) -> bool:
     """Whether a config change must rebuild the recognition stream."""
     return (
-        old.device_index != new.device_index
+        old.device_name != new.device_name
         or old.backend != new.backend
         or old.wake_phrase != new.wake_phrase
         or old.keywords != new.keywords
@@ -336,8 +346,10 @@ class UtteranceRouter:
 
 
 def list_portaudio_devices() -> list[dict[str, str]]:
-    """PortAudio input devices as ``[{"index", "name"}]``.
+    """PortAudio input devices as ``[{"index", "name", "default_samplerate"}]``.
 
+    ``name`` is the stable identifier the console stores and looks up, so
+    the settings survive PortAudio renumbering devices between reboots.
     Returns an empty list, with a warning, when PortAudio is unavailable
     so the console still loads on a machine with no sound card.
     """
@@ -350,18 +362,288 @@ def list_portaudio_devices() -> list[dict[str, str]]:
     for index, device in enumerate(sd.query_devices()):
         if device.get("max_input_channels", 0) > 0:
             devices.append(
-                {"index": str(index), "name": str(device.get("name", ""))}
+                {
+                    "index": str(index),
+                    "name": str(device.get("name", "")),
+                    "default_samplerate": str(
+                        int(device.get("default_samplerate", 0))
+                    ),
+                }
             )
     return devices
+
+
+def _find_input_device(device_name: str) -> int | None:
+    """Resolve a stored device name to a PortAudio input device index.
+
+    Matching is exact first, then case-insensitive substring, so a device
+    keeps working when PortAudio appends an index to its name.  An empty
+    ``device_name`` means the system default and yields ``None``.  Raises
+    ``RuntimeError`` when a non-empty name matches no input device, rather
+    than silently falling back to the wrong microphone.
+    """
+    name = device_name.strip()
+    if not name:
+        return None
+    try:
+        import sounddevice as sd
+    except Exception as error:
+        raise RuntimeError(
+            "sounddevice is not installed; cannot open an audio device"
+        ) from error
+    devices = list(sd.query_devices())
+    inputs = [
+        (index, str(device.get("name", "")))
+        for index, device in enumerate(devices)
+        if device.get("max_input_channels", 0) > 0
+    ]
+    for index, candidate in inputs:
+        if candidate == name:
+            return index
+    lowered = name.lower()
+    for index, candidate in inputs:
+        if lowered in candidate.lower():
+            return index
+    raise RuntimeError(f"no audio input device matches {name!r}")
+
+
+# -- Silero VAD model download ----------------------------------------------
+
+_silero_model_path: str | None = None
+_silero_model_lock = threading.Lock()
+
+
+def _ensure_silero_model() -> str:
+    """Download (once) the Silero VAD ONNX model into the module's filedata.
+
+    Returns the absolute path to ``silero_vad.onnx``.
+    """
+    global _silero_model_path
+    with _silero_model_lock:
+        if _silero_model_path is not None:
+            return _silero_model_path
+        from kaithem.api import web_resources
+
+        try:
+            # Run the async download via run_coroutine_threadsafe on the
+            # server's event loop so we can call this from a thread.
+            loop = getattr(quart_app, "main_web_loop", None)
+            if loop is None or not loop.is_running():
+                raise RuntimeError(
+                    "Server event loop not available; cannot download VAD model"
+                )
+            future = asyncio.run_coroutine_threadsafe(
+                web_resources.get_web_resource(
+                    _SILERO_VAD_MODEL_URL,
+                    name="sherpa-onnx/silero_vad.onnx",
+                    module="CorePluginVoiceAgent",
+                ),
+                loop,
+            )
+            _silero_model_path = future.result(timeout=120)
+        except Exception:
+            logger.exception("Failed to download Silero VAD model")
+            raise
+        return _silero_model_path
+
+
+# -- VAD-based utterance accumulation ---------------------------------------
+
+
+class CactusSTTVAD:
+    """VAD-aware transcription using sherpa-onnx + cactus.transcribe().
+
+    A daemon thread opens a PortAudio input stream, resamples to 16 kHz,
+    feeds 32 ms windows to a Silero VAD detector, accumulates speech
+    segments, and calls ``cactus.transcribe()`` on each complete utterance.
+    This avoids the slow incremental-overlap approach of
+    :class:`CactusSTT`.
+    """
+
+    #: Window size for the VAD model (Silero VAD uses 512 samples at 16 kHz).
+    _VAD_WINDOW_SIZE = 512
+
+    def __init__(
+        self,
+        config: VoiceConfig,
+        on_utterance: Callable[[str], None],
+        on_error: Callable[[str], None],
+    ) -> None:
+        self._config = config
+        self._on_utterance = on_utterance
+        self._on_error = on_error
+        self._running = False
+        self._muted = False
+        self._thread: threading.Thread | None = None
+        self._vad: Any = None
+
+    def start(self) -> None:
+        if self._running:
+            return
+        self._running = True
+        self._thread = threading.Thread(
+            target=self._run, name="cactus-stt-vad", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._running = False
+        thread = self._thread
+        self._thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=5.0)
+
+    def update_config(self, config: VoiceConfig) -> None:
+        self._config = config
+
+    def set_muted(self, muted: bool) -> None:
+        self._muted = muted
+
+    def _run(self) -> None:
+        try:
+            vad_model_path = _ensure_silero_model()
+            self._setup_sherpa(vad_model_path)
+            self._stream_loop()
+        except Exception as exc:
+            logger.exception("Cactus VAD speech recognition failed")
+            self._on_error(str(exc))
+
+    def _setup_sherpa(self, vad_model_path: str) -> None:
+        """Create the VAD detector with Silero model."""
+        import sherpa_onnx
+
+        vad_cfg = sherpa_onnx.VadModelConfig()
+        vad_cfg.silero_vad.model = vad_model_path
+        vad_cfg.silero_vad.min_silence_duration = 0.25
+        vad_cfg.sample_rate = SAMPLE_RATE
+        vad_cfg.num_threads = 1
+        vad_cfg.debug = False
+        self._vad = sherpa_onnx.VoiceActivityDetector(
+            vad_cfg, buffer_size_in_seconds=60
+        )
+
+    def _stream_loop(self) -> None:
+        """Open PortAudio, feed VAD, transcribe completed utterances."""
+        import cactus
+        import numpy as np
+        import sounddevice as sd
+
+        device = self._resolve_device()
+        native_rate = self._native_rate(sd, device)
+        resample = self._resample(native_rate)
+
+        # VAD window size in samples (Silero VAD uses 512 at 16 kHz).
+        window_size = self._VAD_WINDOW_SIZE
+
+        # Buffer for leftover samples < window_size between callbacks.
+        pending: list[np.ndarray] = []
+        pending_lock = threading.Lock()
+
+        def callback(indata: Any, frames: int, time_info: Any, status: Any):
+            if status:
+                logger.warning("PortAudio status: %s", status)
+            samples = indata[:, 0]
+            try:
+                resampled = resample(samples)
+                with pending_lock:
+                    # Prepend leftover from previous callback
+                    if pending:
+                        resampled = np.concatenate(
+                            [np.concatenate(pending), resampled]
+                        )
+                        pending.clear()
+                    # Feed complete windows to VAD
+                    offset = 0
+                    while offset + window_size <= len(resampled):
+                        chunk = resampled[offset : offset + window_size]
+                        self._vad.accept_waveform(chunk.tolist())
+                        offset += window_size
+                    # Keep remainder for next callback
+                    if offset < len(resampled):
+                        pending.append(resampled[offset:])
+            except Exception:
+                logger.exception("VAD accept_waveform failed")
+
+        with sd.InputStream(
+            device=device,
+            channels=1,
+            samplerate=native_rate,
+            dtype="float32",
+            callback=callback,
+        ):
+            while self._running:
+                # Wait for VAD to report a finished speech segment
+                event = self._vad.front
+                if event.is_final:
+                    # Concatenate all buffered samples into one utterance
+                    with pending_lock:
+                        utterance_samples = (
+                            np.concatenate(pending)
+                            if pending
+                            else np.array([], dtype=np.float32)
+                        )
+                        pending.clear()
+                    if len(utterance_samples) > 0:
+                        try:
+                            result = cactus.transcribe(
+                                utterance_samples,
+                                keywords=self._config.recognition_keywords(),
+                            )
+                            text = str(result.get("text") or "").strip()
+                            if text:
+                                self._on_utterance(text)
+                        except Exception:
+                            logger.exception("Utterance transcription failed")
+                    self._vad.pop()
+
+    def _resolve_device(self) -> int | None:
+        """The configured PortAudio input device index, or the default."""
+        return _find_input_device(self._config.device_name)
+
+    @staticmethod
+    def _native_rate(sd: Any, device: int | None) -> int:
+        """The device's default sample rate, in Hz."""
+        info = (
+            sd.query_devices(device, kind="input")
+            if device is not None
+            else sd.query_devices(kind="input")
+        )
+        return int(info["default_samplerate"])
+
+    @staticmethod
+    def _resample(native_rate: int) -> Callable[[Any], Any]:
+        """A stream resampler from ``native_rate`` to 16 kHz, or identity."""
+        if native_rate == SAMPLE_RATE:
+            return lambda samples: samples
+        import soxr
+
+        stream = soxr.ResampleStream(
+            native_rate, SAMPLE_RATE, 1, dtype="float32", quality="HQ"
+        )
+        return stream.resample_chunk
+
+    @staticmethod
+    def _join(blocks: list[Any]) -> Any:
+        import numpy
+
+        return numpy.concatenate(blocks)
+
+    @staticmethod
+    def _silence(count: int) -> Any:
+        import numpy
+
+        return numpy.zeros(count, numpy.float32)
 
 
 class CactusSTT:
     """Streams microphone audio through Cactus Compute for transcription.
 
-    A daemon thread reads fixed size blocks from a PortAudio input stream
-    and feeds them to ``cactus.stream``, whose committed text is handed to
-    ``on_utterance``.  While muted, silence is fed instead so the model
-    stays warm but produces nothing.
+    A daemon thread opens a PortAudio input stream at the device's native
+    sample rate -- the one thing Cactus cannot compensate for -- and
+    resamples it to the 16 kHz mono float samples ``cactus.stream`` wants,
+    using the same streaming soxr resampler Cactus's own microphone code
+    uses.  Committed text is handed to ``on_utterance``.  While muted,
+    silence is fed instead so the model stays warm but produces nothing.
     """
 
     def __init__(
@@ -413,28 +695,37 @@ class CactusSTT:
             logger.exception("Cactus speech recognition failed")
             self._on_error(str(exc))
 
-    def _chunks(self) -> Iterator[list[float]]:
-        """Yield ~1s of 16 kHz mono float samples until stopped."""
+    def _chunks(self) -> Iterator[Any]:
+        """Yield ~1s of 16 kHz mono samples until stopped.
+
+        Audio arrives from PortAudio at whatever rate the device natively
+        runs at; ``_resample`` converts it to the 16 kHz Cactus expects,
+        accumulating roughly one second per yielded chunk.
+        """
         import sounddevice as sd
 
+        device = self._resolve_device()
+        native_rate = self._native_rate(sd, device)
+        resample = self._resample(native_rate)
         audio: queue.Queue[Any] = queue.Queue(maxsize=64)
 
         def callback(indata: Any, frames: int, time_info: Any, status: Any):
             if status:
                 logger.warning("PortAudio status: %s", status)
+            samples = indata[:, 0]
             try:
-                audio.put_nowait(indata[:, 0].copy())
+                audio.put_nowait(resample(samples))
             except queue.Full:
                 # Drop the block rather than grow latency without bound.
                 pass
 
-        device = self._resolve_device()
+        pending: list[Any] = []
+        held = 0
         with sd.InputStream(
             device=device,
             channels=1,
-            samplerate=SAMPLE_RATE,
+            samplerate=native_rate,
             dtype="float32",
-            blocksize=CHUNK_FRAMES,
             callback=callback,
         ):
             while self._running:
@@ -442,17 +733,53 @@ class CactusSTT:
                     block = audio.get(timeout=0.5)
                 except queue.Empty:
                     continue
+                pending.append(block)
+                held += len(block)
+                if held < SAMPLE_RATE:
+                    continue
                 if self._muted:
-                    yield [0.0] * CHUNK_FRAMES
+                    yield self._silence(held)
                 else:
-                    yield block.tolist()
+                    yield self._join(pending)
+                pending, held = [], 0
 
-    def _resolve_device(self) -> int | str | None:
-        """The configured PortAudio device as ``sounddevice`` wants it."""
-        value = self._config.device_index
-        if value.isdigit():
-            return int(value)
-        return value or None
+    def _resolve_device(self) -> int | None:
+        """The configured PortAudio input device index, or the default."""
+        return _find_input_device(self._config.device_name)
+
+    @staticmethod
+    def _native_rate(sd: Any, device: int | None) -> int:
+        """The device's default sample rate, in Hz."""
+        info = (
+            sd.query_devices(device, kind="input")
+            if device is not None
+            else sd.query_devices(kind="input")
+        )
+        return int(info["default_samplerate"])
+
+    @staticmethod
+    def _resample(native_rate: int) -> Callable[[Any], Any]:
+        """A stream resampler from ``native_rate`` to 16 kHz, or identity."""
+        if native_rate == SAMPLE_RATE:
+            return lambda samples: samples
+        import soxr
+
+        stream = soxr.ResampleStream(
+            native_rate, SAMPLE_RATE, 1, dtype="float32", quality="HQ"
+        )
+        return stream.resample_chunk
+
+    @staticmethod
+    def _join(blocks: list[Any]) -> Any:
+        import numpy
+
+        return numpy.concatenate(blocks)
+
+    @staticmethod
+    def _silence(count: int) -> Any:
+        import numpy
+
+        return numpy.zeros(count, numpy.float32)
 
 
 # -- runtime ----------------------------------------------------------------
@@ -531,11 +858,19 @@ class VoiceAgentRuntime(resource_types.ResourceTypeRuntimeObject):
 
     def _start_stt(self) -> None:
         try:
-            self._stt = CactusSTT(
-                config=self.config,
-                on_utterance=self._on_utterance,
-                on_error=self._on_error,
-            )
+            if self.config.backend == "cactus":
+                self._stt = CactusSTT(
+                    config=self.config,
+                    on_utterance=self._on_utterance,
+                    on_error=self._on_error,
+                )
+            else:
+                # Default: VAD-based accumulation via sherpa-onnx + cactus.transcribe()
+                self._stt = CactusSTTVAD(
+                    config=self.config,
+                    on_utterance=self._on_utterance,
+                    on_error=self._on_error,
+                )
             self._stt.set_muted(self._muted)
             self._stt.start()
         except Exception:
@@ -618,7 +953,7 @@ class VoiceAgentRuntime(resource_types.ResourceTypeRuntimeObject):
     def snapshot(self) -> dict[str, Any]:
         return {
             "title": self.config.title or self.resource,
-            "device_index": self.config.device_index,
+            "device_name": self.config.device_name,
             "backend": self.config.backend,
             "wake_phrase": self.config.wake_phrase,
             "wake_timeout": self.config.wake_timeout,
@@ -668,10 +1003,11 @@ VOICE_AGENT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "title": {"type": "string", "title": "Display Name"},
-        "device_index": {
+        "device_name": {
             "type": "string",
             "title": "Audio Input Device",
-            "description": "PortAudio device index",
+            "description": "PortAudio device name; matched by name so "
+            "it survives device renumbering",
         },
         "backend": {
             "type": "string",
@@ -725,8 +1061,8 @@ def _data_from_kwargs(
     raw["title"] = str(
         kwargs.get("title") or kwargs.get("name") or raw.get("title") or ""
     ).strip()
-    raw["device_index"] = str(
-        kwargs.get("device_index") or raw.get("device_index") or ""
+    raw["device_name"] = str(
+        kwargs.get("device_name") or raw.get("device_name") or ""
     ).strip()
     raw["backend"] = _coerce_backend(
         kwargs.get("backend") or raw.get("backend")
@@ -801,8 +1137,8 @@ class VoiceAgentType(resource_types.ResourceType):
             '<span class="mdi mdi-microphone-message"></span> ',
             f"Backend: {raw.get('backend', BACKENDS[0])}",
         ]
-        if raw.get("device_index"):
-            parts.append(f" | Device: {raw['device_index']}")
+        if raw.get("device_name"):
+            parts.append(f" | Device: {raw['device_name']}")
         if raw.get("agent_id"):
             parts.append(f" | Agent: {raw['agent_id']}")
         if raw.get("keywords"):
@@ -816,7 +1152,7 @@ class VoiceAgentType(resource_types.ResourceType):
 
     def _device_suggestions(self) -> list[tuple[str, str]]:
         devices = list_portaudio_devices()
-        suggestions = [(device["index"], device["name"]) for device in devices]
+        suggestions = [(device["name"], device["name"]) for device in devices]
         suggestions.insert(0, ("", "system default"))
         return suggestions
 
@@ -825,7 +1161,7 @@ class VoiceAgentType(resource_types.ResourceType):
         d.text_input("name", title="Resource Name")
         d.text_input("title", title="Display Name")
         d.text_input(
-            "device_index",
+            "device_name",
             title="Audio Input Device",
             suggestions=self._device_suggestions(),
         )
@@ -859,9 +1195,9 @@ class VoiceAgentType(resource_types.ResourceType):
             default=str(raw.get("title") or ""),
         )
         d.text_input(
-            "device_index",
+            "device_name",
             title="Audio Input Device",
-            default=str(raw.get("device_index") or ""),
+            default=str(raw.get("device_name") or ""),
             suggestions=self._device_suggestions(),
         )
         d.selection(
