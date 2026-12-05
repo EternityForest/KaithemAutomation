@@ -6,6 +6,12 @@ export interface AudioDevice {
   default_samplerate: string;
 }
 
+/** One text to speech model offered by the TTS plugin. */
+export interface TtsModel {
+  name: string;
+  size?: number | string;
+}
+
 export interface KeywordMapping {
   keyword: string;
   shortcut: string;
@@ -19,6 +25,8 @@ export interface VoiceState {
   wake_timeout: number;
   agent_id: string;
   output_tokens: number;
+  tts_model: string;
+  tts_device: string;
   keywords: KeywordMapping[];
   muted: boolean;
   session_active: boolean;
@@ -32,6 +40,8 @@ export type VoiceConfigPatch = Partial<{
   wake_timeout: number | string;
   agent_id: string;
   output_tokens: number | string;
+  tts_model: string;
+  tts_device: string;
   keywords: KeywordMapping[];
 }>;
 
@@ -47,6 +57,7 @@ export interface VoiceMeta {
   backends: string[];
   wake_timeout: NumericLimit;
   output_tokens: NumericLimit;
+  tts_models: TtsModel[];
 }
 
 export interface TranscriptEvent {
@@ -146,6 +157,12 @@ function apiBase(module: string, resource: string): string {
 
 export async function listDevices(): Promise<AudioDevice[]> {
   const resp = await fetch("/voice-agent/api/devices");
+  const data = await checkedJson<{ devices: AudioDevice[] }>(resp);
+  return data.devices;
+}
+
+export async function listOutputDevices(): Promise<AudioDevice[]> {
+  const resp = await fetch("/voice-agent/api/output-devices");
   const data = await checkedJson<{ devices: AudioDevice[] }>(resp);
   return data.devices;
 }

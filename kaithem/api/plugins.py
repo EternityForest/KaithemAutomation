@@ -33,3 +33,23 @@ def get_providers(
     get_providers()
     """
     return plugin_system.get_providers(service)
+
+
+def register_provider(
+    service: str,
+    provider: plugin_system.BasePluginInterface,
+    priority: float | None = None,
+) -> None:
+    """Register an object that provides the named service.
+
+    Providers are returned highest-priority first by :func:`get_providers`.
+    When ``priority`` is omitted the provider's own ``priority`` attribute
+    is used.
+    """
+    if not service:
+        raise ValueError("A provider must name a service")
+    if priority is None:
+        priority = getattr(provider, "priority", 0)
+    entries = plugin_system.providers.setdefault(service, [])
+    entries.append((priority, provider))
+    entries.sort(key=lambda entry: entry[0], reverse=True)

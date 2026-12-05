@@ -187,6 +187,7 @@ dev-run-bluetooth-test: # Run only the Bluetooth console Playwright test
 .PHONY: dev-run-all-tests
 dev-run-all-tests:
 	@bash scripts/render-compose-override.sh
+	@mkdir -p .kaithem-podman-storage-in-container
 	@trap 'echo "Stopping all subprocesses..."; kill -9 0' EXIT INT TERM
 	@echo "Starting test server and running all playwright and pytest tests in active .venv"
 	@echo "Stopping any other process named coverage"

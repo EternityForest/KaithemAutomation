@@ -86,6 +86,7 @@ def _build_ephemeral(
         api_key=api_key,
         system_prompt=config.system_prompt,
         workspace=workspace,
+        skills=config.skills,
         extras=extras,
         output_type=output_type,
     )

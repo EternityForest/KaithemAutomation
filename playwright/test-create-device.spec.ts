@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { login, makeModule, deleteModule, sleep } from "./util";
+import { login, makeModule, deleteModule, sleep , waitForTasks } from "./util";
 
 test("test", async ({ page }) => {
   test.setTimeout(2_400_000);
@@ -49,6 +49,9 @@ test("test", async ({ page }) => {
     page.getByRole("textbox", { name: "root[device][fixed_number_multiplier]" })
   ).toHaveValue("2");
 
+
+  await sleep(1000);
+  
   await expect(
     page.getByRole("link", { name: "random", exact: true })
   ).toBeVisible();

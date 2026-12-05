@@ -72,27 +72,33 @@ os.chmod("/dev/shm/kaithem-libpod-run", 0o700)
 
 
 CONTAINER_CONF_CONTENT = """
-[engine]\ntmpdir = "/dev/shm/kaithem-libpod-run
+[engine]
+tmpdir = "/dev/shm/kaithem-libpod-run
+
 """
 
 STORAGE_CONF_CONTENT = """
 [storage]
-rootless_storage_path = "{storage_path}":
-driver = "overlay":
-runroot = "/dev/shm/kaithem-podman-run":
-[storage.options]\n"
-ignore_chown_errors = "true":
-[storage.options.pull_options]\n"
-use_hard_links="true":
-enable_partial_images="true":
+rootless_storage_path = "{storage_path}"
+driver = "overlay"
+runroot = "/dev/shm/kaithem-podman-run"
+
+[storage.options]
+ignore_chown_errors = "true"
+
+[storage.options.pull_options]
+use_hard_links="true"
+enable_partial_images="true"
+
 """
 
 
 def ensure_content(path: str, content: str):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path) as f:
-        if f.read() == content:
-            return
+    if os.path.exists(path):
+        with open(path) as f:
+            if f.read() == content:
+                return
     with open(path, "w") as f:
         f.write(content)
 

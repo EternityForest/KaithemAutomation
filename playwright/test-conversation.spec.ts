@@ -77,6 +77,9 @@ test('conversation chat lifecycle', async ({ page }) => {
   await expect
     .poll(
       () => {
+        console.log('Looking in:'+ userDir);
+        console.log('Found:'+ fs.readdirSync(userDir));
+
         try {
           return (
             fs.existsSync(userDir) &&

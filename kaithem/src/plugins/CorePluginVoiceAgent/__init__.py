@@ -167,6 +167,8 @@ class VoiceConfig:
     wake_timeout: float = DEFAULT_WAKE_TIMEOUT
     agent_id: str = ""
     output_tokens: int = DEFAULT_OUTPUT_TOKENS
+    tts_model: str = ""
+    tts_device: str = ""
     keywords: list[dict[str, str]] = field(default_factory=list)
 
     @classmethod
@@ -190,6 +192,8 @@ class VoiceConfig:
                 MAX_OUTPUT_TOKENS,
                 DEFAULT_OUTPUT_TOKENS,
             ),
+            tts_model=str(raw.get("tts_model") or "").strip(),
+            tts_device=str(raw.get("tts_device") or "").strip(),
             keywords=_parse_keywords(raw.get("keywords")),
         )
 
@@ -234,6 +238,10 @@ def _apply_partial(
             MAX_OUTPUT_TOKENS,
             DEFAULT_OUTPUT_TOKENS,
         )
+    if "tts_model" in partial:
+        data["tts_model"] = str(partial["tts_model"] or "").strip()
+    if "tts_device" in partial:
+        data["tts_device"] = str(partial["tts_device"] or "").strip()
     if "keywords" in partial:
         data["keywords"] = _parse_keywords(partial["keywords"])
     return data
@@ -345,11 +353,9 @@ class UtteranceRouter:
 # -- audio capture and recognition ------------------------------------------
 
 
-def list_portaudio_devices() -> list[dict[str, str]]:
-    """PortAudio input devices as ``[{"index", "name", "default_samplerate"}]``.
+def _list_portaudio_devices(channel_key: str) -> list[dict[str, str]]:
+    """PortAudio devices with a positive ``channel_key`` channel count.
 
-    ``name`` is the stable identifier the console stores and looks up, so
-    the settings survive PortAudio renumbering devices between reboots.
     Returns an empty list, with a warning, when PortAudio is unavailable
     so the console still loads on a machine with no sound card.
     """
@@ -360,7 +366,7 @@ def list_portaudio_devices() -> list[dict[str, str]]:
         return []
     devices: list[dict[str, str]] = []
     for index, device in enumerate(sd.query_devices()):
-        if device.get("max_input_channels", 0) > 0:
+        if device.get(channel_key, 0) > 0:
             devices.append(
                 {
                     "index": str(index),
@@ -371,6 +377,38 @@ def list_portaudio_devices() -> list[dict[str, str]]:
                 }
             )
     return devices
+
+
+def list_portaudio_devices() -> list[dict[str, str]]:
+    """PortAudio input devices as ``[{"index", "name", "default_samplerate"}]``.
+
+    ``name`` is the stable identifier the console stores and looks up, so
+    the settings survive PortAudio renumbering devices between reboots.
+    """
+    return _list_portaudio_devices("max_input_channels")
+
+
+def list_portaudio_output_devices() -> list[dict[str, str]]:
+    """PortAudio output devices as ``[{"index", "name", "default_samplerate"}]``.
+
+    ``name`` is the stable identifier stored in the settings and resolved
+    at playback time, so the settings survive device renumbering.
+    """
+    return _list_portaudio_devices("max_output_channels")
+
+
+def list_tts_models() -> list[dict[str, Any]]:
+    """TTS models offered by the installed TTS plugin, if any."""
+    try:
+        from kaithem.api.plugin_interfaces import TTSAPI
+
+        providers = TTSAPI.get_providers()
+        if not providers:
+            return []
+        return list(providers[0].list_available_models())
+    except Exception:
+        logger.exception("Could not list TTS models")
+        return []
 
 
 def _find_input_device(device_name: str) -> int | None:
@@ -801,6 +839,7 @@ class VoiceAgentRuntime(resource_types.ResourceTypeRuntimeObject):
         self._stt: CactusSTT | None = None
         self._agent_session: Any = None
         self._agent_queue: queue.Queue[Any] = queue.Queue()
+        self._tts_engine: Any = None
 
         self._router = UtteranceRouter(
             get_config=lambda: self.config,
@@ -871,6 +910,7 @@ class VoiceAgentRuntime(resource_types.ResourceTypeRuntimeObject):
                     on_utterance=self._on_utterance,
                     on_error=self._on_error,
                 )
+            assert self._stt
             self._stt.set_muted(self._muted)
             self._stt.start()
         except Exception:
@@ -946,7 +986,43 @@ class VoiceAgentRuntime(resource_types.ResourceTypeRuntimeObject):
             return
         if output is None:
             return
-        self._emit({"type": "agent_response", "text": str(output)})
+        response = str(output)
+        self._emit({"type": "agent_response", "text": response})
+        self._speak(response)
+
+    # -- text to speech ---------------------------------------------------
+
+    def _get_tts_engine(self, model: str) -> Any:
+        """The cached TTS engine for ``model``, or None while it downloads.
+
+        The engine is fetched through the ``kaithem.core.tts`` plugin
+        interface, storing its model data in this resource's module.
+        """
+        if self._tts_engine is not None and self._tts_engine.name == model:
+            return self._tts_engine
+        from kaithem.api.plugin_interfaces import TTSAPI
+
+        providers = TTSAPI.get_providers()
+        if not providers:
+            return None
+        engine = providers[0].get_model(model, module=self.module)
+        if engine is not None:
+            self._tts_engine = engine
+        return engine
+
+    def _speak(self, text: str) -> None:
+        """Speak an agent response through the configured TTS engine."""
+        model = self.config.tts_model
+        if not model or not text:
+            return
+        try:
+            engine = self._get_tts_engine(model)
+            if engine is None:
+                return
+            engine.speak(text, device=self.config.tts_device, sid=0)
+        except Exception:
+            logger.exception("Voice agent text to speech failed")
+            self._emit({"type": "error", "text": "Text to speech failed"})
 
     # -- state ------------------------------------------------------------
 
@@ -959,6 +1035,8 @@ class VoiceAgentRuntime(resource_types.ResourceTypeRuntimeObject):
             "wake_timeout": self.config.wake_timeout,
             "agent_id": self.config.agent_id,
             "output_tokens": self.config.output_tokens,
+            "tts_model": self.config.tts_model,
+            "tts_device": self.config.tts_device,
             "keywords": [dict(mapping) for mapping in self.config.keywords],
             "muted": self._muted,
             "session_active": self._router.session_active,
@@ -1041,6 +1119,18 @@ VOICE_AGENT_SCHEMA: dict[str, Any] = {
             "minimum": MIN_OUTPUT_TOKENS,
             "maximum": MAX_OUTPUT_TOKENS,
         },
+        "tts_model": {
+            "type": "string",
+            "title": "TTS Model",
+            "description": "Text to speech model used to speak agent "
+            "responses; empty disables speech",
+        },
+        "tts_device": {
+            "type": "string",
+            "title": "TTS Output Device",
+            "description": "PortAudio output device for speech; empty uses "
+            "the system default",
+        },
         "keywords": KEYWORD_ARRAY_SCHEMA,
     },
 }
@@ -1049,6 +1139,8 @@ VOICE_AGENT_DEFAULT: dict[str, Any] = {
     "backend": BACKENDS[0],
     "wake_timeout": DEFAULT_WAKE_TIMEOUT,
     "output_tokens": DEFAULT_OUTPUT_TOKENS,
+    "tts_model": "",
+    "tts_device": "",
     "keywords": [],
 }
 
@@ -1085,6 +1177,12 @@ def _data_from_kwargs(
         MAX_OUTPUT_TOKENS,
         DEFAULT_OUTPUT_TOKENS,
     )
+    raw["tts_model"] = str(
+        kwargs.get("tts_model") or raw.get("tts_model") or ""
+    ).strip()
+    raw["tts_device"] = str(
+        kwargs.get("tts_device") or raw.get("tts_device") or ""
+    ).strip()
     if "keywords" in kwargs:
         raw["keywords"] = _parse_keywords(kwargs["keywords"])
     else:
@@ -1156,6 +1254,23 @@ class VoiceAgentType(resource_types.ResourceType):
         suggestions.insert(0, ("", "system default"))
         return suggestions
 
+    def _output_device_suggestions(self) -> list[tuple[str, str]]:
+        devices = list_portaudio_output_devices()
+        suggestions = [(device["name"], device["name"]) for device in devices]
+        suggestions.insert(0, ("", "system default"))
+        return suggestions
+
+    def _tts_model_suggestions(self) -> list[tuple[str, str]]:
+        suggestions = [("", "none")]
+        for model in list_tts_models():
+            name = str(model.get("name") or "")
+            if not name:
+                continue
+            size = model.get("size")
+            label = f"{name} {size}MB" if size else name
+            suggestions.append((name, label))
+        return suggestions
+
     def create_page(self, module, path):
         d = dialogs.SimpleDialog("New Voice Agent")
         d.text_input("name", title="Resource Name")
@@ -1177,6 +1292,16 @@ class VoiceAgentType(resource_types.ResourceType):
             "output_tokens",
             title="Max Output Tokens",
             default=str(DEFAULT_OUTPUT_TOKENS),
+        )
+        d.text_input(
+            "tts_model",
+            title="TTS Model",
+            suggestions=self._tts_model_suggestions(),
+        )
+        d.text_input(
+            "tts_device",
+            title="TTS Output Device",
+            suggestions=self._output_device_suggestions(),
         )
         d.json_editor(
             "keywords",
@@ -1224,6 +1349,18 @@ class VoiceAgentType(resource_types.ResourceType):
             "output_tokens",
             title="Max Output Tokens",
             default=str(raw.get("output_tokens") or DEFAULT_OUTPUT_TOKENS),
+        )
+        d.text_input(
+            "tts_model",
+            title="TTS Model",
+            default=str(raw.get("tts_model") or ""),
+            suggestions=self._tts_model_suggestions(),
+        )
+        d.text_input(
+            "tts_device",
+            title="TTS Output Device",
+            default=str(raw.get("tts_device") or ""),
+            suggestions=self._output_device_suggestions(),
         )
         d.json_editor(
             "keywords",
@@ -1302,6 +1439,16 @@ async def list_devices():
     return quart.jsonify({"status": "ok", "devices": devices})
 
 
+@api_bp.route("/output-devices", methods=["GET"])
+async def list_output_devices():
+    """Every PortAudio output device, for the console's datalist."""
+    error = _check_admin()
+    if error is not None:
+        return error
+    devices = await asyncio.to_thread(list_portaudio_output_devices)
+    return quart.jsonify({"status": "ok", "devices": devices})
+
+
 @api_bp.route("/shortcuts", methods=["GET"])
 async def list_shortcuts():
     """Every Chandler shortcut code that currently has a listener."""
@@ -1315,10 +1462,11 @@ async def list_shortcuts():
 
 @api_bp.route("/meta", methods=["GET"])
 async def api_meta():
-    """Backends and numeric limits, so the console has one source of truth."""
+    """Backends, limits, and TTS models, so the console has one source."""
     error = _check_admin()
     if error is not None:
         return error
+    tts_models = await asyncio.to_thread(list_tts_models)
     return quart.jsonify(
         {
             "status": "ok",
@@ -1333,6 +1481,7 @@ async def api_meta():
                 "max": MAX_OUTPUT_TOKENS,
                 "default": DEFAULT_OUTPUT_TOKENS,
             },
+            "tts_models": tts_models,
         }
     )
 

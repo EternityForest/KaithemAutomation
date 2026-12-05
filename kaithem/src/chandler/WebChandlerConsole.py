@@ -218,9 +218,13 @@ class WebConsole(ChandlerConsole.ChandlerConsole):
         self.linkSend(["alerts", m])
 
     @override
-    def linkSend(self, data: list[Any]):
+    def linkSend(
+        self, data: list[Any], exclude_connection_id: str | None = None
+    ):
         if self.link:
-            return self.link.send(data)
+            return self.link.send(
+                data, exclude_connection_id=exclude_connection_id
+            )
 
     @override
     def linkSendTo(self, data: list[Any], target: str):
@@ -576,7 +580,10 @@ class WebConsole(ChandlerConsole.ChandlerConsole):
                     pass
 
             cues[msg[1]].set_value_immediate(msg[2], msg[3], ch, v)
-            self.linkSend(["scv", msg[1], msg[2], msg[3], ch, v])
+            self.linkSend(
+                ["scv", msg[1], msg[2], msg[3], ch, v],
+                exclude_connection_id=sessionid,
+            )
 
             if v is None:
                 # Set of values in the metadata changed

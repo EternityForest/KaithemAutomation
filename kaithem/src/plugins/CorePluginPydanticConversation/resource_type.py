@@ -31,6 +31,7 @@ from kaithem.api.web import dialogs
 from . import conversation as conversation_registry
 from . import tools
 from .models import ConversationConfig
+from .skills import discover_skills
 
 logger = structlog.get_logger(__name__)
 
@@ -46,6 +47,10 @@ DEFAULT_WORKSPACE = "."
 #: travels in URLs, so it stays deliberately conservative.
 _AGENT_ID_RE = re.compile(r"[A-Za-z0-9._-]+")
 _MAX_AGENT_ID = 128
+
+#: Prefix of the form field of one skill checkbox.  Skill names cannot
+#: contain an underscore, so the prefixed name is unambiguous.
+_SKILL_FIELD_PREFIX = "skills__"
 
 
 def parse_permissions(value: Any) -> list[str]:
@@ -73,6 +78,29 @@ def parse_stored_tools(value: Any) -> dict[str, bool]:
     if not isinstance(value, dict):
         return {}
     return {str(key): bool(enabled) for key, enabled in value.items()}
+
+
+def parse_stored_skills(value: Any) -> list[str] | None:
+    """Coerce a stored ``skills`` value into an ordered name list.
+
+    ``None`` means no selection was ever saved, which keeps offering every
+    discovered skill.  A stored list is trimmed, de-duplicated, and kept in
+    its original order.
+    """
+    if value is None:
+        return None
+    if isinstance(value, str):
+        parts = value.replace(",", " ").split()
+    elif isinstance(value, list | tuple):
+        parts = [str(item) for item in value]
+    else:
+        return None
+    result: list[str] = []
+    for part in parts:
+        part = part.strip()
+        if part and part not in result:
+            result.append(part)
+    return result
 
 
 def parse_agent_id(value: Any) -> str:
@@ -131,6 +159,18 @@ def _tools_from_request(
     return result
 
 
+def _skills_from_request(kwargs: dict[str, Any]) -> list[str]:
+    """The ordered skill names whose checkboxes were submitted."""
+    result: list[str] = []
+    for key in kwargs:
+        if not key.startswith(_SKILL_FIELD_PREFIX):
+            continue
+        name = str(key[len(_SKILL_FIELD_PREFIX) :]).strip()
+        if name and name not in result:
+            result.append(name)
+    return result
+
+
 def _model_suggestions() -> list[tuple[str, str]]:
     return [(tag, f"{tag} (globally configured)") for tag in ai.MODEL_TAGS]
 
@@ -170,6 +210,7 @@ class ConversationType(resource_types.ResourceType):
             system_prompt=str(raw.get("system_prompt") or ""),
             workspace=resolve_workspace(module, resource, raw.get("workspace")),
             tools=parse_stored_tools(raw.get("tools")),
+            skills=parse_stored_skills(raw.get("skills")),
         )
 
     def _add_tool_checkboxes(
@@ -184,6 +225,44 @@ class ConversationType(resource_types.ResourceType):
                 title=spec.label,
                 default=bool(enabled),
             )
+
+    def _add_skill_checkboxes(
+        self,
+        d: dialogs.SimpleDialog,
+        workspace: str,
+        current: list[str] | None,
+    ) -> None:
+        """One checkbox per discovered Agent Skill, plus any missing names.
+
+        A conversation with no stored selection gets every skill the agent
+        would normally be offered checked.  A stored name that no longer
+        exists is still shown, checked, so unchecking it removes it.
+        """
+        found = discover_skills(workspace)
+        enabled = (
+            set(current)
+            if current is not None
+            else {skill.name for skill in found}
+        )
+        d.text("Skills")
+        for skill in found:
+            description = " ".join(skill.description.split())
+            d.checkbox(
+                f"{_SKILL_FIELD_PREFIX}{skill.name}",
+                title=f"{skill.name} — {description}",
+                default=skill.name in enabled,
+            )
+        found_names = {skill.name for skill in found}
+        for name in current or ():
+            if name in found_names:
+                continue
+            d.checkbox(
+                f"{_SKILL_FIELD_PREFIX}{name}",
+                title=f"{name} — missing (not found in the workspace)",
+                default=True,
+            )
+        if not found and not current:
+            d.text("No Agent Skills were found in this workspace.")
 
     # -- lifecycle --------------------------------------------------------
 
@@ -256,6 +335,9 @@ class ConversationType(resource_types.ResourceType):
         )
         d.text_input("system_prompt", title="System Prompt", multiline=True)
         self._add_tool_checkboxes(d, {})
+        self._add_skill_checkboxes(
+            d, resolve_workspace(module, path, DEFAULT_WORKSPACE), None
+        )
         d.submit_button("Save")
         return d.render(self.get_create_target(module, path))
 
@@ -308,6 +390,11 @@ class ConversationType(resource_types.ResourceType):
             multiline=True,
         )
         self._add_tool_checkboxes(d, parse_stored_tools(raw.get("tools")))
+        self._add_skill_checkboxes(
+            d,
+            resolve_workspace(module, resource, raw.get("workspace")),
+            parse_stored_skills(raw.get("skills")),
+        )
         if conversation_id:
             d.link("Open Chat", f"/conversations/{conversation_id}")
         d.submit_button("Save")
@@ -350,6 +437,7 @@ class ConversationType(resource_types.ResourceType):
         raw["system_prompt"] = str(kwargs.get("system_prompt") or "").strip()
         raw["workspace"] = str(kwargs.get("workspace") or "").strip()
         raw["tools"] = _tools_from_request(raw.get("tools"), kwargs)
+        raw["skills"] = _skills_from_request(kwargs)
         return raw
 
     def on_create_request(self, module, resource, kwargs):

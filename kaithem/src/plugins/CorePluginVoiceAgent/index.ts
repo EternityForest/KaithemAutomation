@@ -14,6 +14,7 @@ import {
   getMeta,
   getState,
   listDevices,
+  listOutputDevices,
   listShortcuts,
   sendTranscript,
   setConfig,
@@ -29,6 +30,7 @@ import {
   type SessionEvent,
   type StateEvent,
   type TranscriptEvent,
+  type TtsModel,
   type VoiceConfigPatch,
   type VoiceMeta,
   type VoiceState,
@@ -52,6 +54,8 @@ interface Form {
   wake_timeout: string;
   agent_id: string;
   output_tokens: string;
+  tts_model: string;
+  tts_device: string;
   keywords: KeywordMapping[];
 }
 
@@ -65,6 +69,8 @@ function blankForm(): Form {
     wake_timeout: "3",
     agent_id: "",
     output_tokens: "240",
+    tts_model: "",
+    tts_device: "",
     keywords: [],
   };
 }
@@ -77,6 +83,8 @@ function formFromState(state: VoiceState): Form {
     wake_timeout: String(state.wake_timeout),
     agent_id: state.agent_id,
     output_tokens: String(state.output_tokens),
+    tts_model: state.tts_model,
+    tts_device: state.tts_device,
     keywords: state.keywords.map((mapping) => ({ ...mapping })),
   };
 }
@@ -100,6 +108,7 @@ export class VoiceAgent extends LitElement {
     form: { state: true },
     meta: { state: true },
     devices: { state: true },
+    outputDevices: { state: true },
     shortcuts: { state: true },
     logs: { state: true },
     connected: { state: true },
@@ -121,6 +130,7 @@ export class VoiceAgent extends LitElement {
   declare form: Form;
   declare meta: VoiceMeta | null;
   declare devices: AudioDevice[];
+  declare outputDevices: AudioDevice[];
   declare shortcuts: string[];
   declare logs: LogEntry[];
   declare connected: boolean;
@@ -141,6 +151,9 @@ export class VoiceAgent extends LitElement {
   private readonly deviceListId = `va-devices-${Math.random()
     .toString(36)
     .slice(2)}`;
+  private readonly outputDeviceListId = `va-output-devices-${Math.random()
+    .toString(36)
+    .slice(2)}`;
   private readonly shortcutListId = `va-shortcuts-${Math.random()
     .toString(36)
     .slice(2)}`;
@@ -151,6 +164,7 @@ export class VoiceAgent extends LitElement {
     this.form = blankForm();
     this.meta = null;
     this.devices = [];
+    this.outputDevices = [];
     this.shortcuts = [];
     this.logs = [];
     this.connected = false;
@@ -195,9 +209,10 @@ export class VoiceAgent extends LitElement {
       return;
     }
     try {
-      const [meta, devices, shortcuts] = await Promise.all([
+      const [meta, devices, outputDevices, shortcuts] = await Promise.all([
         getMeta(),
         listDevices(),
+        listOutputDevices(),
         listShortcuts(),
       ]);
       if (this.destroyed) {
@@ -205,6 +220,7 @@ export class VoiceAgent extends LitElement {
       }
       this.meta = meta;
       this.devices = devices;
+      this.outputDevices = outputDevices;
       this.shortcuts = shortcuts;
       this.form = { ...blankForm(), backend: meta.backends[0] ?? "cactus-vad" };
 
@@ -320,6 +336,8 @@ export class VoiceAgent extends LitElement {
         wake_timeout: this.form.wake_timeout.trim(),
         agent_id: this.form.agent_id.trim(),
         output_tokens: this.form.output_tokens.trim(),
+        tts_model: this.form.tts_model.trim(),
+        tts_device: this.form.tts_device.trim(),
         keywords: this.form.keywords.map((mapping) => ({
           keyword: mapping.keyword.trim(),
           shortcut: mapping.shortcut.trim(),
@@ -423,7 +441,7 @@ export class VoiceAgent extends LitElement {
             ? html`<div class="va-banner va-notice">${this.notice}</div>`
             : nothing}
           ${this.renderRecognition()} ${this.renderKeywords()}
-          ${this.renderAgent()} ${this.renderFeed()}
+          ${this.renderAgent()} ${this.renderSpeech()} ${this.renderFeed()}
         </main>
       </div>
     `;
@@ -663,6 +681,59 @@ export class VoiceAgent extends LitElement {
                 output_tokens: (e.target as HTMLInputElement).value,
               })}"
           >
+        </div>
+      </section>
+    `;
+  }
+
+  private renderSpeech(): TemplateResult {
+    const models: TtsModel[] = this.meta?.tts_models ?? [];
+    return html`
+      <section class="card va-section">
+        <h2>Speech output</h2>
+        <p class="va-hint">
+          Agent responses are spoken through the TTS plugin when a model is
+          selected.
+        </p>
+        <div class="va-field">
+          <label for="va-tts-model">TTS model</label>
+          <select
+            id="va-tts-model"
+            class="w-full"
+            .value="${this.form.tts_model}"
+            @change="${(e: Event) =>
+              this.editForm({
+                tts_model: (e.target as HTMLSelectElement).value,
+              })}"
+          >
+            <option value="">None</option>
+            ${models.map((model) => {
+              const size = model.size > 0 ? ` ${model.size}MB` : "";
+              return html`<option value="${model.name}">
+                ${model.name}${size}
+              </option>`;
+            })}
+          </select>
+        </div>
+        <div class="va-field">
+          <label for="va-tts-device">Output device</label>
+          <input
+            id="va-tts-device"
+            class="w-full"
+            list="${this.outputDeviceListId}"
+            placeholder="System default"
+            .value="${this.form.tts_device}"
+            @input="${(e: Event) =>
+              this.editForm({
+                tts_device: (e.target as HTMLInputElement).value,
+              })}"
+          >
+          <datalist id="${this.outputDeviceListId}">
+            ${this.outputDevices.map(
+              (device) =>
+                html`<option value="${device.name}">${device.name}</option>`,
+            )}
+          </datalist>
         </div>
       </section>
     `;

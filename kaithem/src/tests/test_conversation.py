@@ -35,12 +35,19 @@ from pydantic_ai.messages import (
 
 from kaithem.api import ai, settings
 from kaithem.api.modules import filename_for_file_resource
+from kaithem.api.web import dialogs
 from kaithem.src.plugins import CorePluginPydanticConversation as plugin
 from kaithem.src.plugins.CorePluginPydanticConversation import (
     agent as agent_module,
 )
 from kaithem.src.plugins.CorePluginPydanticConversation import (
     conversation as registry,
+)
+from kaithem.src.plugins.CorePluginPydanticConversation import (
+    resource_type as resource_module,
+)
+from kaithem.src.plugins.CorePluginPydanticConversation import (
+    skills as skills_module,
 )
 from kaithem.src.plugins.CorePluginPydanticConversation import (
     tools as tools_module,
@@ -60,6 +67,7 @@ from kaithem.src.plugins.CorePluginPydanticConversation.resource_type import (
     ConversationType,
     parse_agent_id,
     parse_permissions,
+    parse_stored_skills,
     parse_stored_tools,
     resolve_workspace,
 )
@@ -470,6 +478,37 @@ def test_parse_stored_tools():
     }
 
 
+def test_parse_stored_skills():
+    # No stored selection means every discovered skill is still offered.
+    assert parse_stored_skills(None) is None
+    assert parse_stored_skills({"nope": True}) is None
+    assert parse_stored_skills(
+        [" code-review ", "code-review", "", "docs"]
+    ) == ["code-review", "docs"]
+    assert parse_stored_skills("code-review, docs") == [
+        "code-review",
+        "docs",
+    ]
+
+
+def test_conversation_config_keeps_skill_selection():
+    assert ConversationConfig(id="x").skills is None
+    config = ConversationConfig(id="x", skills=["code-review", "gone"])
+    assert config.skills == ["code-review", "gone"]
+    assert config.skills is not None
+    assert "gone" in config.skills
+
+
+def test_request_data_stores_skill_checkboxes():
+    raw = ConversationType()._request_data(
+        {"data": {"id": "x", "skills": ["gone"]}},
+        {"skills__code-review": "on", "skills__gone": "on"},
+    )
+    assert raw["skills"] == ["code-review", "gone"]
+    # Unchecking every skill stores an explicit empty selection.
+    assert ConversationType()._request_data({}, {})["skills"] == []
+
+
 def test_conversation_config_tolerates_unknown_tools():
     config = ConversationConfig(
         id="x", tools={"time": False, "some_future_tool": True}
@@ -675,6 +714,92 @@ def test_workspace_context_capabilities_include_skills_and_agents_md():
     capabilities = agent_module.workspace_context_capabilities()
     names = {type(capability).__name__ for capability in capabilities}
     assert names == {"Skills", "RepoContext"}
+    skills_capability = next(
+        capability
+        for capability in capabilities
+        if type(capability).__name__ == "Skills"
+    )
+    # No stored selection still means every discovered skill is offered.
+    assert skills_capability.include is None
+
+
+def test_workspace_context_capabilities_select_named_skills():
+    capabilities = agent_module.workspace_context_capabilities(
+        ["code-review", "gone"]
+    )
+    skills_capability = next(
+        capability
+        for capability in capabilities
+        if type(capability).__name__ == "Skills"
+    )
+    assert skills_capability.include == frozenset({"code-review", "gone"})
+    # A name with no matching skill must not fail the run.
+    assert skills_capability.unknown_names == "skip"
+
+
+async def test_load_skills_discovers_names_and_descriptions(workspace):
+    for name, description in (
+        ("alpha", "Alpha does things"),
+        ("beta", "Beta does other things"),
+    ):
+        directory = os.path.join(workspace, ".agents", "skills", name)
+        os.makedirs(directory)
+        with open(os.path.join(directory, "SKILL.md"), "w") as handle:
+            handle.write(
+                f"---\nname: {name}\ndescription: {description}\n---\nBody\n"
+            )
+    found = await skills_module.load_skills(workspace)
+    assert [(skill.name, skill.description) for skill in found] == [
+        ("alpha", "Alpha does things"),
+        ("beta", "Beta does other things"),
+    ]
+
+
+def test_discover_skills_ignores_a_missing_workspace():
+    assert skills_module.discover_skills("") == []
+    assert skills_module.discover_skills("/no/such/workspace") == []
+
+
+def _skill_dialog(monkeypatch, found, current):
+    """A dialog holding the skill checkboxes for one stored selection."""
+    monkeypatch.setattr(
+        resource_module, "discover_skills", lambda _workspace: found
+    )
+    monkeypatch.setattr(
+        dialogs.SimpleDialog, "is_disabled_by_default", lambda self: False
+    )
+    d = dialogs.SimpleDialog("Skills")
+    ConversationType()._add_skill_checkboxes(d, "/workspace", current)
+    return d
+
+
+def test_skill_checkboxes_show_names_and_descriptions(monkeypatch):
+    found = [
+        skills_module.SkillInfo("alpha", "Alpha does things"),
+        skills_module.SkillInfo("beta", "Beta does other things"),
+    ]
+    # With no stored selection every discovered skill is checked.
+    d = _skill_dialog(monkeypatch, found, None)
+    titles = [title for title, _markup in d.items]
+    assert "alpha — Alpha does things" in titles
+    assert "beta — Beta does other things" in titles
+    assert set(d.default_return_value) == {"skills__alpha", "skills__beta"}
+
+
+def test_skill_checkboxes_show_missing_names(monkeypatch):
+    found = [skills_module.SkillInfo("alpha", "Alpha does things")]
+    d = _skill_dialog(monkeypatch, found, ["alpha", "gone"])
+    titles = [title for title, _markup in d.items]
+    assert "gone — missing (not found in the workspace)" in titles
+    # The found skill stays checked, the missing one is still offered so
+    # unchecking it removes the stale name.
+    assert set(d.default_return_value) == {
+        "skills__alpha",
+        "skills__gone",
+    }
+    # A discovered skill outside the stored selection is left unchecked.
+    d = _skill_dialog(monkeypatch, found, ["gone"])
+    assert d.default_return_value == {"skills__gone": ""}
 
 
 def test_build_agent_creates_a_missing_workspace_folder(workspace):

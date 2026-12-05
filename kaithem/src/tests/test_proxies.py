@@ -73,14 +73,22 @@ class EchoBackend:
                     "body": body.decode("latin-1"),
                 }
             ).encode()
+            response_headers = [
+                (b"content-type", b"application/json"),
+                (b"x-backend", b"echo"),
+            ]
+            # Tests drive Set-Cookie by sending this request header; the
+            # backend echoes it back as one or more Set-Cookie lines.
+            for cookie in headers.get("x-test-set-cookie", "").split("||"):
+                if cookie:
+                    response_headers.append(
+                        (b"set-cookie", cookie.encode("latin-1"))
+                    )
             await send(
                 {
                     "type": "http.response.start",
                     "status": 200,
-                    "headers": [
-                        (b"content-type", b"application/json"),
-                        (b"x-backend", b"echo"),
-                    ],
+                    "headers": response_headers,
                 }
             )
             await send({"type": "http.response.body", "body": payload})
@@ -275,8 +283,12 @@ def test_proxy_validates_arguments():
 
     with pytest.raises(ValueError):
         Proxy(path="no-leading-slash", target="http://127.0.0.1:1")
-    with pytest.raises(ValueError):
-        Proxy(path="/trailing/", target="http://127.0.0.1:1")
+    # A trailing slash is normalized away rather than rejected.
+    normalized = Proxy(path="/ok/", target="http://127.0.0.1:1")
+    try:
+        assert normalized.path == "/ok"
+    finally:
+        normalized.close()
     with pytest.raises(ValueError):
         Proxy(path="/ok", target="ftp://127.0.0.1:1")
     with pytest.raises(ValueError):
@@ -379,6 +391,96 @@ def test_proxy_keeps_other_cookies(echo_backend):
         proxy.close()
 
 
+def _set_cookie_for(path: str, cookie: str) -> niquests.Response:
+    return _request(path + "/", headers={"x-test-set-cookie": cookie})
+
+
+def test_proxy_scopes_cookie_path_to_mount(echo_backend):
+    from kaithem.api.proxies import Proxy
+
+    path = _unique_path()
+    proxy = Proxy(path=path, target=echo_backend["http_target"])
+    try:
+        # An explicit root path is rebased onto the mount boundary.
+        response = _set_cookie_for(path, "session=abc; Path=/")
+        assert response.headers["set-cookie"] == f"session=abc; Path={path}"
+
+        # A cookie with its own path keeps that scope beneath the mount.
+        response = _set_cookie_for(path, "session=abc; Path=/sub")
+        assert response.headers["set-cookie"] == (
+            f"session=abc; Path={path}/sub"
+        )
+
+        # A backend that already knows the mount prefix is not doubled.
+        response = _set_cookie_for(
+            path,
+            f"session=abc; Path={path}/sub",
+        )
+        assert response.headers["set-cookie"] == (
+            f"session=abc; Path={path}/sub"
+        )
+
+        # With no Path attribute the browser default is already scoped to
+        # the request path, so the header is left alone.
+        response = _set_cookie_for(path, "session=abc")
+        assert response.headers["set-cookie"] == "session=abc"
+    finally:
+        proxy.close()
+
+
+def test_proxy_prefixes_only_httponly_cookie_names(echo_backend):
+    from kaithem.api.proxies import Proxy
+
+    path = _unique_path()
+    proxy = Proxy(path=path, target=echo_backend["http_target"])
+    try:
+        response = _set_cookie_for(path, "session=abc; HttpOnly; Path=/")
+        set_cookie = response.headers["set-cookie"]
+        name = set_cookie.split("=", 1)[0]
+        assert name.startswith("proxy-")
+        assert name.endswith("-session")
+        assert f"Path={path}" in set_cookie
+
+        # Non-HttpOnly cookies must keep their names so page JavaScript
+        # can still read them.
+        response = _set_cookie_for(path, "visible=1; Path=/")
+        assert response.headers["set-cookie"] == f"visible=1; Path={path}"
+    finally:
+        proxy.close()
+
+
+def test_proxy_unmaps_prefixed_cookies_and_prefers_prefixed(echo_backend):
+    from kaithem.api.proxies import Proxy
+
+    path = _unique_path()
+    proxy = Proxy(path=path, target=echo_backend["http_target"])
+    try:
+        # Learn the name the proxy assigns to an HttpOnly cookie.
+        response = _set_cookie_for(path, "session=good; HttpOnly; Path=/")
+        prefixed = response.headers["set-cookie"].split("=", 1)[0]
+        assert prefixed != "session"
+
+        response = _request(
+            path + "/",
+            headers={
+                "Cookie": (
+                    f"{prefixed}=good; session=bad; other=1; "
+                    "kaithem_auth=ignored"
+                )
+            },
+        )
+        cookie = _backend_json(response)["headers"].get("cookie", "")
+        # The prefixed cookie is restored and wins over the conflicting
+        # unprefixed one.
+        assert "session=good" in cookie
+        assert "session=bad" not in cookie
+        assert prefixed not in cookie
+        assert "other=1" in cookie
+        assert "kaithem_auth" not in cookie
+    finally:
+        proxy.close()
+
+
 def test_proxy_is_admin_false_for_plain_user(echo_backend):
     from kaithem.api.proxies import Proxy
 
@@ -474,28 +576,27 @@ def test_proxy_unix_socket(echo_backend):
 def test_proxy_set_target_switches_backend(echo_backend):
     from kaithem.api.proxies import Proxy
 
-    subdomain = _unique_subdomain()
-    proxy = Proxy(subdomain=subdomain, target=echo_backend["http_target"])
+    path = _unique_path()
+    proxy = Proxy(path=path, target=echo_backend["http_target"])
     try:
-        host = f"{subdomain}.localhost:8002"
         http_host = echo_backend["http_target"].split("//")[1]
 
         # Starts out talking to the TCP backend: the upstream Host header
         # is the TCP authority.
-        body = _backend_json(_request(host, "/"))
+        body = _backend_json(_request(path))
         assert body["headers"]["host"] == http_host
 
         # Switch to the unix socket.  Reusing the same proxy and its
         # already-created session must still reach the unix backend.
         proxy.set_target(echo_backend["unix_target"])
         assert proxy.target == echo_backend["unix_target"]
-        body = _backend_json(_request(host, "/"))
+        body = _backend_json(_request(path))
         assert body["headers"]["host"] == "localhost"
 
         # And switch back to TCP again.
         proxy.set_target(echo_backend["http_target"])
         assert proxy.target == echo_backend["http_target"]
-        body = _backend_json(_request(host, "/"))
+        body = _backend_json(_request(path))
         assert body["headers"]["host"] == http_host
     finally:
         proxy.close()
@@ -504,16 +605,15 @@ def test_proxy_set_target_switches_backend(echo_backend):
 def test_proxy_set_target_rejects_invalid(echo_backend):
     from kaithem.api.proxies import Proxy
 
-    subdomain = _unique_subdomain()
-    proxy = Proxy(subdomain=subdomain, target=echo_backend["http_target"])
+    path = _unique_path()
+    proxy = Proxy(path=path, target=echo_backend["http_target"])
     try:
         with pytest.raises(ValueError):
             proxy.set_target("ftp://127.0.0.1:1")
         # A rejected target leaves the working one in place.
         assert proxy.target == echo_backend["http_target"]
-        host = f"{subdomain}.localhost:8002"
         http_host = echo_backend["http_target"].split("//")[1]
-        body = _backend_json(_request(host, "/"))
+        body = _backend_json(_request(path))
         assert body["headers"]["host"] == http_host
     finally:
         proxy.close()
@@ -522,12 +622,12 @@ def test_proxy_set_target_rejects_invalid(echo_backend):
 def test_proxy_set_target_websocket(echo_backend):
     from kaithem.api.proxies import Proxy
 
-    subdomain = _unique_subdomain()
+    path = _unique_path()
     token = _admin_token()
-    proxy = Proxy(subdomain=subdomain, target=echo_backend["http_target"])
+    proxy = Proxy(path=path, target=echo_backend["http_target"])
     try:
         proxy.set_target(echo_backend["unix_target"])
-        uri = f"ws://{subdomain}.localhost:8002/ws"
+        uri = f"ws://{SERVER_HOST}{path}/ws"
         with sync_ws_connect(
             uri,
             sock=_ws_socket(),
@@ -724,27 +824,24 @@ def test_path_proxy_registers_and_closes(echo_backend):
     )
 
     assert _path_apps.get(prefix) is proxy
-    assert all_apps.get("proxy_path_" + prefix.strip("/").replace("/", "_"))
+    assert all_apps.get(("proxy" + prefix).replace("/", "_"))
 
-    # Paths under the prefix reach the backend unchanged.
-    body = _backend_json(_request("localhost:8002", prefix + "/deep/path"))
-    assert body["path"] == prefix + "/deep/path"
+    # Paths under the prefix reach the backend with the prefix removed.
+    body = _backend_json(_request(prefix + "/deep/path"))
+    assert body["path"] == "/deep/path"
 
     # The prefix itself is served too, and the apps page links to it.
-    response = _request("localhost:8002", "/apps", token=token)
+    response = _request("/apps", token=token)
     assert response.status_code == 200
     assert f'"{prefix}/"' in response.text or prefix in response.text
 
     proxy.close()
 
     assert _path_apps.get(prefix) is None
-    assert (
-        all_apps.get("proxy_path_" + prefix.strip("/").replace("/", "_"))
-        is None
-    )
+    assert all_apps.get(("proxy" + prefix).replace("/", "_")) is None
 
     # The mount is gone, so the path falls through to the ordinary router.
-    response = _request("localhost:8002", prefix + "/deep/path")
+    response = _request(prefix + "/deep/path")
     assert response.status_code == 404
 
     proxy.close()
@@ -758,14 +855,11 @@ def test_path_proxy_does_not_match_sibling_prefix(echo_backend):
     proxy = PathProxy(prefix=prefix, target=echo_backend["http_target"])
     try:
         # A longer name sharing the prefix text must not be captured.
-        assert _request("localhost:8002", prefix + "x").status_code == 404
-        assert _request("localhost:8002", prefix + "/ok").status_code == 200
+        assert _request(prefix + "x").status_code == 404
+        assert _request(prefix + "/ok").status_code == 200
     finally:
         proxy.close()
-        assert (
-            all_apps.get("proxy_path_" + prefix.strip("/").replace("/", "_"))
-            is None
-        )
+        assert all_apps.get(("proxy" + prefix).replace("/", "_")) is None
 
 
 def test_path_proxy_login_redirect_is_root_relative(echo_backend):
@@ -778,12 +872,12 @@ def test_path_proxy_login_redirect_is_root_relative(echo_backend):
         permissions=["system_admin"],
     )
     try:
-        response = _request("localhost:8002", prefix + "/secret")
+        response = _request(prefix + "/secret")
         assert response.status_code == 302
         assert response.headers["location"].startswith("/login?go=")
 
         # A URL containing "login" gets a plain 403 instead of a loop.
-        assert _request("localhost:8002", prefix + "/login").status_code == 403
+        assert _request(prefix + "/login").status_code == 403
     finally:
         proxy.close()
 

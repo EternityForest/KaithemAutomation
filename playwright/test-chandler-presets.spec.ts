@@ -158,16 +158,21 @@ test('test', async ({ page }) => {
     .getByTestId('details-fixture-channels-summary')
     .locator('summary')
     .click();
+  await waitForTasks(page);
+
   await page
     .locator('div')
     .filter({ hasText: /^blue0\.000$/ })
     .getByRole('slider')
     .fill('253');
+  await waitForTasks(page);
   await page
     .locator('div')
     .filter({ hasText: /^green0\.000$/ })
     .getByRole('slider')
     .fill('255');
+
+  await sleep(500);
 
   await waitForTasks(page);
 

@@ -95,7 +95,9 @@
 
 <script setup>
 
-import SmoothRange  from "../../vue/smooth-range.vue";
+import SmoothRange from "../../vue/smooth-range.vue";
+import { setCueValue } from "./boardapi.mjs";
+
   const props = defineProps({
     chinfo: Object,
     currentcueid: Number,
@@ -120,11 +122,12 @@ function promptExactVal (cue, effect, u, v) {
 function setCueVal (sc, effect, u, ch, value) {
     // console.log(sc, effect, u, ch, value);
     if (props.fixcmd["__preset__"] && props.fixcmd["__preset__"].length > 0) {
-      globalThis.api_link.send(["scv",sc, effect,  u, "__preset__", null]);
+      setCueValue(sc,effect,u, "__preset__", null, true)
     }
 
     value = Number.isNaN(Number.parseFloat(value)) ? value : Number.parseFloat(value);
-    globalThis.api_link.send(["scv", sc,effect, u, ch, value]);
+    setCueValue(sc,effect,u, ch, value, true)
+
   }
 
   //Returns new value mapped into the range when user clicks to change the range of a custom val

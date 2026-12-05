@@ -17,6 +17,7 @@ const NEW_TAG = 'localhost/kaithem-pm-e2e:test';
 // The exported filename sanitises the reference and appends the arch.
 const TAR_NAME = 'ghcr.io-kljensen-hello-world-http-latest-amd64.tar';
 const TAR_PATH = path.resolve('playwright/resources', TAR_NAME);
+const IN_CONT_TAR_PATH = "/workspace/KaithemAutomation/playwright/resources/" + TAR_NAME;
 const EXPORT_PATH = '/dev/shm/pm-export.tar';
 
 function rowFor(page: Page, tag: string): Locator {
@@ -119,7 +120,7 @@ test('uploads, exports, tags, deletes, and pulls an OCI archive', async ({
   expect(await rowTags(page)).toEqual(baseline);
 
   // Pull the fixture straight from its OCI archive, by absolute path.
-  await pull(page, `oci-archive:${TAR_PATH}:${TEST_TAG}`);
+  await pull(page, `oci-archive:${IN_CONT_TAR_PATH}:${TEST_TAG}`);
   await expect(rowFor(page, TEST_TAG)).toBeVisible();
   expect(await rowTags(page)).toHaveLength(baseline.length + 1);
 

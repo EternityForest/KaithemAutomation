@@ -410,6 +410,7 @@ import {
   doSerialized,
   plugin_info,
   getPluginSchema,
+  setCueValue
 } from "./boardapi.mjs";
 
 import { ref } from "vue";
@@ -459,12 +460,7 @@ function showPresetDialog(fixture, effect, values, destination) {
   selectingPresetForOldValue.value = values;
   selectingPresetFor.value = fixture;
 }
-function setCueValue(sc, effect, u, ch, value) {
-  value = Number.isNaN(Number.parseFloat(value))
-    ? value
-    : Number.parseFloat(value);
-  globalThis.api_link.send(["scv", sc, effect, u, ch, value]);
-}
+
 
 function addValueToCue(effect) {
   if (!newcueu.value) {
@@ -476,7 +472,8 @@ function addValueToCue(effect) {
     effect,
     newcueu.value,
     newcuevnumber.value,
-    0
+    0,
+    true
   );
 }
 
@@ -510,7 +507,9 @@ function addTagToCue(effect) {
     return;
   }
 
-  setCueValue(currentcueid.value, effect, newcuetag.value, "value", 0);
+  setCueValue(currentcueid.value, effect, newcuetag.value, "value", 0,
+    true
+  );
 }
 
 import ComboBox from "../../vue/combo-box.vue";

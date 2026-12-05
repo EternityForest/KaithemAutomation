@@ -296,6 +296,7 @@ class Conversation:
             api_key=api_key,
             system_prompt=self.config.system_prompt,
             workspace=workspace,
+            skills=self.config.skills,
             extras=extras,
         )
 

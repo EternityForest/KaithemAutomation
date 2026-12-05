@@ -556,7 +556,7 @@ export class PresentationAdmin extends LitElement {
 
           <section class="ps-panel">
             <details>
-              <summary><h3>State</h3></summary>
+              <summary data-testid="state-panel-summary"><h3>State</h3></summary>
               <div class="ps-kv-group">
                 <span class="ps-kv-group__label">Current</span>
                 ${this.renderStateList(this.currentState, 'state-current')}

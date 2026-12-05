@@ -29,6 +29,8 @@ services:
       # default path the test resolves.
       - ${KAITHEM_BT_RUNTIME_DIR:-/tmp/kaithem-bt}:/tmp/kaithem-bt:ro
 
+      - /dev/shm:/dev/shm
+
     working_dir: /work
     network_mode: host
 
@@ -125,6 +127,7 @@ services:
       - /app-home/Music
       - /app-home/Videos
       - /app-home/Pictures
+      - ./../../KaithemAutomation/.kaithem-podman-storage-in-container/:/workspace/KaithemAutomation/.kaithem-podman-storage/
 
   kaithem-kiosk:
     restart: "no"

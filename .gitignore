@@ -20,6 +20,7 @@ result/**
 .test_venvs
 .uv
 .kaithem-podman-storage/
+.kaithem-podman-storage-in-container/
 node_modules/
 /test-results/
 /playwright-report/

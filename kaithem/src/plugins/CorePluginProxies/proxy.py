@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import re
 import threading
 import time
@@ -144,15 +145,94 @@ def _request_url(scope: Scope) -> str:
     return url
 
 
-def _strip_auth_cookie(cookie_header: str) -> str:
-    """Remove the Kaithem auth cookie from a Cookie header value."""
-    kept = []
+def _cookie_prefix_for_path(path: str) -> str:
+    """Return the cookie-name namespace used for a proxy mounted at ``path``.
+
+    HttpOnly cookies set by a backend are renamed with this prefix so that
+    backends sharing the Kaithem host cannot collide, and so that page
+    JavaScript never sees them.  The short hash keeps distinct mount paths
+    from collapsing to the same sanitized name.
+    """
+    sanitized = re.sub(r"[^A-Za-z0-9_]", "_", path.strip("/"))
+    digest = hashlib.sha256(path.encode("utf-8")).hexdigest()[:8]
+    return f"proxy-{sanitized}-{digest}-"
+
+
+def _scoped_cookie_path(mount_path: str, cookie_path: str) -> str:
+    """Rebase a backend cookie ``Path`` beneath ``mount_path``.
+
+    A cookie scoped to ``/`` becomes scoped to the mount boundary, and one
+    scoped to ``/sub`` becomes ``<mount>/sub``.  A path that is already
+    beneath the mount is left alone so backends that know their own prefix
+    are not double-prefixed.
+    """
+    if not cookie_path.startswith("/"):
+        cookie_path = "/" + cookie_path
+    if cookie_path == mount_path or cookie_path.startswith(mount_path + "/"):
+        return cookie_path
+    if cookie_path == "/":
+        return mount_path
+    return mount_path + cookie_path
+
+
+def _process_request_cookies(cookie_header: str, prefix: str) -> str:
+    """Build the Cookie header forwarded to the backend.
+
+    The Kaithem auth cookie is dropped, and cookies that were renamed with
+    ``prefix`` on the way out are restored to their original names.  If the
+    browser also sends an unprefixed cookie with the same name, the
+    prefixed one wins.
+    """
+    kept: list[tuple[str, str]] = []
+    mapped: dict[str, str] = {}
     for part in cookie_header.split(";"):
-        name = part.split("=", 1)[0].strip()
+        part = part.strip()
+        if not part:
+            continue
+        name, sep, value = part.partition("=")
+        name = name.strip()
         if name == _AUTH_COOKIE_NAME:
             continue
-        kept.append(part)
-    return ";".join(kept).strip()
+        if name.startswith(prefix) and len(name) > len(prefix):
+            mapped_name = name[len(prefix) :]
+            mapped[mapped_name] = mapped_name + sep + value
+            continue
+        kept.append((name, part))
+
+    result = [part for name, part in kept if name not in mapped]
+    result.extend(mapped.values())
+    return "; ".join(result)
+
+
+def _rewrite_set_cookie(value: str, cookie_prefix: str, mount_path: str) -> str:
+    """Scope a backend ``Set-Cookie`` value to the proxy mount.
+
+    The ``Path`` attribute is rebased beneath ``mount_path`` so the browser
+    only sends the cookie to routes covered by the proxy.  HttpOnly cookies
+    have their names prefixed with ``cookie_prefix`` so backends sharing the
+    host do not collide; non-HttpOnly cookies keep their names so page
+    JavaScript can still access them.
+    """
+    parts = value.split(";")
+    name, sep, rest = parts[0].partition("=")
+    stripped_name = name.strip()
+    http_only = any(part.strip().lower() == "httponly" for part in parts[1:])
+    if http_only and stripped_name:
+        parts[0] = cookie_prefix + stripped_name + sep + rest
+
+    for index in range(1, len(parts)):
+        part = parts[index]
+        leading = part[: len(part) - len(part.lstrip())]
+        stripped = part.strip()
+        lower = stripped.lower()
+        if lower == "path":
+            parts[index] = leading + "Path=" + mount_path
+        elif lower.startswith("path="):
+            cookie_path = stripped[len("path=") :].strip()
+            parts[index] = (
+                leading + "Path=" + _scoped_cookie_path(mount_path, cookie_path)
+            )
+    return ";".join(parts)
 
 
 def _get_subprotocols(scope: HTTPScope | WebSocketScope) -> list[str]:
@@ -200,19 +280,17 @@ class ProxyApp(apps_page.App):
 class Proxy:
     """Expose a backend server at a path on the Kaithem host.
 
-    Subclasses decide how the proxy is addressed -- :class:`Proxy` uses a
-    subdomain and :class:`PathProxy` a path prefix -- by implementing
-    :meth:`_register`, :meth:`_unregister` and
-    :meth:`_login_redirect_target`.  Everything else (header handling,
-    HTTP and websocket relaying, target switching and teardown) lives
-    here so both kinds behave identically.
+    Requests to the mount path and anything below it are forwarded to the
+    backend with the prefix removed.  Header handling (including cookie
+    scoping), HTTP and websocket relaying, target switching and teardown
+    all live here.
     """
 
     def __init__(
         self,
         path: str,
         target: str,
-        title: str,
+        title: str | None = None,
         permissions: list[str] | None = None,
         module: str | None = None,
         resource: str | None = None,
@@ -247,7 +325,8 @@ class Proxy:
                 the target.  They are applied in order with re.sub
 
         """
-        self.path = path
+        self.path = _validate_prefix(path)
+        self._cookie_prefix = _cookie_prefix_for_path(self.path)
         self._target_lock = threading.Lock()
         self.target = target
         self.kind, self.target_value = _parse_target(target)
@@ -293,20 +372,6 @@ class Proxy:
             "closed; call close() to release it",
             path,
         )
-
-    # -- Registration hooks -------------------------------------------
-
-    def _register(self) -> None:
-        """Mount the proxy so requests reach it.  Subclass provided."""
-        raise NotImplementedError
-
-    def _unregister(self) -> None:
-        """Undo :meth:`_register`.  Subclass provided."""
-        raise NotImplementedError
-
-    def _login_redirect_target(self, scope: dict[str, Any], url: str) -> str:
-        """Return where to send an unauthorized caller to log in."""
-        raise NotImplementedError
 
     # -- Public API ---------------------------------------------------
 
@@ -367,7 +432,10 @@ class Proxy:
 
     def _get_session(self) -> niquests.AsyncSession:
         if self._session is None:
-            self._session = niquests.AsyncSession()
+            # The proxy must be transparent about cookies: the shared
+            # session must never store a backend's Set-Cookie and replay
+            # it to other users or bypass the per-proxy cookie mapping.
+            self._session = niquests.AsyncSession(allow_incoming_cookies=False)
         # Mounting is idempotent, so ensure the unix adapter is present
         # whenever the current target is a unix socket.  This lets a live
         # set_target() switch an existing session between TCP and unix.
@@ -448,16 +516,18 @@ class Proxy:
             if lower.startswith("x-kaithem-"):
                 continue
             if lower == "cookie":
-                cleaned = _strip_auth_cookie(text)
-                if cleaned:
-                    cookie_parts.append(cleaned)
+                cookie_parts.append(text)
                 continue
             if for_websocket and lower in _WEBSOCKET_HANDSHAKE_HEADERS:
                 continue
             headers[name] = text
 
         if cookie_parts:
-            headers["Cookie"] = "; ".join(cookie_parts)
+            processed = _process_request_cookies(
+                "; ".join(cookie_parts), self._cookie_prefix
+            )
+            if processed:
+                headers["Cookie"] = processed
         if not for_websocket:
             headers["Host"] = self._upstream_host()
         headers["Origin"] = self._upstream_origin()
@@ -487,10 +557,12 @@ class Proxy:
             # We always re-chunk the body, so a stale content length must go.
             if lower == "content-length":
                 continue
-            if lower == "set-cookie" and value.startswith(
-                _AUTH_COOKIE_NAME + "="
-            ):
-                continue
+            if lower == "set-cookie":
+                if value.startswith(_AUTH_COOKIE_NAME + "="):
+                    continue
+                value = _rewrite_set_cookie(
+                    value, self._cookie_prefix, self.path
+                )
             out.append((key.encode("latin-1"), value.encode("latin-1")))
         return out
 
@@ -798,29 +870,12 @@ def _validate_prefix(prefix: str) -> str:
     return prefix
 
 
-def _login_redirect(path: str, url: str) -> str:
-    """Build a login redirect that returns the user to ``url``.
-
-    ``path`` is the login page on the host the user is already on; for a
-    path proxy that is a plain ``/login`` and for a subdomain proxy it is
-    ``//parent/login``.
-    """
-    return (
-        path
-        + "?go="
-        + base64.b64encode(url.encode()).decode()
-        + "&maxgotime-"
-        + str(time.time() + 300)
-    )
-
-
 class PathProxy(Proxy):
     """Expose a backend server under a path prefix on the Kaithem host.
 
     Requests whose path is ``prefix`` or starts with ``prefix`` followed
-    by a slash are forwarded to the backend with the path untouched, so
-    the backend must know its own prefix (typically from an env var such
-    as ``BASE_PATH``) to generate correct links.
+    by a slash are forwarded to the backend with the prefix removed.  The
+    bare prefix is 301-redirected to the canonical trailing-slash URL.
     """
 
     def __init__(
@@ -840,15 +895,15 @@ class PathProxy(Proxy):
         Args:
             prefix: The absolute path to mount at, for example
                 ``"/apps/myapp"``.  Requests under it are forwarded to
-                the backend unchanged.
+                the backend with the prefix removed.
             title: Title shown on the apps page.  Defaults to the
                 prefix.
             target, permissions, module, resource,
                 request_header_interceptors, permissions_provider: See
-                :class:`ProxyBase`.
+                :class:`Proxy`.
         """
-        # _register() runs at the end of ProxyBase.__init__, so the
-        # prefix has to be set before calling it.
+        # Proxy.__init__ registers the mount, so the prefix has to be set
+        # before calling it.
         self.prefix = _validate_prefix(prefix)
         super().__init__(
             target=target,
@@ -861,33 +916,6 @@ class PathProxy(Proxy):
             permissions_provider=permissions_provider,
             rewrite=rewrite,
         )
-
-    @override
-    def _register(self) -> None:
-        app = ProxyApp(
-            path=self.prefix,
-            title=self.title,
-            module=self.module,
-            resource=self.resource,
-        )
-        web.add_path_app(self.prefix, self)
-        try:
-            apps_page.add_app(app)
-        except Exception:
-            web.remove_path_app(self.prefix, self)
-            raise
-        self._app = app
-
-    @override
-    def _unregister(self) -> None:
-        web.remove_path_app(self.prefix, self)
-        if self._app is not None:
-            apps_page.remove_app(self._app)
-            self._app = None
-
-    @override
-    def _login_redirect_target(self, scope: dict[str, Any], url: str) -> str:
-        return _login_redirect("/login", url)
 
     @override
     async def __call__(

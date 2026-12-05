@@ -47,6 +47,7 @@ from pydantic_ai.models.openrouter import OpenRouterModel, OpenRouterProvider
 from pydantic_ai_harness.filesystem import FileSystem
 
 from .models import ActionEntry, ChatEntry, ChatMessage, Entry, ToolCall, Usage
+from .skills import skills_capability
 
 # pydantic-ai prints a one time banner to stdout, which would pollute the
 # server's log the first time a conversation runs.  Ask it not to.
@@ -57,24 +58,29 @@ class MissingApiKeyError(Exception):
     """No OpenRouter API key is configured for this server."""
 
 
-def workspace_context_capabilities() -> list[Any]:
+def workspace_context_capabilities(
+    skills: Sequence[str] | None = None,
+) -> list[Any]:
     """Capabilities that read a workspace's own context for the model.
 
-    ``Skills`` offers any ``.agents/skills/<name>/SKILL.md`` libraries the
-    workspace holds.  ``RepoContext`` loads the workspace's own
-    ``AGENTS.md`` into the system prompt; with the default ``home_dir`` of
-    ``None`` it reads the workspace root only, never a nested or parent
+    ``Skills`` offers the ``.agents/skills/<name>/SKILL.md`` skills the
+    workspace holds.  ``skills`` is the stored selection, or ``None`` to
+    offer every discovered skill.  ``RepoContext`` loads the workspace's
+    own ``AGENTS.md`` into the system prompt; with the default ``home_dir``
+    of ``None`` it reads the workspace root only, never a nested or parent
     file.  Both are optional: a harness build without them still runs,
     just without the extra context.
     """
     try:
-        from pydantic_ai_harness import RepoContext, Skills
+        from pydantic_ai_harness import RepoContext
     except ImportError:  # pragma: no cover - harness without these
         return []
-    return [
-        Skills(".agents/skills", missing_directories="skip"),
-        RepoContext(filenames=("AGENTS.md",)),
-    ]
+    capabilities: list[Any] = []
+    skill_capability = skills_capability(skills)
+    if skill_capability is not None:
+        capabilities.append(skill_capability)
+    capabilities.append(RepoContext(filenames=("AGENTS.md",)))
+    return capabilities
 
 
 def build_agent(
@@ -84,6 +90,7 @@ def build_agent(
     api_key: str,
     system_prompt: str = "",
     workspace: str = "",
+    skills: Sequence[str] | None = None,
     extras: Sequence[Any] = (),
     output_type: Any = None,
 ) -> Agent[Any, Any]:
@@ -92,7 +99,9 @@ def build_agent(
     When the conversation has a ``workspace``, the file system harness is
     pointed at it so the model can read and edit files there, and the
     workspace's own ``AGENTS.md`` and ``.agents/skills`` libraries are
-    offered to the model.  ``extras`` is what the embedding code attached
+    offered to the model.  ``skills`` is the stored skill selection, or
+    ``None`` to offer every discovered skill.  ``extras`` is what the
+    embedding code attached
     with ``register_capabilities``: a pydantic-ai ``Tool`` is handed to
     the agent as a tool, and anything else is treated as a capability.
 
@@ -116,7 +125,7 @@ def build_agent(
         os.makedirs(workspace, exist_ok=True)
         capabilities.append(LocalWorkspace(workspace))
         capabilities.append(FileSystem(root_dir=workspace))
-        capabilities.extend(workspace_context_capabilities())
+        capabilities.extend(workspace_context_capabilities(skills))
     for extra in extras:
         if isinstance(extra, Tool):
             tools.append(extra)

@@ -178,3 +178,9 @@ class ConversationConfig(BaseModel):
     #: off (``False``).  Unknown names are ignored, so a config that asks for
     #: a tool this build does not know still validates.
     tools: dict[str, bool] = Field(default_factory=dict)
+    #: Names of the workspace Agent Skills to enable.  ``None`` means no
+    #: selection has been saved yet, so every discovered skill is offered,
+    #: which is the behaviour of a conversation created before selections
+    #: existed.  A stored name with no matching skill is ignored, so a
+    #: selection survives a skill being removed from the workspace.
+    skills: list[str] | None = None

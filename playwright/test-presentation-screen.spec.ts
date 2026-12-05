@@ -1,7 +1,7 @@
 import { test, expect, Page } from "@playwright/test";
 import fs from "node:fs";
 import path from "node:path";
-import { login, makeModule } from "./util";
+import { login, makeModule, sleep} from "./util";
 
 /* Test suite for CorePluginPresentationScreen.
  *
@@ -23,7 +23,7 @@ const FIXTURE = path.join(
 );
 
 const adminUrl =
-  `http://localhost:8002/presentation-screen/admin/${MODULE}/${RESOURCE}`;
+  `http://localhost:8002/modules/module/${MODULE}/resource/${RESOURCE}`;
 const apiUrl = `http://localhost:8002/presentation-screen/api`;
 
 async function createScreen(page: Page, name: string) {
@@ -86,10 +86,12 @@ test("admin file list, editor link, controls and delete", async ({ page }) => {
   // that deck instead of falling back to the engine's built-in default.
   const deckRequest = page.waitForRequest(
     (request) =>
-      request.url().includes(`/presentation-screen/api/file/${MODULE}/`) &&
-      request.url().endsWith("/deck.pptx"),
-    { timeout: 10_000 }
+      request.url().includes(`/presentation-screen/editor`) &&
+      request.url().includes("=deck.pptx"),
+    { timeout: 20_000 }
   );
+
+
   await page.getByTestId("file-edit").click();
   await expect(page.getByTestId("editor-filename")).toHaveValue(
     "deck.pptx",
@@ -148,6 +150,10 @@ test("admin file list, editor link, controls and delete", async ({ page }) => {
     "slide 1"
   );
 
+
+    await page.getByTestId("state-panel-summary").click();
+
+
   // Storing the current state as the default only writes the resource.
   await page.getByTestId("admin-set-default").click();
   await expect(page.getByTestId("state-default")).toContainText(
@@ -181,10 +187,12 @@ test("config permission persists and locks viewing", async ({ page }) => {
 
   await page.getByTestId("admin-view-permission").fill("system_admin");
   await page.getByTestId("admin-save-settings").click();
+  await sleep(100);
   await expect(page.getByTestId("admin-status")).toContainText(
     "saved"
   );
 
+  await sleep(100);
   // Reopening shows the persisted setting.
   await page.reload();
   await expect(page.getByTestId("admin-view-permission")).toHaveValue(

@@ -14,13 +14,14 @@ is the stable import surface for other code::
     ...
     proxy.close()
 
-Two addressing modes are available:
+Two classes are available:
 
-* :class:`Proxy` mounts a backend on its own subdomain, for example
-  ``myapp.example.com``.  This is what the ``proxy`` resource type uses.
+* :class:`Proxy` is the base implementation.  It forwards requests under
+  its mount path with the prefix removed.
 * :class:`PathProxy` mounts a backend under a path prefix on the Kaithem
-  host, for example ``/apps/myapp``.  Paths are forwarded unchanged, so
-  the backend has to know its own prefix.
+  host, for example ``/apps/myapp``, and redirects the bare prefix to the
+  canonical trailing-slash URL.  This is what the ``proxy`` resource type
+  and container apps use.
 """
 
 from kaithem.src.plugins.CorePluginProxies.proxy import (

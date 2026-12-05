@@ -44,6 +44,7 @@ ADMIN_WORKSPACE_TOOLS: tuple[str, ...] = (
     "image_gen",
     "speech",
     "web_search",
+    "code_mode",
 )
 
 #: How long a media generation request may take, in seconds.

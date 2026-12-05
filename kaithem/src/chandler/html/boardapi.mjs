@@ -1353,6 +1353,63 @@ export async function awaitMessage() {
 }
 
 
+export function setCueValue(cue,effect,universe, channel, value, send){
+ //Empty universe dict, we are not set up to listen to yet.value
+    if (!cuevals.value[cue]) {
+      return;
+    }
+
+    if (send){
+      globalThis.api_link.send(["scv", cue,effect, universe, channel, value]);
+    }
+
+    let fx = null;
+    for (let i of cuevals.value[cue]) {
+      if (i['id'] === effect) {
+        fx = i;
+        break;
+      }
+    }
+
+    if (!fx) {
+      if (value === null) {
+        return;
+      }
+      fx = {
+        id: effect,
+        keypoints: [],
+      };
+      cuevals.value[cue].push(fx);
+    }
+
+    let kp = null;
+    for (let i of fx['keypoints']) {
+      if (i['target'] === universe) {
+        kp = i;
+        break;
+      }
+    }
+
+    if (!kp) {
+      if (value === null) {
+        return;
+      }
+      kp = {
+        target: universe,
+        values: {},
+      };
+      fx['keypoints'].push(kp);
+    }
+
+    if (value === null) {
+      delete kp['values'][channel];
+      if (kp['values'].length === 0) {
+        fx['keypoints'].splice(fx['keypoints'].indexOf(kp), 1);
+      }
+    } else {
+      kp['values'][channel] = value;
+    }
+}
 
 function _handleServerMessage(v) {
   let c = v[0];
@@ -1482,57 +1539,9 @@ function _handleServerMessage(v) {
     let channel = v[4];
     let value = v[5];
 
-    //Empty universe dict, we are not set up to listen to yet.value
-    if (!cuevals.value[cue]) {
-      return;
-    }
+    setCueValue(cue,effect,universe, channel, value, false);
 
-    let fx = null;
-    for (let i of cuevals.value[cue]) {
-      if (i['id'] === effect) {
-        fx = i;
-        break;
-      }
-    }
 
-    if (!fx) {
-      if (value === null) {
-        return;
-      }
-      fx = {
-        id: effect,
-        keypoints: [],
-      };
-      cuevals.value[cue].push(fx);
-    }
-
-    let kp = null;
-    for (let i of fx['keypoints']) {
-      if (i['target'] === universe) {
-        kp = i;
-        break;
-      }
-    }
-
-    if (!kp) {
-      if (value === null) {
-        return;
-      }
-      kp = {
-        target: universe,
-        values: {},
-      };
-      fx['keypoints'].push(kp);
-    }
-
-    if (value === null) {
-      delete kp['values'][channel];
-      if (kp['values'].length === 0) {
-        fx['keypoints'].splice(fx['keypoints'].indexOf(kp), 1);
-      }
-    } else {
-      kp['values'][channel] = value;
-    }
   } else if (c == 'refreshPage') {
     globalThis.reload();
   } else if (c == 'ferrs') {
