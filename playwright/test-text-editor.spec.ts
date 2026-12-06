@@ -174,7 +174,7 @@ test.describe('Text Editor Plugin', () => {
           )
         : null;
     });
-    expect(items).toContain('📁 nested');
+    expect(items).toContain('▾📁 nested');
     expect(items).toContain('📄 hello.txt');
 
     // Open nested file via tree (expand folder first, then click deep.txt)

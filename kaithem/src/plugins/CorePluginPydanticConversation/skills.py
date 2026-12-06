@@ -22,10 +22,12 @@ from typing import Any
 
 import structlog
 
+from kaithem.src.directories import datadir
+
 logger = structlog.get_logger(__name__)
 
 #: The skill library a conversation reads, relative to its workspace.
-SKILLS_LIBRARY = ".agents/skills"
+SKILLS_LIBRARY = [".agents/skills", os.path.join(datadir, "agents", "skills")]
 
 
 @dataclass(frozen=True)

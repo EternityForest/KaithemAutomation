@@ -4,7 +4,7 @@
 // The server owns one playback state; this page replaces it wholesale.  The
 // viewer only mirrors it, so next/prev here move the whole screen.
 
-import { LitElement, html } from 'lit';
+import { LitElement, html, nothing } from 'lit';
 import type { TemplateResult } from 'lit';
 
 import {
@@ -60,6 +60,9 @@ export class PresentationAdmin extends LitElement {
   private loading = false;
   private savingSettings = false;
   private busy = false;
+  /** The embedded viewer is opt-in: it downloads the whole PPTX engine. */
+  private previewLoaded = false;
+  private previewNonce = 0;
 
   private pollTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -475,6 +478,16 @@ export class PresentationAdmin extends LitElement {
     this.requestUpdate();
   }
 
+  /** Load (or reload) the embedded viewer on demand. */
+  private loadPreview(): void {
+    if (!this.ref) {
+      return;
+    }
+    this.previewLoaded = true;
+    this.previewNonce += 1;
+    this.requestUpdate();
+  }
+
   private renderStateList(
     state: PresentationState,
     testId: string
@@ -743,6 +756,13 @@ export class PresentationAdmin extends LitElement {
               rel="noopener"
               >Open viewer</a
             >
+            <button
+              data-testid="admin-load-preview"
+              title="Load the embedded preview (downloads the viewer engine)"
+              @click="${this.loadPreview}"
+            >
+              ${this.previewLoaded ? 'Reload preview' : 'Load preview'}
+            </button>
             <p data-testid="admin-viewer-count">
               (${this.connected} viewer${this.connected === 1 ? '' : 's'})
             </p>
@@ -751,7 +771,9 @@ export class PresentationAdmin extends LitElement {
             class="ps-admin__iframe"
             data-testid="admin-viewer-frame"
             title="Presentation viewer"
-            src="${viewerUrl(this.ref)}"
+            src=${this.previewLoaded
+              ? `${viewerUrl(this.ref)}?_preview=${this.previewNonce}`
+              : nothing}
           ></iframe>
         </div>
       </div>

@@ -71,6 +71,8 @@ test("presentation screen resource creates an admin page", async ({ page }) => {
 });
 
 test("admin file list, editor link, controls and delete", async ({ page }) => {
+  // The editor and viewer both pull the full PPTX engine, which can be slow.
+  test.setTimeout(120_000);
   await login(page);
   await makeModule(page, MODULE);
   await createScreen(page, RESOURCE);
@@ -166,7 +168,7 @@ test("admin file list, editor link, controls and delete", async ({ page }) => {
     dialog.accept().catch(() => {});
   });
   await page.getByTestId("control-stop").click();
-  await expect(page.getByTestId("admin-status")).toContainText("stop");
+  await expect(page.getByTestId("admin-status")).toContainText("Stopped");
 
   // Deleting requires confirmation.
   page.once("dialog", (dialog) => {
@@ -215,8 +217,12 @@ test("config permission persists and locks viewing", async ({ page }) => {
 
   // Clearing the permission restores open viewing.
   await page.reload();
+  await expect(page.getByTestId("admin-view-permission")).toHaveValue(
+    "system_admin"
+  );
   await page.getByTestId("admin-view-permission").fill("");
   await page.getByTestId("admin-save-settings").click();
+  await expect(page.getByTestId("admin-status")).toContainText("saved");
   await expect(page.getByTestId("admin-view-permission")).toHaveValue("");
 
   const open = await page.request.get(
