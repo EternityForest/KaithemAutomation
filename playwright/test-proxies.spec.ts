@@ -1,5 +1,6 @@
+/* eslint-disable @typescript-eslint/no-explicit-any */
 import { test, expect } from '@playwright/test';
-import { BASE, login, logout, makeModule, deleteModule } from './util';
+import { BASE, login, logout, makeModule, deleteModule } from './util.ts';
 
 /* End to end test for the CorePluginProxies proxy management framework.
  *
@@ -14,7 +15,7 @@ const MODULE = 'test_proxies';
 const RESOURCE = 'p1';
 
 
-test('proxy resource lifecycle', async ({ page, browser }) => {
+test('proxy resource lifecycle', async ({ page }) => {
     test.setTimeout(2_400_000);
 
     await login(page);
@@ -41,6 +42,7 @@ test('proxy resource lifecycle', async ({ page, browser }) => {
         });
     }, '/example');
     await page.getByRole('button', { name: 'Save' }).click();
+    await page.waitForURL(`${BASE}/modules/module/${MODULE}`);
 
     // The proxy shows up on the module page.
     await expect(page.getByTestId(`proxy-blurb-${RESOURCE}`)).toBeVisible();

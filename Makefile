@@ -203,7 +203,7 @@ dev-run-all-tests:
 	@echo "wgetting server to make sure it is up, this may take a minute"
 	@wget --retry-connrefused --waitretry=1 --read-timeout=20 --quiet --timeout=15 -t 0 http://localhost:8002
 	@echo "Running playwright tests"
-	@${PLAYWRIGHT} test ${PLAYWRIGHT_RUN_ONLY} --reporter=html  --workers 1 --max-failures 3
+	@${PLAYWRIGHT} test ${PLAYWRIGHT_RUN_ONLY} --reporter=html  --workers 1 --max-failures 5
 	@sleep 5
 	@echo "Stopping server"
 	@killall kmakefiletest
@@ -269,6 +269,20 @@ dev-clear-docker-production-cache:
 	@docker buildx rm kaithem-multiarch-builder
 	@docker buildx create --name kaithem-multiarch-builder --driver docker-container
 	@docker buildx inspect kaithem-multiarch-builder --bootstrap
+
+
+.PHONY: dev-build-embedded-lab-docker
+dev-build-embedded-lab-docker:
+	@echo "Building docker cross platform images for Kaithem ${KAITHEM_VERSION}"
+	@cd ./docker
+	@mkdir -p ${DOCKER_BUILD_DIR}
+	@BUILDX_BUILDER=kaithem-multiarch-builder docker buildx bake -f docker-compose.yaml -f docker-bake.hcl --progress=plain
+
+	@echo "Pushing images to local registry on port 5000"
+	@skopeo copy --multi-arch all oci-archive:${DOCKER_BUILD_DIR}/kaithem-embedded-lab-${KAITHEM_VERSION}.tar docker://localhost:5000/cooperskeep/kaithem-embedded-lab:${KAITHEM_VERSION} --dest-tls-verify=false
+# Pull those images locally
+	@docker pull localhost:5000/cooperskeep/kaithem-embedded-lab:${KAITHEM_VERSION}
+
 
 .PHONY: dev-build-docker-production
 dev-build-docker-production:

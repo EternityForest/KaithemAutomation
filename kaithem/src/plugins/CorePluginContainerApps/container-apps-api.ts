@@ -32,15 +32,43 @@ export interface BaseSnapshot {
   run_images: string[];
   commands: CommandSnapshot[];
   environment: Record<string, string>;
+  env_config: EnvConfigState;
+}
+
+/** One editable environment setting declared by `[[env-config]]`. */
+export interface EnvConfigEntry {
+  title: string;
+  /** Environment variable the resolved value lands in. */
+  variable: string;
+  /** `text`, `serial`, `file`, `bt-device`, `enum`, `portaudio-*`. */
+  format: string;
+  default: string;
+  /** Allowed values for `format = "enum"`; empty otherwise. */
+  options: string[];
+}
+
+/** A choice offered by a dynamic format such as `serial`. */
+export interface EnvOption {
+  value: string;
+  label: string;
+}
+
+/** The editable settings of an app or instance, with inherited values. */
+export interface EnvConfigState {
+  entries: EnvConfigEntry[];
+  /** Values stored on this resource (overrides only). */
+  values: Record<string, string>;
+  /** Values the app provides; empty for an app, its values for an instance. */
+  inherited: Record<string, string>;
+  /** The `.d` directory relative `file` paths resolve against. */
+  base_dir: string;
+  scope: 'app' | 'instance';
 }
 
 export interface AppSnapshot extends BaseSnapshot {
   type: 'app';
   dev: boolean;
-  empty: boolean;
   dev_url: string;
-  /** Names of the shipped starter projects the Copy Template action offers. */
-  templates: string[];
 }
 
 export interface InstanceSnapshot extends BaseSnapshot {
@@ -58,10 +86,10 @@ export type AppAction =
   | 'stop-dev'
   | 'reload'
   | 'delete-runtime'
-  | 'copy-template'
   | 'run-script'
   | 'stop-script'
-  | 'stop-app';
+  | 'stop-app'
+  | 'set-env-config';
 
 export type InstanceAction =
   | 'start'
@@ -70,7 +98,8 @@ export type InstanceAction =
   | 'delete-runtime'
   | 'run-script'
   | 'stop-script'
-  | 'stop-app';
+  | 'stop-app'
+  | 'set-env-config';
 
 export type SurfaceKind = 'app' | 'instance';
 
@@ -174,4 +203,57 @@ export function dapWebsocketUrl(bridgeId: string): string {
     `${protocol}//${location.host}/containerapps/dap/` +
     encodeURIComponent(bridgeId)
   );
+}
+
+/** How the create page obtains the new project's files. */
+export type CreateMode = 'builtin' | 'custom' | 'clone';
+
+export interface CreateAppData {
+  title: string;
+  permissions: string[];
+  service_user: string;
+}
+
+export interface CreateAppRequest {
+  module: string;
+  dir: string;
+  name: string;
+  mode: CreateMode;
+  /** Builtin template name, for mode=builtin. */
+  template?: string;
+  /** Repository URL or path, for mode=custom or mode=clone. */
+  repo?: string;
+  /** Optional branch, for mode=custom or mode=clone. */
+  branch?: string;
+  /** Schema data for the new resource (title, permissions, service user). */
+  settings: CreateAppData;
+}
+
+export interface CreateAppResult {
+  resource: string;
+  url: string;
+}
+
+/** Names of the builtin starter projects. */
+export async function getTemplates(): Promise<string[]> {
+  const payload = await request<{ builtin: string[] }>('/templates');
+  return payload.builtin;
+}
+
+/** Create a container app, provisioning its files on the server. */
+export async function createApp(
+  body: CreateAppRequest
+): Promise<CreateAppResult> {
+  return request<CreateAppResult>('/create', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+/** List the dynamic choices a `[[env-config]]` format offers. */
+export async function getEnvOptions(format: string): Promise<EnvOption[]> {
+  const payload = await request<{ options: EnvOption[] }>(
+    `/env-options/${encodeURIComponent(format)}`
+  );
+  return payload.options;
 }

@@ -14,6 +14,10 @@ import asyncio
 import io
 import json
 import os
+import shutil
+import tempfile
+import uuid
+from pathlib import Path
 
 import pytest
 
@@ -23,6 +27,8 @@ from kaithem.src.plugins import CorePluginContainerApps as plugin
 from kaithem.src.plugins.CorePluginContainerApps import (
     appconfig,
     dap_bridge,
+    env_config,
+    provisioning,
     runtime,
 )
 
@@ -469,6 +475,323 @@ def test_expand_env_leaves_plain_dollar_alone():
     assert appconfig.expand_env("$HOME", {"IMAGE_ARCH": "amd64"}) == "$HOME"
 
 
+# -- [[env-config]] -----------------------------------------------------
+
+
+def _env_config_toml(entries: list[dict]) -> dict:
+    return {"scripts": {"image": "x"}, "env-config": entries}
+
+
+def test_env_config_is_parsed():
+    config = appconfig.parse_config(
+        _env_config_toml(
+            [
+                {
+                    "title": "upload port",
+                    "variable": "UPLOAD_PORT",
+                    "format": "serial",
+                    "default": "/dev/ttyUSB0",
+                }
+            ]
+        )
+    )
+    assert config["env_config"] == [
+        {
+            "title": "upload port",
+            "variable": "UPLOAD_PORT",
+            "format": "serial",
+            "default": "/dev/ttyUSB0",
+            "options": [],
+        }
+    ]
+
+
+def test_env_config_defaults_to_empty():
+    config = appconfig.parse_config({"scripts": {"image": "x"}})
+    assert config["env_config"] == []
+
+
+def test_env_config_default_is_optional():
+    config = appconfig.parse_config(
+        _env_config_toml([{"title": "t", "variable": "V", "format": "text"}])
+    )
+    assert config["env_config"][0]["default"] == ""
+
+
+def test_env_config_rejects_unknown_key():
+    with pytest.raises(appconfig.ConfigError):
+        appconfig.parse_config(
+            _env_config_toml(
+                [
+                    {
+                        "title": "t",
+                        "variable": "V",
+                        "format": "text",
+                        "secret": True,
+                    }
+                ]
+            )
+        )
+
+
+def test_env_config_rejects_unknown_format():
+    with pytest.raises(appconfig.ConfigError):
+        appconfig.parse_config(
+            _env_config_toml(
+                [{"title": "t", "variable": "V", "format": "nope"}]
+            )
+        )
+
+
+def test_env_config_rejects_bad_variable_name():
+    with pytest.raises(appconfig.ConfigError):
+        appconfig.parse_config(
+            _env_config_toml(
+                [{"title": "t", "variable": "not valid", "format": "text"}]
+            )
+        )
+
+
+def test_env_config_rejects_duplicate_variable():
+    with pytest.raises(appconfig.ConfigError):
+        appconfig.parse_config(
+            _env_config_toml(
+                [
+                    {"title": "a", "variable": "V", "format": "text"},
+                    {"title": "b", "variable": "V", "format": "text"},
+                ]
+            )
+        )
+
+
+def test_env_config_enum_requires_options():
+    with pytest.raises(appconfig.ConfigError):
+        appconfig.parse_config(
+            _env_config_toml(
+                [{"title": "t", "variable": "V", "format": "enum"}]
+            )
+        )
+
+
+def test_env_config_enum_options_are_kept():
+    config = appconfig.parse_config(
+        _env_config_toml(
+            [
+                {
+                    "title": "mode",
+                    "variable": "MODE",
+                    "format": "enum",
+                    "options": ["fast", "slow"],
+                }
+            ]
+        )
+    )
+    assert config["env_config"][0]["options"] == ["fast", "slow"]
+
+
+def test_env_config_options_only_valid_for_enum():
+    with pytest.raises(appconfig.ConfigError):
+        appconfig.parse_config(
+            _env_config_toml(
+                [
+                    {
+                        "title": "t",
+                        "variable": "V",
+                        "format": "text",
+                        "options": ["a"],
+                    }
+                ]
+            )
+        )
+
+
+def test_env_config_default_must_be_a_string():
+    with pytest.raises(appconfig.ConfigError):
+        appconfig.parse_config(
+            _env_config_toml(
+                [
+                    {
+                        "title": "t",
+                        "variable": "V",
+                        "format": "text",
+                        "default": 3,
+                    }
+                ]
+            )
+        )
+
+
+def test_supported_env_formats():
+    assert set(env_config.ENV_FORMATS) == {
+        "text",
+        "serial",
+        "file",
+        "bt-device",
+        "enum",
+        "portaudio-input",
+        "portaudio-output",
+    }
+
+
+# -- Resolving env config ----------------------------------------------
+
+
+def _entry(variable: str, fmt: str = "text", default: str = "", **extra):
+    return {
+        "title": variable,
+        "variable": variable,
+        "format": fmt,
+        "default": default,
+        "options": [],
+        **extra,
+    }
+
+
+def test_resolve_env_config_uses_default():
+    env = env_config.resolve_env_config([_entry("V", default="x")], {}, "/tmp")
+    assert env == {"V": "x"}
+
+
+def test_resolve_env_config_value_wins_over_default():
+    env = env_config.resolve_env_config(
+        [_entry("V", default="x")], {"V": "y"}, "/tmp"
+    )
+    assert env == {"V": "y"}
+
+
+def test_resolve_env_config_emits_every_variable():
+    """A script may rely on the variable existing, even when empty."""
+    env = env_config.resolve_env_config([_entry("V")], {}, "/tmp")
+    assert env == {"V": ""}
+
+
+def test_resolve_env_config_file_relative_to_base():
+    env = env_config.resolve_env_config(
+        [_entry("P", fmt="file")], {"P": "certs/server.pem"}, "/srv/app.d"
+    )
+    assert env == {"P": os.path.join("/srv/app.d", "certs/server.pem")}
+
+
+def test_resolve_env_config_file_absolute_is_kept():
+    env = env_config.resolve_env_config(
+        [_entry("P", fmt="file")], {"P": "/etc/ssl/cert.pem"}, "/srv/app.d"
+    )
+    assert env == {"P": "/etc/ssl/cert.pem"}
+
+
+def test_resolve_env_config_file_expands_home(monkeypatch):
+    monkeypatch.setenv("HOME", "/home/tester")
+    env = env_config.resolve_env_config(
+        [_entry("P", fmt="file")], {"P": "~/cert.pem"}, "/srv/app.d"
+    )
+    assert env == {"P": "/home/tester/cert.pem"}
+
+
+def test_resolve_env_config_empty_file_stays_empty():
+    env = env_config.resolve_env_config(
+        [_entry("P", fmt="file")], {"P": ""}, "/srv/app.d"
+    )
+    assert env == {"P": ""}
+
+
+def test_resolve_env_config_instance_values_override_app_values():
+    entries = [_entry("PORT")]
+    app_values = {"PORT": "8000"}
+    instance_values = {"PORT": "9000"}
+    env = env_config.resolve_env_config(
+        entries, {**app_values, **instance_values}, "/tmp"
+    )
+    assert env == {"PORT": "9000"}
+
+
+def test_validate_value_accepts_enum_member():
+    entry = _entry("M", fmt="enum", options=["a", "b"])
+    env_config.validate_value(entry, "a")
+    env_config.validate_value(entry, "")
+
+
+def test_validate_value_rejects_enum_non_member():
+    entry = _entry("M", fmt="enum", options=["a", "b"])
+    with pytest.raises(ValueError):
+        env_config.validate_value(entry, "c")
+
+
+def test_list_options_is_empty_for_static_formats():
+    assert env_config.list_options("text") == []
+    assert env_config.list_options("file") == []
+    assert env_config.list_options("enum") == []
+
+
+# -- Runtime environment -----------------------------------------------
+
+
+def _write_env_project(project: Path) -> None:
+    project.mkdir()
+    (project / "container-app.toml").write_text(
+        "\n".join(
+            [
+                "[scripts]",
+                'image = "alpine"',
+                "[[env-config]]",
+                'title = "Port"',
+                'variable = "PORT"',
+                'format = "text"',
+                'default = "8000"',
+                "[[env-config]]",
+                'title = "Cert"',
+                'variable = "CERT"',
+                'format = "file"',
+                'default = "cert.pem"',
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_runtime_applies_env_config_defaults(shm_tmp):
+    project = shm_tmp / "project"
+    _write_env_project(project)
+    rt = runtime.ContainerRuntime(
+        owner_id="test:env-defaults",
+        project_folder=str(project),
+        data_dir=str(shm_tmp / "data"),
+        base_path="/apps/env",
+        env_base_dir=str(project),
+    )
+    env = rt.get_environment()
+    assert env["PORT"] == "8000"
+    assert env["CERT"] == os.path.join(str(project), "cert.pem")
+
+
+def test_runtime_applies_env_config_values(shm_tmp):
+    project = shm_tmp / "project"
+    _write_env_project(project)
+    rt = runtime.ContainerRuntime(
+        owner_id="test:env-values",
+        project_folder=str(project),
+        data_dir=str(shm_tmp / "data"),
+        base_path="/apps/env",
+        env_base_dir=str(project),
+        env_values={"PORT": "9000"},
+    )
+    env = rt.get_environment()
+    assert env["PORT"] == "9000"
+
+
+def test_runtime_set_env_config_updates_environment(shm_tmp):
+    project = shm_tmp / "project"
+    _write_env_project(project)
+    rt = runtime.ContainerRuntime(
+        owner_id="test:env-set",
+        project_folder=str(project),
+        data_dir=str(shm_tmp / "data"),
+        base_path="/apps/env",
+        env_base_dir=str(project),
+    )
+    rt.set_env_config({"PORT": "1234"}, str(project))
+    assert rt.get_environment()["PORT"] == "1234"
+
+
 # -- Container naming ---------------------------------------------------
 
 
@@ -506,9 +829,7 @@ def test_templates_are_registered():
 
 def test_uv_template_parses():
     """The uv Python template must always be valid."""
-    config = appconfig.load_config(
-        plugin.resource_types.TEMPLATES["uv-python"]
-    )
+    config = appconfig.load_config(plugin.resource_types.TEMPLATES["uv-python"])
     assert config["app"]["kind"] == "command"
     assert config["app"]["web"] is False
     assert "sync" in config["scripts"]
@@ -957,7 +1278,9 @@ async def test_dap_websocket_bridges_browser_and_adapter(monkeypatch):
         assert fake.received == [message]
 
         # Adapter -> browser
-        fake.loop.call_soon_threadsafe(fake.queue.put_nowait, '{"type": "event"}')
+        fake.loop.call_soon_threadsafe(
+            fake.queue.put_nowait, '{"type": "event"}'
+        )
         assert await asyncio.wait_for(ws.receive(), timeout=5) == (
             '{"type": "event"}'
         )
@@ -976,3 +1299,120 @@ async def test_dap_websocket_rejects_unknown_bridge(monkeypatch):
     with pytest.raises(Exception):
         async with client.websocket("/containerapps/dap/missing") as ws:
             await ws.receive()
+
+
+# -- Provisioning -------------------------------------------------------
+
+
+@pytest.fixture
+def shm_tmp() -> Path:
+    """A temp directory the test harness permits writing to."""
+    path = Path(tempfile.mkdtemp(dir="/dev/shm/kaithem_tests"))
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def test_app_create_page_redirects_to_create_ui():
+    """The add-resource flow opens the Lit create page, not a dialog."""
+    response = _app_type().create_page("mymod", "sub/dir")
+    assert response.status_code in (301, 302, 303, 307, 308)
+    location = response.headers["Location"]
+    assert "mode=create" in location
+    assert "module=mymod" in location
+    assert "dir=sub%2Fdir" in location
+
+
+def test_builtin_provision_copies_project_and_returns_seed(
+    shm_tmp, monkeypatch
+):
+    """The instance-template seeds an instance but is not project code."""
+    source = shm_tmp / "template"
+    source.mkdir()
+    (source / "container-app.toml").write_text("", encoding="utf-8")
+    seed = source / provisioning.INSTANCE_TEMPLATE
+    seed.mkdir()
+    (seed / "data.txt").write_text("seed", encoding="utf-8")
+    monkeypatch.setitem(provisioning.TEMPLATES, "demo", str(source))
+
+    project = shm_tmp / "app"
+    found = provisioning.provision_builtin("demo", str(project))
+
+    assert found == str(seed)
+    assert (project / "container-app.toml").is_file()
+    assert not (project / provisioning.INSTANCE_TEMPLATE).exists()
+
+
+def test_builtin_provision_without_seed_is_instanceless(shm_tmp, monkeypatch):
+    source = shm_tmp / "template"
+    source.mkdir()
+    (source / "container-app.toml").write_text("", encoding="utf-8")
+    monkeypatch.setitem(provisioning.TEMPLATES, "bare", str(source))
+
+    project = shm_tmp / "app"
+    assert provisioning.provision_builtin("bare", str(project)) is None
+    assert (project / "container-app.toml").is_file()
+
+
+def test_copy_instance_seed_copies_contents(shm_tmp):
+    seed = shm_tmp / "seed"
+    (seed / "nested").mkdir(parents=True)
+    (seed / "nested" / "data.txt").write_text("hello", encoding="utf-8")
+    data = shm_tmp / "instance-data"
+
+    provisioning.copy_instance_seed(str(seed), str(data))
+
+    assert (data / "nested" / "data.txt").read_text(encoding="utf-8") == "hello"
+
+
+def test_create_container_app_seeds_default_instance(shm_tmp, monkeypatch):
+    """Creating from a seeded template makes the app and its instance."""
+    from kaithem.api import modules as modules_api
+    from kaithem.src import modules, modules_state
+    from kaithem.src.plugins.CorePluginContainerApps import resource_types as rt
+
+    source = shm_tmp / "template"
+    source.mkdir()
+    (source / "container-app.toml").write_text(
+        '[app]\ntype = "staticfiles"\nsource = "dist"\n', encoding="utf-8"
+    )
+    seed = source / provisioning.INSTANCE_TEMPLATE
+    seed.mkdir()
+    (seed / "seeded.txt").write_text("seed", encoding="utf-8")
+    monkeypatch.setitem(provisioning.TEMPLATES, "seeded", str(source))
+
+    module = "captest" + uuid.uuid4().hex[:8]
+    modules.newModule(module)
+    try:
+        resource = rt.create_container_app(
+            module,
+            {
+                "name": "myapp",
+                "dir": "",
+                "mode": "builtin",
+                "template": "seeded",
+                "settings": {
+                    "title": "",
+                    "permissions": ["view_status"],
+                    "service_user": "__guest__",
+                },
+            },
+        )
+        assert resource == "myapp"
+        assert "myapp" in modules_state.ActiveModules[module]
+        assert "myapp_default" in modules_state.ActiveModules[module]
+
+        app_root = modules_api.filename_for_file_resource(module, "myapp.d")
+        assert os.path.isfile(
+            os.path.join(app_root, "app", "container-app.toml")
+        )
+        data_dir = modules_api.filename_for_file_resource(
+            module, "myapp_default.d"
+        )
+        assert os.path.isfile(os.path.join(data_dir, "data", "seeded.txt"))
+    finally:
+        with modules_api.modules_lock:
+            for name in ("myapp_default", "myapp"):
+                if name in modules_state.ActiveModules.get(module, {}):
+                    modules_api.delete_resource(module, name)

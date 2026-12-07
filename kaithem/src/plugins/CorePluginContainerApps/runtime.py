@@ -53,6 +53,7 @@ from .appconfig import (
     load_config,
 )
 from .dap_bridge import DapBridge
+from .env_config import resolve_env_config
 
 logger = structlog.get_logger(__name__)
 
@@ -273,6 +274,9 @@ class ContainerSession:
             entrypoint=KEEPALIVE_ENTRYPOINT,
             detach=True,
             track=True,
+            # Trusted first-party apps run as the host user so bind mounts
+            # are owned by the invoking account, not a subordinate UID.
+            keep_user=True,
             # Keep the container so a stop/start cycle is free.
             remove_on_exit=False,
             stdin=subprocess.DEVNULL,
@@ -352,6 +356,8 @@ class ContainerRuntime:
         project_folder: str,
         data_dir: str,
         base_path: str,
+        env_base_dir: str | None = None,
+        env_values: dict[str, str] | None = None,
     ):
         if not owner_id:
             raise ValueError("owner_id is required")
@@ -367,6 +373,14 @@ class ContainerRuntime:
         self.data_dir = os.path.abspath(data_dir)
         self.base_path = base_path
         self._ipc_dir = os.path.join(runtime_dir(owner_id), "ipc")
+
+        # Guards the resolved values of ``[[env-config]]`` entries and the
+        # directory relative ``file`` paths resolve against.
+        self._env_lock = threading.RLock()
+        self._env_base_dir = os.path.abspath(
+            env_base_dir or self.project_folder
+        )
+        self._env_values = dict(env_values or {})
 
         # Guards ``_status``, ``_error``, ``_want_running`` and ``_dev``;
         # separate from the other locks so a status read never blocks on
@@ -503,6 +517,9 @@ class ContainerRuntime:
         image the command is about to run in.  Pass the step's image to
         expand them; pass ``None`` for a display-only view that leaves
         the references as written.
+
+        ``[[env-config]]`` values are applied after ``[env]``, so an
+        explicit setting wins over a fixed environment entry.
         """
         env: dict[str, str] = {
             "SERVER_ADDRESS": SERVER_SOCKET,
@@ -519,6 +536,14 @@ class ContainerRuntime:
                     template,
                     {"IMAGE_ARCH": podman_util.get_image_arch(image)},
                 )
+        with self._env_lock:
+            env_values = dict(self._env_values)
+            env_base_dir = self._env_base_dir
+        env.update(
+            resolve_env_config(
+                self.config["env_config"], env_values, env_base_dir
+            )
+        )
         return env
 
     # -- Log and command plumbing ---------------------------------------
@@ -662,6 +687,21 @@ class ContainerRuntime:
         if app["kind"] == "staticfiles":
             return os.path.isdir(self.static_source_dir())
         return True
+
+    def set_env_config(
+        self,
+        values: dict[str, str] | None,
+        base_dir: str | None = None,
+    ) -> None:
+        """Replace the resolved ``[[env-config]]`` values used by commands.
+
+        Running commands keep the environment they were started with; the
+        new values apply to the next command that launches.
+        """
+        with self._env_lock:
+            self._env_values = dict(values or {})
+            if base_dir is not None:
+                self._env_base_dir = os.path.abspath(base_dir)
 
     def reload_config(self) -> None:
         config = load_config(self.project_folder)

@@ -23,3 +23,8 @@ INSTANCE_PRIORITY: Final = 60
 
 #: Suffix appended to an app's name for its dev mode preview path.
 DEV_PATH_SUFFIX: Final = "-dev"
+
+#: Vite build of the admin and create front end.
+PAGE_URL: Final = (
+    "/static/vite/kaithem/src/plugins/CorePluginContainerApps/index.html"
+)

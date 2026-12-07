@@ -15,12 +15,14 @@ from kaithem.api import web
 from kaithem.api.web import quart_app
 
 from . import dap_bridge
+from .constants import PAGE_URL
+from .env_config import ENV_FORMATS, list_options
+from .provisioning import TEMPLATES
 from .resource_types import (
-    DEFAULT_TEMPLATE,
-    TEMPLATES,
     ContainerAppInstanceResource,
     ContainerAppResource,
     app_resource_type,
+    create_container_app,
     instance_resource_type,
 )
 
@@ -30,9 +32,15 @@ Two management surfaces share this module:
 
 ``app``
     The development view of a ``container_app``.  It can run the project
-    in throwaway dev mode, run and stop named scripts, and copy the
-    starter template.  Building is never automatic; a build is just an
-    ordinary script the developer triggers by hand.
+    in throwaway dev mode, run and stop named scripts.  Building is never
+    automatic; a build is just an ordinary script the developer triggers
+    by hand.
+
+``create``
+    The interactive creation flow: pick a builtin template, a cached
+    custom git template, or clone a repository, then lay the project down
+    and register the resource (plus a default instance when the template
+    ships an ``instance-template`` folder).
 
 ``instance``
     The admin view of a ``container_app_instance``.  It can start and
@@ -50,10 +58,6 @@ api_bp = Blueprint(
     __name__,
     url_prefix="/containerapps/api",
 )
-
-#: Vite build of the admin front end.
-PAGE_URL = "/static/vite/kaithem/src/plugins/CorePluginContainerApps/index.html"
-
 
 # -- Lookup helpers -----------------------------------------------------
 
@@ -92,13 +96,12 @@ def _app_snapshot(app: ContainerAppResource) -> dict[str, Any]:
         "error": app.error,
         "dev": app.is_dev,
         "built": app.is_built(),
-        "empty": app.is_empty(),
         "kind": app.app_kind,
-        "templates": sorted(TEMPLATES),
         "commands": app.get_commands(),
         "dev_url": app.dev_prefix,
         "run_images": runtime.run_images if runtime else [],
         "environment": app.get_environment(),
+        "env_config": app.get_env_config(),
         "web": runtime.web_enabled if runtime else False,
     }
 
@@ -126,6 +129,7 @@ def _instance_snapshot(
         "commands": instance.get_commands(),
         "run_images": runtime.run_images if runtime else [],
         "environment": instance.get_environment(),
+        "env_config": instance.get_env_config(),
         "web": runtime.web_enabled if runtime else False,
     }
 
@@ -140,13 +144,16 @@ def _script_name(body: dict[str, Any]) -> str:
     return name.strip()
 
 
-def _template_name(body: dict[str, Any]) -> str:
-    name = body.get("template")
-    if name is None:
-        return DEFAULT_TEMPLATE
-    if not isinstance(name, str) or name not in TEMPLATES:
-        raise ValueError(f"Unknown template {name!r}")
-    return name
+def _env_values(body: dict[str, Any]) -> dict[str, str]:
+    values = body.get("values")
+    if not isinstance(values, dict):
+        raise TypeError("'values' must be a mapping of variable to value")
+    result: dict[str, str] = {}
+    for key, value in values.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise TypeError("env config variables and values must be strings")
+        result[key] = value
+    return result
 
 
 APP_ACTIONS: dict[
@@ -156,10 +163,10 @@ APP_ACTIONS: dict[
     "stop-dev": lambda app, body: app.stop_dev(),
     "reload": lambda app, body: app.reload(),
     "delete-runtime": lambda app, body: app.delete_runtime(),
-    "copy-template": lambda app, body: app.copy_template(_template_name(body)),
     "run-script": lambda app, body: app.run_script(_script_name(body)),
     "stop-script": lambda app, body: app.stop_script(_script_name(body)),
     "stop-app": lambda app, body: app.stop_app(),
+    "set-env-config": lambda app, body: app.set_env_values(_env_values(body)),
 }
 
 INSTANCE_ACTIONS: dict[
@@ -176,6 +183,9 @@ INSTANCE_ACTIONS: dict[
         _script_name(body)
     ),
     "stop-app": lambda instance, body: instance.stop_app(),
+    "set-env-config": lambda instance, body: instance.set_env_values(
+        _env_values(body)
+    ),
 }
 
 
@@ -277,6 +287,66 @@ async def instance_action(module: str, resource: str, action: str):
     if failure is not None:
         return failure
     return quart.jsonify(_instance_snapshot(instance))
+
+
+# -- Creation -----------------------------------------------------------
+
+
+@api_bp.route("/templates", methods=["GET"])
+async def list_templates():
+    error = _require_admin()
+    if error is not None:
+        return error
+    return quart.jsonify({"builtin": sorted(TEMPLATES)})
+
+
+@api_bp.route("/create", methods=["POST"])
+async def create_app():
+    error = _require_admin()
+    if error is not None:
+        return error
+    try:
+        body = await _read_body()
+    except (ValueError, TypeError) as exc:
+        return _error(str(exc), 400)
+    module = body.get("module")
+    if not isinstance(module, str) or not module.strip():
+        return _error("'module' must be a module name", 400)
+    try:
+        resource = await asyncio.to_thread(
+            create_container_app, module.strip(), body
+        )
+    except PermissionError as exc:
+        return _error(str(exc), 403)
+    except ValueError as exc:
+        return _error(str(exc), 400)
+    except Exception as exc:
+        logger.exception("Container app creation failed")
+        return _error(str(exc), 500)
+    url = (
+        f"/containerapps/app/{quote(module.strip(), safe='')}"
+        f"/{quote(resource, safe='')}"
+    )
+    return quart.jsonify({"resource": resource, "url": url})
+
+
+# -- Environment options -----------------------------------------------
+
+
+@api_bp.route("/env-options/<format>", methods=["GET"])
+async def env_options(format: str):
+    """List the choices a ``[[env-config]]`` format offers.
+
+    Formats without dynamic choices (``text``, ``file``, ``enum``) return
+    an empty list; the enum's choices ship with the entry itself.
+    """
+    error = _require_admin()
+    if error is not None:
+        return error
+    if format not in ENV_FORMATS:
+        return _error("unknown_format", 404)
+    options = await asyncio.to_thread(list_options, format)
+    return quart.jsonify({"options": options})
 
 
 # -- Websocket monitor --------------------------------------------------

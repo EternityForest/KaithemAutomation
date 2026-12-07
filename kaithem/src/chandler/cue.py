@@ -697,7 +697,7 @@ class Cue:
         r = r or []
 
         if len(r) > 0 and isinstance(r[0], list):
-            r = self.getGroup().script_context.migrate_old_bindings(r)  # type: ignore
+            r = self.getGroup().script_context.migrate_old_bindings(r)
 
         # Convert to JSON and back for validation, with legacy name fixes
         s = json.dumps(r, ensure_ascii=False)

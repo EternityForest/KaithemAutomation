@@ -21,7 +21,7 @@ import uuid
 import pytest
 
 from kaithem.src.plugins import CorePluginTextEditor as plugin
-from kaithem.src.plugins.CorePluginTextEditor import lsp
+from kaithem.src.plugins.CorePluginLanguageServers import lsp
 
 from .helpers import make_client
 

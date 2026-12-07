@@ -32,8 +32,14 @@ from kaithem.api.web import (
     require,
 )
 from kaithem.src import modules_state, pages
+from kaithem.src.plugins.CorePluginLanguageServers import (
+    lsp as lsp_protocol,
+)
+from kaithem.src.plugins.CorePluginLanguageServers import (
+    session as lsp_session,
+)
 
-from . import lsp, self_debug
+from . import self_debug
 
 logger = __import__("structlog").get_logger(__name__)
 
@@ -310,15 +316,15 @@ async def text_editor_edit():
     """Redirect to the editor, rooted at the opened file's workspace.
 
     The workspace is the innermost folder around the clicked file that
-    looks like a project (see ``lsp.detect_workspace``); the file tree,
-    chat, snapshots, and LSP are all rooted there.
+    looks like a project (see ``lsp_protocol.detect_workspace``); the file
+    tree, chat, snapshots, and LSP are all rooted there.
     """
     require("system_admin")
     module = quart.request.args["module"]
     resource = quart.request.args["resource"]
 
     fn = os.path.abspath(filename_for_file_resource(module, resource))
-    workspace = lsp.detect_workspace(fn)
+    workspace = lsp_protocol.detect_workspace(fn)
     rel = os.path.relpath(fn, workspace).replace(os.sep, "/")
 
     url = (
@@ -565,7 +571,7 @@ async def api_lsp_info():
         root = _workspace_root(workspace)
         return quart.jsonify(
             {
-                "languages": sorted(lsp.LANGUAGE_IMAGES),
+                "languages": sorted(lsp_protocol.LANGUAGE_IMAGES),
                 "workspacePath": root,
             }
         )
@@ -630,14 +636,17 @@ async def text_editor_ws():
 
 @quart_app.websocket("/text-editor-plugin/lsp-ws")
 async def text_editor_lsp_ws():
-    """Dedicated, transparent JSON-RPC bridge to a language server.
+    """Bridge one browser editor to a pooled language server.
 
-    One socket bridges one language for one workspace folder; each
-    connection gets its own language server container.  Only raw JSON-RPC
-    bodies are exchanged: the browser client (ace-linters) sends and
-    receives exactly what the language server does, so this backend must
-    never send a message of its own (not even a status message) or it
-    would corrupt the protocol stream.
+    One socket bridges one language for one workspace folder.  The server
+    itself is shared through ``CorePluginLanguageServers.pool``; this
+    route only creates a *session* on it, so several editors (and the AI
+    tools) reuse the same container.
+
+    The browser speaks raw JSON-RPC bodies (its client does its own
+    ``initialize`` handshake, which the session answers from the pooled
+    server's cached capabilities).  The backend never sends a message of
+    its own, or it would corrupt the protocol stream.
 
     If the language is unknown or the workspace is unusable the socket is
     closed immediately with code 4004, which the client treats as
@@ -649,7 +658,7 @@ async def text_editor_lsp_ws():
     loop = asyncio.get_running_loop()
 
     language = ws.args.get("language", "")
-    if language not in lsp.LANGUAGE_IMAGES:
+    if language not in lsp_protocol.LANGUAGE_IMAGES:
         await ws.close(4004, "no_lsp")
         return
 
@@ -660,10 +669,10 @@ async def text_editor_lsp_ws():
         return
 
     try:
-        # Starting the container may pull the image, so keep it off the
-        # event loop.
-        server = await asyncio.to_thread(
-            lsp.start_language_server, language, root
+        # Acquiring the server may start a container (and pull its image),
+        # so keep that off the event loop.
+        session = await asyncio.to_thread(
+            lsp_session.BrowserSession, language, root
         )
     except Exception:
         logger.exception("Failed to start language server")
@@ -672,7 +681,7 @@ async def text_editor_lsp_ws():
 
     out_queue: asyncio.Queue[str] = asyncio.Queue()
 
-    def _on_server_message(text: str) -> None:
+    def _on_session_message(text: str) -> None:
         # Called from the language server's reader thread; hop onto the
         # event loop that owns the websocket.
         try:
@@ -680,7 +689,7 @@ async def text_editor_lsp_ws():
         except Exception:
             pass
 
-    server.set_sink(_on_server_message)
+    session.add_listener(_on_session_message)
 
     async def _pump_to_ws() -> None:
         while True:
@@ -695,12 +704,13 @@ async def text_editor_lsp_ws():
                 break
             if isinstance(data, bytes):
                 data = data.decode("utf-8")
-            server.send_raw(data)
+            session.feed(data)
     except Exception:
         pass
     finally:
         pump_task.cancel()
-        lsp.stop_language_server(server)
+        session.remove_listener(_on_session_message)
+        await asyncio.to_thread(session.close)
 
 
 # Self-debug ---------------------------------------------------------------
@@ -733,7 +743,7 @@ async def text_editor_self_debug():
 
     scheme = "wss" if quart.request.scheme == "https" else "ws"
     dap = f"{scheme}://{quart.request.host}/text-editor-plugin/self-debug-ws"
-    workspace = lsp.detect_workspace(_KAITHEM_PKG)
+    workspace = lsp_protocol.detect_workspace(_KAITHEM_PKG)
     url = (
         _VITE_PAGE
         + "?workspace="

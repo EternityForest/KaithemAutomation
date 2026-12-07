@@ -85,6 +85,8 @@ from typing import Any, Final, Literal, NotRequired, TypedDict
 
 import structlog
 
+from .env_config import ENV_FORMATS
+
 logger = structlog.get_logger(__name__)
 
 #: Name of the config file, relative to the project folder.
@@ -106,6 +108,9 @@ PREDEFINED_VARS: Final[tuple[str, ...]] = ("IMAGE_ARCH",)
 
 #: Matches ``${NAME}`` references inside an ``[env]`` value.
 _VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+#: Matches a valid environment variable name for an ``[[env-config]]``.
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 class ConfigError(ValueError):
@@ -162,12 +167,28 @@ class StaticFilesApp(TypedDict):
 AppConfig = CommandApp | StaticFilesApp
 
 
+class EnvConfigEntry(TypedDict):
+    """One editable environment setting declared by ``[[env-config]]``.
+
+    ``variable`` is the environment variable the resolved value lands in.
+    ``format`` selects a translator from :data:`env_config.ENV_FORMATS`.
+    ``options`` is only populated for ``format = "enum"``.
+    """
+
+    title: str
+    variable: str
+    format: str
+    default: str
+    options: list[str]
+
+
 class ContainerAppConfig(TypedDict):
     """A fully resolved ``container-app.toml``."""
 
     scripts: dict[str, ScriptConfig]
     app: AppConfig | None
     env: dict[str, str]
+    env_config: list[EnvConfigEntry]
 
 
 def _location(where: str, key: str) -> str:
@@ -325,6 +346,79 @@ def _parse_env(value: object) -> dict[str, str]:
     return env
 
 
+def _parse_env_config(value: object) -> list[EnvConfigEntry]:
+    """Parse the ``[[env-config]]`` array of editable environment settings."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ConfigError(
+            "'env-config' must be an array of [[env-config]] tables"
+        )
+    entries: list[EnvConfigEntry] = []
+    seen: set[str] = set()
+    for index, item in enumerate(value):
+        where = f"env-config[{index}]"
+        table = _require_table(item, where)
+        _reject_unknown(
+            table,
+            {"title", "variable", "format", "default", "options"},
+            where,
+        )
+        title = _require_string(table.get("title"), f"{where}.title")
+        variable = _require_string(table.get("variable"), f"{where}.variable")
+        if not _ENV_NAME_RE.match(variable):
+            raise ConfigError(
+                f"'{where}.variable' {variable!r} is not a valid "
+                "environment variable name"
+            )
+        if variable in seen:
+            raise ConfigError(
+                f"'{where}.variable' duplicates the variable {variable!r}"
+            )
+        seen.add(variable)
+        env_format = _require_string(table.get("format"), f"{where}.format")
+        if env_format not in ENV_FORMATS:
+            raise ConfigError(
+                f"'{where}.format' must be one of "
+                f"{', '.join(sorted(ENV_FORMATS))}, got {env_format!r}"
+            )
+        default = ""
+        if "default" in table:
+            raw_default = table["default"]
+            if not isinstance(raw_default, str):
+                raise ConfigError(f"'{where}.default' must be a string")
+            default = raw_default
+        options: list[str] = []
+        if env_format == "enum":
+            raw_options = table.get("options")
+            if not isinstance(raw_options, list) or not raw_options:
+                raise ConfigError(
+                    f"'{where}.options' must be a non-empty list for "
+                    "format 'enum'"
+                )
+            for option_index, option in enumerate(raw_options):
+                options.append(
+                    _require_string(
+                        option,
+                        f"{where}.options[{option_index}]",
+                    )
+                )
+        elif "options" in table:
+            raise ConfigError(
+                f"'{where}.options' is only valid for format 'enum'"
+            )
+        entries.append(
+            {
+                "title": title,
+                "variable": variable,
+                "format": env_format,
+                "default": default,
+                "options": options,
+            }
+        )
+    return entries
+
+
 def _parse_script(
     name: str, value: object, default_image: str | None
 ) -> ScriptConfig:
@@ -396,7 +490,7 @@ def parse_config(raw: object) -> ContainerAppConfig:
     without touching the disk.
     """
     table = _require_table(raw, "")
-    _reject_unknown(table, {"scripts", "app", "env"}, "")
+    _reject_unknown(table, {"scripts", "app", "env", "env-config"}, "")
 
     scripts_raw = _require_table(table.get("scripts", {}), "scripts")
     default_image = _optional_string(scripts_raw, DEFAULT_IMAGE_KEY, "scripts")
@@ -409,8 +503,14 @@ def parse_config(raw: object) -> ContainerAppConfig:
 
     app = _parse_app(table.get("app"), default_image)
     env = _parse_env(table.get("env"))
+    env_config = _parse_env_config(table.get("env-config"))
 
-    return {"scripts": scripts, "app": app, "env": env}
+    return {
+        "scripts": scripts,
+        "app": app,
+        "env": env,
+        "env_config": env_config,
+    }
 
 
 def config_path(project_folder: str) -> str:

@@ -8,10 +8,12 @@ import threading
 from typing import Any, override
 from urllib.parse import quote
 
+import quart
 import structlog
 from asgiref.typing import (
     Scope,
 )
+from jsonschema import Draft7Validator
 
 from kaithem.api import api_keys
 from kaithem.api import modules as modules_api
@@ -31,24 +33,20 @@ from .constants import (
     DEV_PATH_SUFFIX,
     INSTANCE_PRIORITY,
     INSTANCE_RESOURCE_TYPE,
+    PAGE_URL,
+)
+from .provisioning import (
+    DEFAULT_TEMPLATE,  # noqa: F401 - re-exported for callers and tests
+    TEMPLATES,  # noqa: F401 - re-exported for callers and tests
+    copy_instance_seed,
+    provision_builtin,
+    provision_clone,
+    provision_custom,
 )
 from .runtime import ContainerRuntime, sandbox_dir
 from .static_apps import StaticFilesApp
 
 logger = structlog.get_logger(__name__)
-
-#: Shipped starter projects copied by the "Copy Template" action.
-TEMPLATES: dict[str, str] = {
-    "bun-lit-static": os.path.join(
-        os.path.dirname(__file__), "templates", "bun-lit-static"
-    ),
-    "uv-python": os.path.join(
-        os.path.dirname(__file__), "templates", "uv-python"
-    ),
-}
-
-#: Template used when the client does not name one.
-DEFAULT_TEMPLATE = "bun-lit-static"
 
 #: Legal characters in a URL slug (also the schema pattern below).
 _SLUG_PATTERN = r"^([a-z][a-z0-9-_]*)?$"
@@ -64,6 +62,11 @@ APP_SCHEMA: dict[str, Any] = {
             "default": list(DEFAULT_PERMISSIONS),
         },
         "service_user": {"type": "string", "default": "__guest__"},
+        "env_config": {
+            "type": "object",
+            "additionalProperties": {"type": "string"},
+            "default": {},
+        },
     },
     "additionalProperties": False,
 }
@@ -72,6 +75,7 @@ APP_DEFAULT: dict[str, Any] = {
     "title": "",
     "permissions": list(DEFAULT_PERMISSIONS),
     "service_user": "__guest__",
+    "env_config": {},
 }
 
 INSTANCE_SCHEMA: dict[str, Any] = {
@@ -81,6 +85,11 @@ INSTANCE_SCHEMA: dict[str, Any] = {
         "name": {"type": "string", "default": "", "pattern": _SLUG_PATTERN},
         "title": {"type": "string", "default": ""},
         "boot": {"type": "boolean", "default": True},
+        "env_config": {
+            "type": "object",
+            "additionalProperties": {"type": "string"},
+            "default": {},
+        },
     },
     "required": ["app"],
     "additionalProperties": False,
@@ -91,12 +100,13 @@ INSTANCE_DEFAULT: dict[str, Any] = {
     "name": "",
     "title": "",
     "boot": True,
+    "env_config": {},
 }
 
 
 def _require_slug(value: str, what: str) -> str:
     value = value.strip()
-    if not _SLUG_RE.match(value):
+    if not value or not _SLUG_RE.match(value):
         raise ValueError(
             f"{what} {value!r} must be a URL slug of lowercase letters, "
             "digits and dashes"
@@ -124,6 +134,24 @@ def _instance_data_dir(module: str, resource: str) -> str:
     """Return the persistent data folder for an instance resource."""
     root = modules_state.filename_for_file_resource(module, resource + ".d")
     return os.path.join(root, "data")
+
+
+def _save_env_config(
+    module: str, resource: str, values: dict[str, str]
+) -> None:
+    """Persist env config values in the resource data.
+
+    ``raw_insert_resource`` swaps the stored resource without calling
+    ``on_update``, so a running app and its containers are left alone;
+    only the next command launch picks up the new environment.
+    """
+    with modules_state.modulesLock:
+        current = modules_state.ActiveModules[module][resource]
+        data = modules_state.mutable_copy_resource(current)
+        data.setdefault("data", {})["env_config"] = {
+            str(key): str(value) for key, value in values.items()
+        }
+        modules_state.raw_insert_resource(module, resource, data)
 
 
 def _register_directory_resources(
@@ -199,6 +227,8 @@ class ContainerAppResource(ResourceTypeRuntimeObject):
             project_folder=self.project_folder,
             data_dir=sandbox_dir(owner),
             base_path=self.dev_prefix,
+            env_base_dir=self.project_root,
+            env_values=self.env_values,
         )
         self.api_key = api_keys.add_ephemeral_api_key(self.service_user)
         self.sandbox_runtime.api_key = self.api_key.key
@@ -266,13 +296,6 @@ class ContainerAppResource(ResourceTypeRuntimeObject):
             return []
         return self.sandbox_runtime.get_commands()
 
-    def is_empty(self) -> bool:
-        """Return whether the app folder has no project files yet."""
-        try:
-            return not os.listdir(self.project_folder)
-        except FileNotFoundError:
-            return True
-
     def is_built(self) -> bool:
         return bool(self.sandbox_runtime and self.sandbox_runtime.is_built())
 
@@ -285,6 +308,36 @@ class ContainerAppResource(ResourceTypeRuntimeObject):
         if self.sandbox_runtime is None:
             return {}
         return self.sandbox_runtime.get_environment()
+
+    @property
+    def env_values(self) -> dict[str, str]:
+        """Stored overrides for the app's ``[[env-config]]`` entries."""
+        return dict(self.data.get("env_config") or {})
+
+    def get_env_config(self) -> dict[str, Any]:
+        """Describe the app's editable settings for the admin page."""
+        return {
+            "entries": list(self.config["env_config"]) if self.config else [],
+            "values": self.env_values,
+            "inherited": {},
+            "base_dir": self.project_root,
+            "scope": "app",
+        }
+
+    def refresh_env_config(self) -> None:
+        """Push the effective values to this app and its instances."""
+        if self.sandbox_runtime is not None:
+            self.sandbox_runtime.set_env_config(
+                self.env_values, self.project_root
+            )
+        for instance in self.instances():
+            instance.refresh_env_config()
+
+    def set_env_values(self, values: dict[str, str]) -> None:
+        """Save new overrides and apply them to the next command launch."""
+        _save_env_config(self.module, self.resource, values)
+        self.data["env_config"] = dict(values)
+        self.refresh_env_config()
 
     def instances(self) -> list[ContainerAppInstanceResource]:
         """Return every loaded instance that runs this app."""
@@ -330,17 +383,6 @@ class ContainerAppResource(ResourceTypeRuntimeObject):
         if self._dev:
             self.stop_dev()
         self._load_sandbox_runtime()
-
-    def copy_template(self, name: str = DEFAULT_TEMPLATE) -> None:
-        """Copy a shipped starter project into an empty app folder."""
-        if not self.is_empty():
-            raise RuntimeError("Project folder is not empty")
-        template_dir = TEMPLATES.get(name)
-        if template_dir is None:
-            raise ValueError(f"Unknown template {name!r}")
-        os.makedirs(self.project_folder, exist_ok=True)
-        shutil.copytree(template_dir, self.project_folder, dirs_exist_ok=True)
-        self.reload()
 
     # -- Proxy ----------------------------------------------------------
 
@@ -445,6 +487,8 @@ class ContainerAppInstanceResource(ResourceTypeRuntimeObject):
             project_folder=self.project_folder,
             data_dir=self.data_dir,
             base_path=self.base_path,
+            env_base_dir=os.path.dirname(self.data_dir),
+            env_values=self.effective_env_values(),
         )
         self.api_key = api_keys.add_ephemeral_api_key(
             app_data.get("service_user") or "__guest__"
@@ -615,6 +659,59 @@ class ContainerAppInstanceResource(ResourceTypeRuntimeObject):
             return {}
         return self.runtime.get_environment()
 
+    @property
+    def env_values(self) -> dict[str, str]:
+        """Overrides this instance stores on top of the app's values."""
+        return dict(self.data.get("env_config") or {})
+
+    def _app_runtime(self) -> ContainerAppResource | None:
+        # pyrefly: ignore [bad-assignment]
+        resource_type: BasicResourceType = modules_state.resource_types.get(
+            APP_RESOURCE_TYPE
+        )
+        if resource_type is None:
+            return None
+        if self.app_module is None or self.app_resource is None:
+            return None
+        return resource_type.runtime_objects.get(
+            (self.app_module, self.app_resource)
+        )
+
+    def inherited_env_values(self) -> dict[str, str]:
+        """The app's stored values this instance inherits."""
+        app = self._app_runtime()
+        if app is None:
+            return {}
+        return dict(app.data.get("env_config") or {})
+
+    def effective_env_values(self) -> dict[str, str]:
+        """App values with this instance's overrides applied."""
+        return {**self.inherited_env_values(), **self.env_values}
+
+    def get_env_config(self) -> dict[str, Any]:
+        """Describe the instance's editable settings for the admin page."""
+        return {
+            "entries": list(self.config["env_config"]) if self.config else [],
+            "values": self.env_values,
+            "inherited": self.inherited_env_values(),
+            "base_dir": os.path.dirname(self.data_dir),
+            "scope": "instance",
+        }
+
+    def refresh_env_config(self) -> None:
+        """Recompute effective values after the app's config changed."""
+        if self.runtime is not None:
+            self.runtime.set_env_config(
+                self.effective_env_values(),
+                os.path.dirname(self.data_dir),
+            )
+
+    def set_env_values(self, values: dict[str, str]) -> None:
+        """Save new overrides for this instance only."""
+        _save_env_config(self.module, self.resource, values)
+        self.data["env_config"] = dict(values)
+        self.refresh_env_config()
+
     # -- Control --------------------------------------------------------
 
     def start(self) -> None:
@@ -713,28 +810,57 @@ def _instances_for(
         ]
 
 
-# -- Resource registration ----------------------------------------------
+# -- Interactive creation -----------------------------------------------
+
+#: Ways the create page can obtain the project's initial files.
+CREATE_MODES: tuple[str, ...] = ("builtin", "custom", "clone")
+
+APP_VALIDATOR = Draft7Validator(APP_SCHEMA)
 
 
-def _app_after_create(
-    obj: ContainerAppResource, module: str, resource: str
-) -> None:
-    """Create a default instance when an app is created in the UI.
+def _app_create_page(module: str, path: str) -> str:
+    """Redirect the module's "add resource" flow to the Lit create page."""
+    query = (
+        "mode=create"
+        f"&module={quote(module, safe='')}"
+        f"&dir={quote(path, safe='')}"
+    )
+    return quart.redirect(f"{PAGE_URL}?{query}")  # type: ignore[return-value]
 
-    Only runs for interactive creation, never for an imported module, so a
-    shared project zip keeps exactly the instances its author defined.
+
+def _provision(
+    mode: str, body: dict[str, Any], project_folder: str
+) -> str | None:
+    """Fill the project folder and return the instance seed, if any."""
+    repo = str(body.get("repo") or "")
+    branch = str(body.get("branch") or "")
+    if mode == "builtin":
+        template = str(body.get("template") or DEFAULT_TEMPLATE)
+        return provision_builtin(template, project_folder)
+    if mode == "custom":
+        return provision_custom(repo, branch, project_folder)
+    if mode == "clone":
+        return provision_clone(repo, branch, project_folder)
+    raise ValueError(f"Unknown creation mode {mode!r}")
+
+
+def _create_default_instance(module: str, resource: str, seed: str) -> None:
+    """Create the ``<app>_default`` instance seeded from a template.
+
+    The data is copied before the instance resource exists so its boot
+    hook sees the template's files rather than an empty directory.
     """
-
-    instance_name = f"{resource}_default"
+    instance_name = f"{resource.replace('/', '_')}_default"
+    if instance_name in modules_state.ActiveModules.get(module, {}):
+        return
+    copy_instance_seed(seed, _instance_data_dir(module, instance_name))
+    data = {
+        "app": f"{module}:{resource}",
+        "name": instance_name,
+        "title": "",
+        "boot": True,
+    }
     with modules_api.modules_lock:
-        if instance_name in modules_state.ActiveModules.get(module, {}):
-            return
-        data = {
-            "app": f"{module}:{resource}",
-            "name": instance_name,
-            "title": "",
-            "boot": True,
-        }
         try:
             modules_api.insert_resource(
                 module,
@@ -746,8 +872,68 @@ def _app_after_create(
                 },
             )
         except ValueError:
-            # Someone created it between our check and the insert.
             logger.debug("Default instance already exists")
+
+
+def _remove_resource_quietly(module: str, resource: str) -> None:
+    try:
+        with modules_api.modules_lock:
+            modules_api.delete_resource(module, resource)
+    except Exception:
+        logger.exception("Failed to roll back container app creation")
+
+
+def create_container_app(module: str, body: dict[str, Any]) -> str:
+    """Create a container app from the interactive create page.
+
+    The project files are laid down first by the selected mode, then the
+    resource is registered, then the default instance is created only when
+    the template shipped an ``instance-template`` seed.  Returns the new
+    resource's key in the module.
+    """
+    name = _require_slug(str(body.get("name") or ""), "Resource name")
+    dir_path = str(body.get("dir") or "").strip().strip("/")
+    resource = f"{dir_path}/{name}" if dir_path else name
+
+    mode = str(body.get("mode") or "builtin")
+    if mode not in CREATE_MODES:
+        raise ValueError(f"Unknown creation mode {mode!r}")
+
+    if module not in modules_state.ActiveModules:
+        raise ValueError(f"No module {module!r}")
+    if modules_state.is_module_readonly(module):
+        raise PermissionError("Module is read only")
+    if resource in modules_state.ActiveModules[module]:
+        raise ValueError(f"Resource {resource!r} already exists")
+
+    data = dict(body.get("settings") or {})
+    try:
+        APP_VALIDATOR.validate(data)
+    except Exception as exc:
+        raise ValueError(f"Invalid app data: {exc}") from exc
+    resource_data = {
+        "name": name,
+        "data": data,
+        "resource": {"type": APP_RESOURCE_TYPE},
+    }
+
+    root, project_folder = _project_paths(module, resource)
+    created = False
+    try:
+        seed = _provision(mode, body, project_folder)
+        with modules_api.modules_lock:
+            modules_api.insert_resource(module, resource, resource_data)
+        created = True
+        if seed is not None:
+            _create_default_instance(module, resource, seed)
+    except Exception:
+        # Leave no half-made project behind so the name can be reused.
+        if created:
+            _remove_resource_quietly(module, resource)
+        shutil.rmtree(root, ignore_errors=True)
+        raise
+
+    return resource
 
 
 def _app_blurb(obj: ContainerAppResource, module: str, resource: str) -> str:
@@ -807,7 +993,7 @@ app_resource_type = resource_type_from_schema(
     runtime_object_cls=ContainerAppResource,
     default=APP_DEFAULT,
     blurb=_app_blurb,
-    after_create=_app_after_create,
+    create_page=_app_create_page,
     priority=APP_PRIORITY,
 )
 

@@ -21,9 +21,12 @@ import type { TemplateResult } from 'lit';
 
 import {
   ApiError,
+  createApp,
   dapWebsocketUrl,
   getApp,
+  getEnvOptions,
   getInstance,
+  getTemplates,
   runAppAction,
   runInstanceAction,
   websocketUrl,
@@ -33,6 +36,10 @@ import type {
   AppSnapshot,
   CommandSnapshot,
   ContainerAppSnapshot,
+  CreateAppData,
+  CreateMode,
+  EnvConfigEntry,
+  EnvOption,
   InstanceAction,
   InstanceSnapshot,
   SurfaceKind,
@@ -43,6 +50,14 @@ const MAX_LOG_CHARS = 200_000;
 
 /** The script name reserved for the project's own long running command. */
 const APP_COMMAND = 'app';
+
+/** Formats whose choices are fetched from the server for a picker. */
+const DYNAMIC_ENV_FORMATS = new Set([
+  'serial',
+  'bt-device',
+  'portaudio-input',
+  'portaudio-output',
+]);
 
 /** Render a step image list, or an em dash when there are none. */
 function formatImages(images: string[]): string {
@@ -64,11 +79,16 @@ export class ContainerAppAdmin extends LitElement {
   private error = '';
   private notice = '';
   private confirmRequest: ConfirmRequest | null = null;
-  private selectedTemplate = '';
   private socket: WebSocket | null = null;
   private reconnectTimer: ReturnType<typeof globalThis.setTimeout> | null =
     null;
   private closed = false;
+  /** Editable env config values; null until the first snapshot arrives. */
+  private envDraft: Record<string, string> | null = null;
+  /** Which settings an instance overrides rather than inheriting. */
+  private envOverrides: Record<string, boolean> = {};
+  /** Cached dynamic choices, keyed by format. */
+  private envOptions: Record<string, EnvOption[]> = {};
 
   override createRenderRoot(): HTMLElement {
     return this;
@@ -77,6 +97,11 @@ export class ContainerAppAdmin extends LitElement {
   override connectedCallback(): void {
     super.connectedCallback();
     const params = new URLSearchParams(location.search);
+    if (params.get('mode') === 'create') {
+      // The creation page is rendered by <container-app-create>.
+      this.hidden = true;
+      return;
+    }
     this.kind = params.get('type') === 'instance' ? 'instance' : 'app';
     this.module = params.get('module') ?? '';
     this.resource = params.get('resource') ?? '';
@@ -127,12 +152,11 @@ export class ContainerAppAdmin extends LitElement {
           : command.log;
     }
     this.snapshot = snapshot;
-    if (snapshot.type === 'app' && !snapshot.templates.includes(
-      this.selectedTemplate
-    )) {
-      this.selectedTemplate = snapshot.templates[0] ?? '';
+    if (this.envDraft === null) {
+      this.resetEnvDraft(snapshot);
     }
     this.requestUpdate();
+    void this.loadEnvOptions();
   }
 
   private describe(error: unknown): string {
@@ -251,6 +275,106 @@ export class ContainerAppAdmin extends LitElement {
   }
 
   // ------------------------------------------------------------------
+  // Environment config
+  // ------------------------------------------------------------------
+
+  /** Rebuild the editable settings from a snapshot, discarding edits. */
+  private resetEnvDraft(snapshot: ContainerAppSnapshot): void {
+    const config = snapshot.env_config;
+    const draft: Record<string, string> = {};
+    const overrides: Record<string, boolean> = {};
+    for (const entry of config.entries) {
+      const variable = entry.variable;
+      if (snapshot.type === 'instance') {
+        overrides[variable] = variable in config.values;
+        draft[variable] =
+          config.values[variable] ??
+          config.inherited[variable] ??
+          entry.default;
+      } else {
+        draft[variable] = config.values[variable] ?? entry.default;
+      }
+    }
+    this.envDraft = draft;
+    this.envOverrides = overrides;
+  }
+
+  /** The value an instance inherits for a setting when not overriding. */
+  private inheritedValue(entry: EnvConfigEntry): string {
+    const inherited = this.snapshot?.env_config.inherited[entry.variable];
+    return inherited ?? entry.default;
+  }
+
+  /** Fetch the dynamic choices for every format the config uses. */
+  private async loadEnvOptions(): Promise<void> {
+    const snapshot = this.snapshot;
+    if (snapshot === null) {
+      return;
+    }
+    let changed = false;
+    for (const entry of snapshot.env_config.entries) {
+      const format = entry.format;
+      if (!DYNAMIC_ENV_FORMATS.has(format)) {
+        continue;
+      }
+      if (format in this.envOptions) {
+        continue;
+      }
+      try {
+        this.envOptions[format] = await getEnvOptions(format);
+      } catch {
+        this.envOptions[format] = [];
+      }
+      changed = true;
+    }
+    if (changed) {
+      this.requestUpdate();
+    }
+  }
+
+  private setEnvValue(variable: string, value: string): void {
+    this.envDraft ??= {};
+    this.envDraft[variable] = value;
+    this.requestUpdate();
+  }
+
+  private setEnvOverride(variable: string, overridden: boolean): void {
+    this.envOverrides[variable] = overridden;
+    if (!overridden && this.envDraft !== null) {
+      const entry = this.snapshot?.env_config.entries.find(
+        (item) => item.variable === variable
+      );
+      if (entry !== undefined) {
+        this.envDraft[variable] = this.inheritedValue(entry);
+      }
+    }
+    this.requestUpdate();
+  }
+
+  /** Save the settings, sending only the values that should be stored. */
+  private saveEnvConfig(): Promise<void> {
+    const snapshot = this.snapshot;
+    if (snapshot === null) {
+      return Promise.resolve();
+    }
+    const values: Record<string, string> = {};
+    for (const entry of snapshot.env_config.entries) {
+      const variable = entry.variable;
+      if (snapshot.type === 'instance') {
+        if (this.envOverrides[variable]) {
+          values[variable] = this.envDraft?.[variable] ?? '';
+        }
+      } else {
+        const value = this.envDraft?.[variable] ?? entry.default;
+        if (value !== entry.default) {
+          values[variable] = value;
+        }
+      }
+    }
+    return this.perform('set-env-config', { values });
+  }
+
+  // ------------------------------------------------------------------
   // Command helpers
   // ------------------------------------------------------------------
 
@@ -328,6 +452,9 @@ export class ContainerAppAdmin extends LitElement {
               body
             );
       this.applySnapshot(snapshot);
+      if (action === 'set-env-config') {
+        this.resetEnvDraft(snapshot);
+      }
       this.notice = `${action} finished.`;
     } catch (error) {
       this.error = this.describe(error);
@@ -392,8 +519,8 @@ export class ContainerAppAdmin extends LitElement {
               ${this.notice}
             </p>`
           : nothing}
-        ${this.renderStatus()} ${this.renderActions()} ${this.renderDetails()}
-        ${this.renderConsoles()}
+        ${this.renderStatus()} ${this.renderActions()} ${this.renderEnvConfig()}
+        ${this.renderDetails()} ${this.renderConsoles()}
       </main>
       ${this.renderConfirmDialog()}
     `;
@@ -485,35 +612,6 @@ export class ContainerAppAdmin extends LitElement {
     const hasApp = snapshot.kind !== null;
     return html`
       <section class="ca-actions" data-testid="ca-app-actions">
-        <select
-          class="ca-template"
-          data-testid="ca-template"
-          ?disabled="${disabled || !snapshot.empty}"
-          @change="${(event: Event) => {
-            this.selectedTemplate = (event.target as HTMLSelectElement).value;
-          }}"
-        >
-          ${snapshot.templates.map(
-            (name) =>
-              html`<option
-                value="${name}"
-                ?selected="${name === this.selectedTemplate}"
-              >
-                ${name}
-              </option>`
-          )}
-        </select>
-        <button
-          class="btn"
-          data-testid="ca-copy-template"
-          ?disabled="${disabled || !snapshot.empty || !this.selectedTemplate}"
-          @click="${() =>
-            void this.perform('copy-template', {
-              template: this.selectedTemplate,
-            })}"
-        >
-          Copy Template
-        </button>
         ${hasApp
           ? html`
               <button
@@ -614,6 +712,172 @@ export class ContainerAppAdmin extends LitElement {
         </button>
         ${this.renderScriptButtons()}
       </section>
+    `;
+  }
+
+  private renderEnvConfig(): TemplateResult {
+    const snapshot = this.snapshot;
+    if (snapshot === null || snapshot.env_config.entries.length === 0) {
+      return html``;
+    }
+    const isInstance = snapshot.type === 'instance';
+    return html`
+      <section class="ca-env-config" data-testid="ca-env-config">
+        <h2>Settings</h2>
+        <p class="ca-hint">
+          Values become environment variables for the app's commands.
+          ${snapshot.env_config.base_dir
+            ? html`Relative file paths resolve inside
+                <code>${snapshot.env_config.base_dir}</code>.`
+            : nothing}
+        </p>
+        <div class="ca-env-fields">
+          ${snapshot.env_config.entries.map((entry) =>
+            this.renderEnvEntry(entry, isInstance)
+          )}
+        </div>
+        <div class="ca-actions">
+          <button
+            class="btn primary"
+            data-testid="ca-env-save"
+            ?disabled="${this.busy !== ''}"
+            @click="${() => void this.saveEnvConfig()}"
+          >
+            Save Settings
+          </button>
+          <button
+            class="btn"
+            data-testid="ca-env-reset"
+            ?disabled="${this.busy !== ''}"
+            @click="${() => {
+              this.resetEnvDraft(snapshot);
+              this.requestUpdate();
+            }}"
+          >
+            Reset
+          </button>
+        </div>
+      </section>
+    `;
+  }
+
+  private renderEnvEntry(
+    entry: EnvConfigEntry,
+    isInstance: boolean
+  ): TemplateResult {
+    const variable = entry.variable;
+    const overridden = !isInstance || (this.envOverrides[variable] ?? false);
+    const disabled = isInstance && !overridden;
+    const inherited = this.inheritedValue(entry);
+    const stored = this.envDraft?.[variable] ?? entry.default;
+    const value = disabled ? inherited : stored;
+    const listId = `ca-env-options-${variable}`;
+
+    let control: TemplateResult;
+    if (entry.format === 'enum') {
+      control = html`
+        <select
+          class="ca-env-control"
+          ?disabled="${disabled}"
+          .value="${value}"
+          @change="${(event: Event) =>
+            this.setEnvValue(
+              variable,
+              (event.target as HTMLSelectElement).value
+            )}"
+        >
+          <option value="">(default)</option>
+          ${entry.options.map(
+            (option) =>
+              html`<option value="${option}">${option}</option>`
+          )}
+        </select>
+      `;
+    } else if (entry.format === 'bt-device') {
+      const options = this.envOptions['bt-device'] ?? [];
+      const known = options.some((option) => option.value === value);
+      control = html`
+        <select
+          class="ca-env-control"
+          ?disabled="${disabled}"
+          .value="${value}"
+          @change="${(event: Event) =>
+            this.setEnvValue(
+              variable,
+              (event.target as HTMLSelectElement).value
+            )}"
+        >
+          <option value="">(none)</option>
+          ${options.map(
+            (option) =>
+              html`<option value="${option.value}">${option.label}</option>`
+          )}
+          ${value !== '' && !known
+            ? html`<option value="${value}">${value} (missing)</option>`
+            : nothing}
+        </select>
+      `;
+    } else {
+      const list = DYNAMIC_ENV_FORMATS.has(entry.format)
+        ? html`<datalist id="${listId}">
+            ${(this.envOptions[entry.format] ?? []).map(
+              (option) =>
+                html`<option value="${option.value}">${option.label}</option>`
+            )}
+          </datalist>`
+        : nothing;
+      const placeholder =
+        entry.format === 'file'
+          ? 'path (absolute, relative to .d, or ~/...)'
+          : '';
+      control = html`
+        <input
+          class="ca-env-control"
+          type="text"
+          list="${DYNAMIC_ENV_FORMATS.has(entry.format) ? listId : ''}"
+          placeholder="${placeholder}"
+          ?disabled="${disabled}"
+          .value="${value}"
+          @input="${(event: Event) =>
+            this.setEnvValue(
+              variable,
+              (event.target as HTMLInputElement).value
+            )}"
+        >
+        ${list}
+      `;
+    }
+
+    return html`
+      <div class="ca-env-field" data-testid="ca-env-${variable}">
+        <div class="ca-env-label">
+          <strong>${entry.title}</strong>
+          <code>${variable}</code>
+          <span class="ca-tag">${entry.format}</span>
+        </div>
+        ${control}
+        ${isInstance
+          ? html`
+              <label class="ca-env-override">
+                <input
+                  type="checkbox"
+                  .checked="${overridden}"
+                  @change="${(event: Event) =>
+                    this.setEnvOverride(
+                      variable,
+                      (event.target as HTMLInputElement).checked
+                    )}"
+                >
+                Override app setting
+              </label>
+            `
+          : nothing}
+        ${isInstance && !overridden
+          ? html`<span class="ca-hint"
+              >Inherited: <code>${inherited || '—'}</code></span
+            >`
+          : nothing}
+      </div>
     `;
   }
 
@@ -796,3 +1060,287 @@ export class ContainerAppAdmin extends LitElement {
 }
 
 customElements.define('container-app-admin', ContainerAppAdmin);
+
+/** Interactive creation page for a container app resource.
+ *
+ * The module "add resource" flow redirects here with
+ * ``mode=create&module=…&dir=…``.  The user names the app and picks how
+ * its initial files arrive: a shipped template, a cached custom git
+ * template, or a fresh clone.  Default instances are created on the
+ * server only when the template ships an ``instance-template`` folder.
+ */
+export class ContainerAppCreate extends LitElement {
+  private module = '';
+  private folder = '';
+  private name = '';
+  private appTitle = '';
+  private permissions = 'view_status';
+  private serviceUser = '__guest__';
+  private mode: CreateMode = 'builtin';
+  private template = '';
+  private repo = '';
+  private branch = '';
+  private templates: string[] = [];
+  private busy = false;
+  private error = '';
+  private notice = '';
+
+  override createRenderRoot(): HTMLElement {
+    return this;
+  }
+
+  override connectedCallback(): void {
+    super.connectedCallback();
+    const params = new URLSearchParams(location.search);
+    if (params.get('mode') !== 'create') {
+      // The admin page is rendered by <container-app-admin>.
+      this.hidden = true;
+      return;
+    }
+    this.module = params.get('module') ?? '';
+    this.folder = params.get('dir') ?? '';
+    document.title = 'New Container App - Kaithem';
+    if (!this.module) {
+      this.error = 'Missing module in the page URL.';
+      this.requestUpdate();
+      return;
+    }
+    void this.loadTemplates();
+  }
+
+  private describe(error: unknown): string {
+    if (error instanceof ApiError) {
+      return error.message;
+    }
+    return error instanceof Error ? error.message : String(error);
+  }
+
+  private async loadTemplates(): Promise<void> {
+    try {
+      this.templates = await getTemplates();
+      if (!this.templates.includes(this.template)) {
+        this.template = this.templates[0] ?? '';
+      }
+    } catch (error) {
+      this.error = this.describe(error);
+    }
+    this.requestUpdate();
+  }
+
+  /** Build the schema ``data`` object from the form fields. */
+  private createData(): CreateAppData {
+    return {
+      title: this.appTitle.trim(),
+      permissions: this.permissions
+        .split(/[,\s]+/)
+        .map((permission) => permission.trim())
+        .filter((permission) => permission.length > 0),
+      service_user: this.serviceUser.trim() || '__guest__',
+    };
+  }
+
+  private async submit(): Promise<void> {
+    if (this.busy) {
+      return;
+    }
+    if (!this.name.trim()) {
+      this.error = 'A resource name is required.';
+      this.requestUpdate();
+      return;
+    }
+    this.busy = true;
+    this.error = '';
+    this.notice = '';
+    this.requestUpdate();
+    try {
+      const builtin = this.mode === 'builtin';
+      const result = await createApp({
+        module: this.module,
+        dir: this.folder,
+        name: this.name.trim(),
+        mode: this.mode,
+        template: builtin ? this.template : undefined,
+        repo: builtin ? undefined : this.repo.trim(),
+        branch: builtin ? undefined : this.branch.trim(),
+        settings: this.createData(),
+      });
+      this.notice = 'Created. Opening…';
+      location.assign(result.url);
+    } catch (error) {
+      this.error = this.describe(error);
+      this.busy = false;
+      this.requestUpdate();
+    }
+  }
+
+  private renderSource(): TemplateResult {
+    if (this.mode === 'builtin') {
+      return html`
+        <label class="ca-field">
+          <span>Template</span>
+          <select
+            data-testid="ca-create-template"
+            @change="${(event: Event) => {
+              this.template = (event.target as HTMLSelectElement).value;
+            }}"
+          >
+            ${this.templates.map(
+              (name) =>
+                html`<option value="${name}" ?selected="${name === this.template}">
+                  ${name}
+                </option>`
+            )}
+          </select>
+        </label>
+      `;
+    }
+    const hint =
+      this.mode === 'clone'
+        ? 'The repository is cloned straight into the project folder.'
+        : 'The repository is cloned into the template cache, updated, then ' +
+          'copied into the project folder.';
+    return html`
+      <label class="ca-field">
+        <span>Repository URL or path</span>
+        <input
+          data-testid="ca-create-repo"
+          type="text"
+          .value="${this.repo}"
+          placeholder="https://example.com/app.git"
+          @input="${(event: Event) => {
+            this.repo = (event.target as HTMLInputElement).value;
+          }}"
+        >
+      </label>
+      <label class="ca-field">
+        <span>Branch (optional)</span>
+        <input
+          data-testid="ca-create-branch"
+          type="text"
+          .value="${this.branch}"
+          @input="${(event: Event) => {
+            this.branch = (event.target as HTMLInputElement).value;
+          }}"
+        >
+      </label>
+      <p class="ca-hint">${hint}</p>
+    `;
+  }
+
+  override render(): TemplateResult {
+    return html`
+      <main class="ca-shell">
+        <header class="ca-header">
+          <div>
+            <h1 data-testid="ca-create-title">New Container App</h1>
+            <p class="ca-subtitle">
+              In module <code>${this.module}</code>
+              ${this.folder ? html` · folder <code>${this.folder}</code>` : nothing}
+            </p>
+          </div>
+        </header>
+
+        ${this.error
+          ? html`<p class="error" data-testid="ca-create-error">
+              ${this.error}
+            </p>`
+          : nothing}
+        ${this.notice
+          ? html`<p class="ca-notice" data-testid="ca-create-notice">
+              ${this.notice}
+            </p>`
+          : nothing}
+
+        <section class="ca-form">
+          <label class="ca-field">
+            <span>Resource name</span>
+            <input
+              data-testid="ca-create-name"
+              type="text"
+              .value="${this.name}"
+              placeholder="my-app"
+              @input="${(event: Event) => {
+                this.name = (event.target as HTMLInputElement).value;
+              }}"
+            >
+          </label>
+
+          <label class="ca-field">
+            <span>Source</span>
+            <select
+              data-testid="ca-create-mode"
+              @change="${(event: Event) => {
+                this.mode = (event.target as HTMLSelectElement)
+                  .value as CreateMode;
+                this.error = '';
+                this.requestUpdate();
+              }}"
+            >
+              <option value="builtin" ?selected="${this.mode === 'builtin'}">
+                Builtin template
+              </option>
+              <option value="custom" ?selected="${this.mode === 'custom'}">
+                Custom template
+              </option>
+              <option value="clone" ?selected="${this.mode === 'clone'}">
+                Clone project
+              </option>
+            </select>
+          </label>
+
+          ${this.renderSource()}
+
+          <details class="ca-advanced">
+            <summary>Advanced settings</summary>
+            <label class="ca-field">
+              <span>Title</span>
+              <input
+                data-testid="ca-create-metadata-title"
+                type="text"
+                .value="${this.appTitle}"
+                @input="${(event: Event) => {
+                  this.appTitle = (event.target as HTMLInputElement).value;
+                }}"
+              >
+            </label>
+            <label class="ca-field">
+              <span>Permissions (comma separated)</span>
+              <input
+                data-testid="ca-create-permissions"
+                type="text"
+                .value="${this.permissions}"
+                @input="${(event: Event) => {
+                  this.permissions = (event.target as HTMLInputElement).value;
+                }}"
+              >
+            </label>
+            <label class="ca-field">
+              <span>Service user</span>
+              <input
+                data-testid="ca-create-service-user"
+                type="text"
+                .value="${this.serviceUser}"
+                @input="${(event: Event) => {
+                  this.serviceUser = (event.target as HTMLInputElement).value;
+                }}"
+              >
+            </label>
+          </details>
+
+          <div class="ca-actions">
+            <button
+              class="btn primary"
+              data-testid="ca-create-submit"
+              ?disabled="${this.busy}"
+              @click="${() => void this.submit()}"
+            >
+              ${this.busy ? 'Creating…' : 'Create'}
+            </button>
+          </div>
+        </section>
+      </main>
+    `;
+  }
+}
+
+customElements.define('container-app-create', ContainerAppCreate);

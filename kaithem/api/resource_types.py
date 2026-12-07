@@ -316,6 +316,7 @@ def resource_type_from_schema(
     | str = "",
     after_create: Callable[[ResourceTypeRuntimeObjectTypeVar, str, str], None]
     | None = None,
+    create_page: Callable[[str, str], str] | None = None,
     priority: int | float = 50.0,
 ) -> BasicResourceType:
     """Create a new resource type from a JSON schema, and an object
@@ -332,6 +333,10 @@ def resource_type_from_schema(
     after_create(obj, module, resource) is called, with the runtime
     object, only when a user creates the resource interactively.  It is
     not called when a module is loaded or imported from a zip.
+
+    create_page(module, path), when given, replaces the default schema
+    create dialog.  It may return any page (or a redirect) that posts
+    back to the create target.
 
     Lower ``priority`` values load first, so a resource type that depends
     on another at load time should use a higher number.
@@ -386,6 +391,8 @@ def resource_type_from_schema(
 
         @override
         def create_page(self, module: str, path: str) -> str:
+            if create_page is not None:
+                return create_page(module, path)
             if callable(schema):
                 sch = schema()
             else:

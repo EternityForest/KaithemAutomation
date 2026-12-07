@@ -83,7 +83,7 @@ rootless_storage_path = "{storage_path}"
 driver = "overlay"
 runroot = "/dev/shm/kaithem-podman-run"
 
-[storage.options]
+[storage.options.overlay]
 ignore_chown_errors = "true"
 
 [storage.options.pull_options]
@@ -401,6 +401,7 @@ def run_container(
     track: bool = False,
     remove_on_exit: bool = True,
     entrypoint: str | None = None,
+    keep_user: bool = False,
 ) -> subprocess.Popen[bytes] | None:
     """Start a container with the settings and bindings you pass to it.
 
@@ -415,6 +416,10 @@ def run_container(
         delete it either way.
     entrypoint: override the image's ENTRYPOINT, so a keepalive container
         can run something reliable regardless of the image's default.
+    keep_user: run the container as the invoking host user (``--userns=keep-id``
+        plus an explicit ``--user``).  Use this for trusted first-party
+        projects that need to read and write host files as the owning user
+        rather than through subordinate UID/GID mappings.
 
     Returns a Popen handle if not detached, else None.
     """
@@ -443,6 +448,14 @@ def run_container(
         "--workdir",
         workdir,
     )
+    if keep_user and os.geteuid() != 0:
+        # Keep the host user's UID/GID inside the container so files the
+        # app writes to bind mounts stay owned by the invoking user.
+        cmd += [
+            "--userns=keep-id",
+            "--user",
+            f"{os.getuid()}:{os.getgid()}",
+        ]
     if entrypoint is not None:
         cmd += ["--entrypoint", entrypoint]
     if remove_on_exit:

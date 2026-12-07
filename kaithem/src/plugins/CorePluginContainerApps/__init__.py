@@ -15,11 +15,14 @@ Two resource types work together:
     ``module:resource`` name, owns the persistent data, is started at boot
     and is reachable at ``/apps/<name>`` on the Kaithem host.
 
-Creating a ``container_app`` interactively also creates a matching
-``container_app_instance`` named ``<app>_default`` so there is always
-somewhere to run the project.  Building is never automatic: a project
-that needs a build exposes it as an ordinary script the developer runs
-by hand, and a project may have no app at all and only scripts.
+Creating a ``container_app`` interactively also provisions its project
+folder from a builtin template, a cached custom git template, or a fresh
+git clone.  A default ``container_app_instance`` named ``<app>_default``
+is created only when the chosen template ships an ``instance-template``
+folder, which seeds the instance's data directory; instanceless
+templates skip it.  Building is never automatic: a project that needs a
+build exposes it as an ordinary script the developer runs by hand, and a
+project may have no app at all and only scripts.
 """
 
 from __future__ import annotations

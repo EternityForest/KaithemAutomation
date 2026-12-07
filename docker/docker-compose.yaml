@@ -186,3 +186,10 @@ services:
     build:
       context: ../../
       dockerfile: KaithemAutomation/docker/native-rust-builder/Dockerfile
+
+  embedded-lab:
+    restart: "no"
+    image: kaithem-embedded-lab:${KAITHEM_VERSION:?error}
+    build:
+      context: ../../
+      dockerfile: KaithemAutomation/docker/embedded-lab/Dockerfile
