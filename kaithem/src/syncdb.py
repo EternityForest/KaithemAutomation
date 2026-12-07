@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 import uuid
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any, Protocol
 
 import pycrdt
@@ -283,10 +284,47 @@ class SyncDatabase:
 
     @property
     def crdt(self) -> pycrdt.Doc:
-        """The underlying YJS document. To use this class,
-        Interact directly with the CRDT.
+        """The underlying YJS document.
+
+        pycrdt transactions are thread affine: using the document from
+        two threads at once, even with allow_multithreading, can hand a
+        transaction owned by one thread to another and panic. Callers
+        that use the document directly must hold the lock via
+        ``with db.transaction() as doc:``. Prefer the locked helpers
+        below for simple operations.
         """
         return self._crdt
+
+    @contextlib.contextmanager
+    def transaction(self) -> Iterator[pycrdt.Doc]:
+        """Yield the document while holding the database lock.
+
+        All access to the underlying document or awareness must happen
+        inside this context manager (or via the locked helpers below) to
+        avoid cross-thread transaction panics.
+        """
+        with self._lock:
+            yield self._crdt
+
+    def get_update(self, state: bytes | None = None) -> bytes:
+        """Return a YJS update, optionally since a state vector."""
+        with self._lock:
+            return self._crdt.get_update(state)
+
+    def get_state(self) -> bytes:
+        """Return the document state vector."""
+        with self._lock:
+            return self._crdt.get_state()
+
+    def apply_update(self, update: bytes) -> None:
+        """Apply a YJS update to the document."""
+        with self._lock:
+            self._crdt.apply_update(update)
+
+    def apply_awareness_update(self, update: bytes, origin: Any) -> None:
+        """Apply a YJS awareness update to the awareness document."""
+        with self._lock:
+            self.awareness.apply_awareness_update(update, origin)
 
     def _on_doc_update(self, evt: pycrdt.TransactionEvent):
         self.broadcast_update(evt.update)
@@ -334,7 +372,7 @@ class SyncDatabase:
                 # Applying to our own document broadcasts it on to
                 # everyone else as well.
                 try:
-                    self.crdt.apply_update(payload)
+                    self.apply_update(payload)
                 except Exception:
                     logger.exception(
                         "Failed to apply YJS update", database=self.name
@@ -346,7 +384,7 @@ class SyncDatabase:
                     MSG_UPDATE + payload, exclude_connection_id=conn_id
                 )
         elif msg_type == MSG_AWARENESS:
-            self.awareness.apply_awareness_update(payload, self)
+            self.apply_awareness_update(payload, self)
             self.widget.send(
                 MSG_AWARENESS + payload, exclude_connection_id=conn_id
             )
@@ -514,20 +552,27 @@ class SyncDatabase:
         self, new_version: int, snapshot: dict[str, Any] | None
     ) -> None:
         """Run a migration and swap in the resulting document."""
-        old_db = self._crdt
-        old_version = self.version
+        # Hold the lock for the whole migration so no other thread can
+        # touch the old or new document while they are being handed to
+        # the migration callback. The lock is reentrant, so
+        # _apply_new_document can take it again.
+        with self._lock:
+            old_db = self._crdt
+            old_version = self.version
 
-        new_db = pycrdt.Doc(allow_multithreading=True)
-        if snapshot is not None:
-            _seed_document(new_db, snapshot)
+            new_db = pycrdt.Doc(allow_multithreading=True)
+            if snapshot is not None:
+                _seed_document(new_db, snapshot)
 
-        if self._on_migration is not None:
-            self._on_migration(old_db, old_version, new_db, new_version)
+            if self._on_migration is not None:
+                self._on_migration(old_db, old_version, new_db, new_version)
 
-        self._apply_new_document(new_db, new_version)
+            self._apply_new_document(new_db, new_version)
 
     def _apply_new_document(self, new_db: pycrdt.Doc, new_version: int) -> None:
         """Replace the underlying document and broadcast the change."""
+        # Callers normally already hold the lock from _migrate; taking it
+        # again keeps this method safe if used directly.
         with self._lock:
             # The old document and its subscriptions are simply
             # dereferenced, not explicitly unobserved. A subscription
@@ -549,19 +594,22 @@ class SyncDatabase:
             # the new version.
             self._connection_versions.clear()
 
-        for listener in list(self._document_listeners):
-            try:
-                listener()
-            except Exception:
-                logger.exception(
-                    "Error in document listener", database=self.name
-                )
+            # Listeners re-observe the new document, so they must run
+            # while we still hold the lock.
+            for listener in list(self._document_listeners):
+                try:
+                    listener()
+                except Exception:
+                    logger.exception(
+                        "Error in document listener", database=self.name
+                    )
 
-        # The version must go out first, then the new session and state.
-        self.send_version()
-        if self.widget:
-            self.widget.send({"session": self.document_session_id})
-        self.broadcast_update(self._crdt.get_update())
+            # The version must go out first, then the new session and
+            # state.
+            self.send_version()
+            if self.widget:
+                self.widget.send({"session": self.document_session_id})
+            self.broadcast_update(self._crdt.get_update())
 
     def __repr__(self) -> str:
         return f"<SyncDatabase: {self.name}>"
@@ -646,11 +694,12 @@ class WebsocketClient:
         self._owner_thread = threading.get_ident()
         self._closed = False
 
-        self._doc_subscription = database.crdt.observe(self._on_doc_update)
-        self._awareness_subscription = database.awareness.observe(
-            self._on_awareness_update
-        )
-        database.add_document_listener(self._on_document_replaced)
+        with database._lock:
+            self._doc_subscription = database.crdt.observe(self._on_doc_update)
+            self._awareness_subscription = database.awareness.observe(
+                self._on_awareness_update
+            )
+            database.add_document_listener(self._on_document_replaced)
 
         # Start the client
         self._start()
@@ -709,7 +758,7 @@ class WebsocketClient:
             self.close()
             return
 
-        self._client.send(self._channel, MSG_UPDATE + db.crdt.get_update())
+        self._client.send(self._channel, MSG_UPDATE + db.get_update())
 
     def _on_message(self, value: Any) -> None:
         """Handle incoming messages from the remote."""
@@ -739,11 +788,11 @@ class WebsocketClient:
 
         if msg_type == MSG_UPDATE:
             try:
-                db.crdt.apply_update(payload)
+                db.apply_update(payload)
             except Exception:
                 logger.exception("Failed to apply YJS update", database=db.name)
         elif msg_type == MSG_AWARENESS:
-            db.awareness.apply_awareness_update(payload, self)
+            db.apply_awareness_update(payload, self)
 
     def _on_version_message(self, payload: bytes) -> None:
         """Record the remote version and migrate if it is newer."""
@@ -791,16 +840,17 @@ class WebsocketClient:
         if db is None:
             return
 
-        self._doc_subscription = db.crdt.observe(self._on_doc_update)
-        self._awareness_subscription = db.awareness.observe(
-            self._on_awareness_update
-        )
-        # The new subscriptions were created on this thread.
-        self._owner_thread = threading.get_ident()
+        with db._lock:
+            self._doc_subscription = db.crdt.observe(self._on_doc_update)
+            self._awareness_subscription = db.awareness.observe(
+                self._on_awareness_update
+            )
+            # The new subscriptions were created on this thread.
+            self._owner_thread = threading.get_ident()
 
-        # The new version must go out before any other traffic.
-        self._send_version()
-        self._send_state()
+            # The new version must go out before any other traffic.
+            self._send_version()
+            self._send_state()
 
     def _on_doc_update(self, evt: pycrdt.TransactionEvent):
         self.send_update(evt.update)
@@ -922,10 +972,10 @@ async def syncdb_sync(document_name: str):
         # If client sends empty bytes, they want the full document
         if not client_state_vector:
             # Return full state as update
-            update = doc.crdt.get_update()
+            update = doc.get_update()
         else:
             # Return updates since client's state vector
-            update = doc.crdt.get_update(client_state_vector)
+            update = doc.get_update(client_state_vector)
 
         # Return the update as binary response
         return quart.Response(update, mimetype="application/octet-stream")
@@ -947,7 +997,7 @@ async def syncdb_vector(document_name: str):
         for perm in doc.widget._read_perms:
             pages.require(perm)
 
-        vector = doc.crdt.get_state()
+        vector = doc.get_state()
 
         return quart.Response(vector, mimetype="application/octet-stream")
     except Exception:
@@ -996,8 +1046,8 @@ def syncdb_admin_index(*path, **data):
     docs_data = []
     for name, doc in paginated_docs:
         try:
-            doc_size = len(doc.crdt.get_update())
-            sv_size = len(doc.crdt.get_state())
+            doc_size = len(doc.get_update())
+            sv_size = len(doc.get_state())
         except Exception:
             doc_size = 0
             sv_size = 0

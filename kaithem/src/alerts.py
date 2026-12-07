@@ -68,30 +68,34 @@ def get_alerts_sync_doc() -> syncdb.SyncDatabase:
 def _sync_alerts_to_yjs():
     """Push current alert state to YJS document."""
     try:
-        doc = get_alerts_sync_doc().crdt
+        db = get_alerts_sync_doc()
 
         with lock:
-            with doc.new_transaction():
-                alerts_map = doc.get("alerts", type=pycrdt.Map)
+            # Hold the database lock while using its document so that
+            # concurrent access from websocket threads cannot hand us a
+            # transaction owned by another thread.
+            with db.transaction() as doc:
+                with doc.new_transaction():
+                    alerts_map = doc.get("alerts", type=pycrdt.Map)
 
-                # Clear and rebuild the map
-                for key in list(alerts_map.keys()):
-                    del alerts_map[key]
+                    # Clear and rebuild the map
+                    for key in list(alerts_map.keys()):
+                        del alerts_map[key]
 
-                for alert_ref in list(active.values()) + list(
-                    unacknowledged.values()
-                ):
-                    alert = alert_ref()
-                    if alert:
-                        alerts_map[alert.id] = {
-                            "name": alert.name,
-                            "id": alert.id,
-                            "state": alert.sm.state,
-                            "priority": alert.priority,
-                            "description": alert.description,
-                            "message": alert.trip_message,
-                            "zone": alert.zone,
-                        }
+                    for alert_ref in list(active.values()) + list(
+                        unacknowledged.values()
+                    ):
+                        alert = alert_ref()
+                        if alert:
+                            alerts_map[alert.id] = {
+                                "name": alert.name,
+                                "id": alert.id,
+                                "state": alert.sm.state,
+                                "priority": alert.priority,
+                                "description": alert.description,
+                                "message": alert.trip_message,
+                                "zone": alert.zone,
+                            }
     except Exception:
         logger.exception("Failed to sync alerts to YJS")
 

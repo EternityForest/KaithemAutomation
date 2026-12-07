@@ -717,3 +717,74 @@ def test_syncdb_migration_syncs_over_websocket():
     assert server_migrations == [(0, new_version)]
 
     client2.close()
+
+
+def test_syncdb_concurrent_access_is_serialized():
+    """Access from another thread must wait for an active transaction.
+
+    Regression test for a pyo3 panic when a second thread is handed a
+    transaction that belongs to the first thread:
+
+        pycrdt::transaction::Transaction is unsendable, but sent to
+        another thread
+    """
+    import threading
+
+    from kaithem.src import syncdb
+
+    name = _get_test_name("/test/syncdb_threads")
+
+    db = syncdb.SyncDatabase.get(name)
+
+    holder_ready = threading.Event()
+    release = threading.Event()
+    accessor_done = threading.Event()
+    errors: list[BaseException] = []
+    results: dict[str, bytes] = {}
+
+    def hold_transaction():
+        try:
+            with db.transaction() as doc:
+                with doc.new_transaction():
+                    doc.get("test", type=pycrdt.Map)["key"] = "value"
+                    holder_ready.set()
+                    assert release.wait(10)
+        except BaseException as e:  # noqa: BLE001 - report to the main thread
+            errors.append(e)
+            holder_ready.set()
+
+    def access_document():
+        try:
+            assert holder_ready.wait(10)
+            results["state"] = db.get_state()
+            results["update"] = db.get_update(results["state"])
+            db.apply_update(db.get_update())
+        except BaseException as e:  # noqa: BLE001 - report to the main thread
+            errors.append(e)
+        finally:
+            accessor_done.set()
+
+    holder = threading.Thread(target=hold_transaction, daemon=True)
+    accessor = threading.Thread(target=access_document, daemon=True)
+    holder.start()
+    accessor.start()
+
+    try:
+        assert holder_ready.wait(10)
+        # The accessor must block behind the holder's transaction instead
+        # of touching its unsendable transaction.
+        assert not accessor_done.wait(0.5)
+    finally:
+        release.set()
+        holder.join(10)
+        accessor.join(10)
+
+    assert not errors
+    assert not holder.is_alive()
+    assert not accessor.is_alive()
+    assert accessor_done.is_set()
+
+    # The holder's write is present and the state vector still matches.
+    with db.transaction() as doc:
+        assert doc.get("test", type=pycrdt.Map)["key"] == "value"
+    assert results["state"] == db.get_state()
