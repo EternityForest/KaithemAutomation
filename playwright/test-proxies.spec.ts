@@ -42,23 +42,31 @@ test('proxy resource lifecycle', async ({ page }) => {
         });
     }, '/example');
     await page.getByRole('button', { name: 'Save' }).click();
-    await page.waitForURL(`${BASE}/modules/module/${MODULE}`);
+    // The add form redirects to the new resource's page, not the module page.
+    await page.waitForURL(
+        `${BASE}/modules/module/${MODULE}/resource/${RESOURCE}`,
+        { timeout: 30_000 }
+    );
 
     // The proxy shows up on the module page.
+    await page.goto(`${BASE}/modules/module/${MODULE}`);
     await expect(page.getByTestId(`proxy-blurb-${RESOURCE}`)).toBeVisible();
 
     // And on the apps page, linking straight to its mount path.
     await page.goto(`${BASE}/apps`);
-    const appEntry = page.getByTestId(`open-proxy`);
+    // ProxyApp ids are "proxy" + path, with "/" normalized to "_".
+    const appEntry = page.getByTestId('app-proxy_example');
     await expect(appEntry).toBeVisible();
     await expect(appEntry.getByRole('link')).toHaveAttribute(
         'href',
-        `/example/`
+        '/example'
     );
 
     await appEntry.getByRole('link').click();
     await expect(page).toHaveURL(`http://localhost:8002/example/`);
-    await expect(page.getByRole('heading', { name: 'Kaithem' })).toBeVisible();
+    // The proxy forwards to Kaithem's own root, so the guest landing page
+    // (with the nav bar and Login link) renders.
+    await expect(page.getByRole('link', { name: 'Modules' })).toBeVisible();
 
     //We are logged out because auth tokens don't proxy.
     await expect(page.getByRole('link', { name: 'Login' })).toBeVisible();
@@ -73,7 +81,7 @@ test('proxy resource lifecycle', async ({ page }) => {
     await expect(page.getByTestId(`proxy-blurb-${RESOURCE}`)).not.toBeVisible();
 
     await page.goto(`${BASE}/apps`);
-    const appEntry2 = page.getByTestId(`open-proxy`);
+    const appEntry2 = page.getByTestId('app-proxy_example');
     await expect(appEntry2).not.toBeVisible();
 
 

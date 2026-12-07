@@ -60,12 +60,12 @@ target "kaithem-kiosk" {
   }
 }
 
-target "kaithem-embedded-lab" {
-  contexts   = { kaithem-embedded-lab = "target:kaithem-embedded-lab" }
-  platforms  = ["linux/amd64", "linux/arm64"]
-  output     = ["type=oci,dest=${DOCKER_BUILD_DIR}/kaithem-embedded-lab-${KAITHEM_VERSION}.tar,rewrite-timestamp=true"]
-  cache-from = ["type=local,src=${CACHE_DIR}/embedded-lab"]
-  cache-to   = ["type=local,dest=${CACHE_DIR}/embedded-lab,mode=max"]
+target "kaithem-embedded-lab-rust" {
+  contexts   = { kaithem-embedded-lab-rust = "target:kaithem-embedded-lab-rust" }
+  platforms  = ["linux/amd64"]
+  output     = ["type=oci,dest=${DOCKER_BUILD_DIR}/kaithem-embedded-lab-rust-${KAITHEM_VERSION}.tar,rewrite-timestamp=true"]
+  cache-from = ["type=local,src=${CACHE_DIR}/embedded-lab-rust"]
+  cache-to   = ["type=local,dest=${CACHE_DIR}/embedded-lab-rust,mode=max"]
   args = {
     SOURCE_DATE_EPOCH = "${SOURCE_DATE_EPOCH}"  
   }

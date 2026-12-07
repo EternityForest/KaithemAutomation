@@ -33,8 +33,10 @@ test('creates an app from a template and opens both admin pages', async ({
   await page.getByTestId('ca-create-submit').click();
 
   // Creation lands on the new app's admin page with the template config.
+  // The friendly /containerapps/app/<module>/<resource> URL redirects to
+  // the Vite page, so the final URL carries the admin query params.
   await expect(page).toHaveURL(
-    new RegExp(`/containerapps/app/${MODULE}/${APP}$`)
+    new RegExp(`[?&]type=app&module=${MODULE}&resource=${APP}$`)
   );
   await expect(page.getByTestId('ca-title')).toHaveText(APP);
   await expect(page.getByTestId('ca-kind')).toContainText('staticfiles');

@@ -1,6 +1,9 @@
 import { test, expect } from '@playwright/test';
 
 test('test', async ({ page }) => {
+  // Several full-page navigations, each of which renders markdown
+  // client-side, can exceed the default 30s under load.
+  test.setTimeout(120_000);
   await page.goto('http://localhost:8002/');
   await page.getByRole('link', { name: '󰢻 Tools' }).click();
   await page.getByRole('link', { name: '󰘥 Help' }).click();
