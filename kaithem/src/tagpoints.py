@@ -15,12 +15,7 @@ import types
 import warnings
 import weakref
 from collections.abc import Callable
-from typing import (
-    Any,
-    Generic,
-    TypeVar,
-    final,
-)
+from typing import Any, Generic, TypeVar, final, override
 
 import structlog
 from scullery import scheduling, snake_compat
@@ -174,6 +169,7 @@ class GenericTagPointClass(Generic[T]):
     type = "object"
     mqtt_encoding = "json"
 
+    @override
     def __repr__(self):
         try:
             return f"<Tag Point: {self.name}={str(self._vta[0])[:20]}>"
@@ -1016,7 +1012,7 @@ class GenericTagPointClass(Generic[T]):
 
         def errcheck(r: weakref.ref[Any]):
             # Handle shutdown cleanup
-            if not time:
+            if not time:  # ty: ignore[redundant-condition]
                 return
             if time.time() < timestamp - 0.5:
                 logger.warning(
@@ -1576,7 +1572,7 @@ class NumericTagPointClass(GenericTagPointClass[float]):
     def __init__(
         self, name: str, min: float | None = None, max: float | None = None
     ):
-        self._vta: tuple[float, float, Any]  # type: ignore
+        self._vta: tuple[float, float, Any]
 
         # Real backing vars for props
 
@@ -1619,6 +1615,7 @@ class NumericTagPointClass(GenericTagPointClass[float]):
                 "Could not get lock to trigger tagpoint: " + self.name
             )
 
+    @override
     def _process_value_for_tag_type(self, value: float | int) -> float:
         value = float(value)
 
@@ -1630,6 +1627,7 @@ class NumericTagPointClass(GenericTagPointClass[float]):
 
         return value
 
+    @override
     def claimFactory(
         self,
         value: float,
@@ -1640,24 +1638,28 @@ class NumericTagPointClass(GenericTagPointClass[float]):
     ):
         return NumericClaim(self, value, name, priority, timestamp, annotation)
 
+    @override
     @property
     def min(self) -> float | int:
         """Set the range of the tag point. Out of range
         values are clipped. Default is None."""
         return self._min if self._min is not None else -(10**18)
 
+    @override
     @min.setter
     @validate_args
     def min(self, v: float | int | None):
         self._min = v
         self.pull()
 
+    @override
     @property
     def max(self) -> float | int:
         """Set the range of the tag point. Out of range
         values are clipped. Default is None."""
         return self._max if self._max is not None else 10**18
 
+    @override
     @max.setter
     @validate_args
     def max(self, v: float | int | None):
@@ -1816,10 +1818,11 @@ class StringTagPointClass(GenericTagPointClass[str]):
 
     @validate_args
     def __init__(self, name: str):
-        self._vta: tuple[str, float, Any]  # type: ignore
+        self._vta: tuple[str, float, Any]
         self._data_source_ws_lock = threading.Lock()
         super().__init__(name)
 
+    @override
     def _process_value_for_tag_type(self, value):
         return str(value)
 
@@ -1831,12 +1834,13 @@ class ObjectTagPointClass(GenericTagPointClass[dict[str, Any]]):
 
     @validate_args
     def __init__(self, name: str):
-        self._vta: tuple[dict[str, Any], float, Any]  # type: ignore
+        self._vta: tuple[dict[str, Any], float, Any]
         self._data_source_ws_lock = threading.Lock()
 
         self.validate = None
         super().__init__(name)
 
+    @override
     def _process_value_for_tag_type(self, value):
         if isinstance(value, str):
             value = json.loads(value)
@@ -1855,7 +1859,7 @@ class BinaryTagPointClass(GenericTagPointClass[bytes]):
 
     @validate_args
     def __init__(self, name: str):
-        self._vta: tuple[bytes, float, Any]  # type: ignore
+        self._vta: tuple[bytes, float, Any]
         self._data_source_ws_lock = threading.Lock()
 
         super().__init__(name)
@@ -1863,6 +1867,7 @@ class BinaryTagPointClass(GenericTagPointClass[bytes]):
     def as_base64(self) -> str:
         return base64.b64encode(self.get_vta()[0]).decode("utf-8")
 
+    @override
     def _process_value_for_tag_type(self, value):
         if isinstance(value, bytes):
             value = value
@@ -1934,6 +1939,7 @@ class Claim(Generic[T]):
             return True
         return False
 
+    @override
     def __eq__(self, other) -> bool:
         if not self.released == other.released:
             return False

@@ -22,11 +22,12 @@ import time
 import traceback
 import weakref
 from collections.abc import Callable
-from typing import Any, Protocol, TypedDict, override
+from typing import Any, Protocol, override
 
 import simpleeval
 from scullery import workers
 from scullery.scheduling import scheduler
+from typing_extensions import TypedDict
 
 # pyrefly: ignore [bad-assignment]
 simpleeval.MAX_POWER = 1024  # ty: ignore[invalid-assignment]
@@ -52,7 +53,7 @@ class EventBindingCommandConfig(TypedDict):
     command: str
 
 
-class LoadedEventBindingCommand(TypedDict):
+class LoadedEventBindingCommand(TypedDict, extra_items=Any):
     command: FunctionBlock
 
 
@@ -142,11 +143,10 @@ class SetVar(StatelessFunction):
         {"name": "value", "type": "any", "default": "=42"},
     ]
 
-    @override
     def call(self, name, value):
         ctx = self.get_script_context()
         if not isinstance(name, str):
-            raise RuntimeError("Var name must be string")
+            raise TypeError("Var name must be string")
         if name in globalConstants or name in ctx.constants:
             raise NameError(f"Key {name} is a constant")
         ctx.setVar(name, value)
@@ -246,10 +246,10 @@ class LowPassFilterBlock(FunctionBlock):
         self.state: float = 0.0
         self.t = 0
 
-    def call(self, input="=_", tc="1.0", **kwds: Any) -> Any:
+    def call(self, input: int | float, tc=1.0, **kwds: Any) -> Any:
         if self.t == 0:
             self.t = time.time()
-            self.state = input  # type: ignore
+            self.state = input
             return input
 
         sps = 1 / (time.time() - self.t)
@@ -261,12 +261,12 @@ class LowPassFilterBlock(FunctionBlock):
 
         # Approximate the blend amount
         # This is an AI generated approximation
-        x = tc * sps  # type: ignore
+        x = tc * sps
         # This line added by trial and error
         x = x * 2
-        x = 1.0 - x / (1.0 + x + 0.5 * x * x)  # type: ignore
+        x = 1.0 - x / (1.0 + x + 0.5 * x * x)
 
-        self.state = x * self.state + (1 - x) * input  # type: ignore
+        self.state = x * self.state + (1 - x) * input
 
         return self.state
 
@@ -299,7 +299,8 @@ class CooldownBlock(FunctionBlock):
 
 
 class HysteresisBlock(FunctionBlock):
-    doc = "Add hysteresis to the input.  Only continues when changes are bigger than the window. "
+    doc = """Add hysteresis to the input.
+Only continues when changes are bigger than the window. """
     args = [
         {"name": "input", "type": "number", "default": "=_"},
         {"name": "window", "type": "number", "default": "1.0"},
@@ -311,7 +312,7 @@ class HysteresisBlock(FunctionBlock):
         self.direction = 0
 
     def call(self, input=0.0, window=1.0, **kwds: Any) -> Any:
-        v: float = input  # type: ignore
+        v: float = input
 
         if self.last_mark is None:
             self.last_mark = v
@@ -377,7 +378,7 @@ class Maybe(StatelessFunction):
 
 
 class ContinueIf(StatelessFunction):
-    doc = """Continue if the first parameter is True. 
+    doc = """Continue if the first parameter is True.
 The param can be an expression like '= event.value=50'"""
     args = [{"name": "v", "type": "str", "default": ""}]
 
@@ -394,11 +395,11 @@ class Return(StatelessFunction):
 
 
 class Shell(StatelessFunction):
-    doc = "Run a system shell command line and return the output as the next command's _"
+    doc = "Run a system shell command line and return the output"
     args = [{"name": "cmd", "type": "str", "default": ""}]
 
     def call(self, cmd: str):
-        """Run a system shell command line and return the output as the next command's _"""
+        """Run a system shell command line and return the output"""
         return (
             subprocess.check_output(cmd, shell=True, timeout=10)
             .decode("utf-8")
@@ -406,7 +407,8 @@ class Shell(StatelessFunction):
         )
 
 
-# Use context_info.event from inside any function, the value will be a (name,value) tuple for the event
+# Use context_info.event from inside any function,
+# the value will be a (name,value) tuple for the event
 context_info = threading.local()
 
 predefinedcommands: dict[str, type[FunctionBlock]] = {
@@ -508,6 +510,7 @@ class TimeObservable(Observable):
         finally:
             del ctx
 
+    @override
     def close(self):
         super().close()
         try:
@@ -526,6 +529,7 @@ class ScheduledPollObservable(Observable):
     def _tick(self):
         self.emit()
 
+    @override
     def close(self):
         super().close()
         try:
@@ -535,10 +539,12 @@ class ScheduledPollObservable(Observable):
 
 
 class ExpressionObservable(Observable):
-    "Polled expression event. ``=expr`` always fires, ``=^expr`` only if truthy."
+    """Polled expression event. ``=expr`` always fires,
+    ``=^expr`` only if truthy."""
 
     needs_polling = True
 
+    @override
     def poll(self):
         ctx = self.context()
         if not ctx or self.closed:
@@ -669,7 +675,7 @@ class ScriptActionKeeper:
         manifest: CommandManifest,
     ) -> None:
         """Validate that the explicit manifest matches the call signature."""
-        sig = inspect.signature(func.call)
+        sig = inspect.signature(func.call)  # ty: ignore[missing-attribute]
         params = [p for p in sig.parameters if p != "self"]
         manifest_args = [arg["name"] for arg in manifest["args"]]
 
@@ -700,7 +706,8 @@ class BaseChandlerScriptContext:
         contextName: str = "ScriptContext",
         wait_for_all_async_commands_callback: Callable[[], Any] | None = None,
     ):
-        # Used so external code can give us a way to wait for any custom events to be done.
+        # Used so external code can give us a
+        # way to wait for any custom events to be done.
         self.wait_for_all_async_commands_callback = (
             wait_for_all_async_commands_callback
         )
@@ -732,8 +739,10 @@ class BaseChandlerScriptContext:
         self.need_refresh_for_variable: dict[str, bool] = {}
 
         # Used to track stuff like tag values that have timestamps
-        # Tag value getters set it to the highest of the tag time and its current val.
-        # Set it to 0, run an eval, the value gives you a time to use as event timestamp
+        # Tag value getters set it to the highest
+        #  of the tag time and its current val.
+        # Set it to 0, run an eval, the value gives
+        #  you a time to use as event timestamp
         self.eval_times = 0
 
         # Used for detecting loops.  .d Must be 0 whenever we are not CURRENTLY,
@@ -857,7 +866,7 @@ class BaseChandlerScriptContext:
                     self.gil.release()
             else:
                 raise RuntimeError(
-                    "Event queue stalled, Queued events are still buffered and may run later"
+                    "Event queue stalled, Queued events are still buffered"
                 )
 
     def onTimerChange(self, timer, nextRunTime):
@@ -877,7 +886,7 @@ class BaseChandlerScriptContext:
 
     def _runCommand(self, c: LoadedEventBindingCommand):
         # ContextCommands take precedence
-        f: Callable = c["command"].call
+        f: Callable[..., Any] = c["command"].call  # ty: ignore[missing-attribute]
 
         args = {}
         for i in c:
@@ -887,7 +896,8 @@ class BaseChandlerScriptContext:
         return f(**args)
 
     def stopAfterThisHandler(self):
-        "Don't handle any more bindings for this event, but continue the current binding"
+        """Don't handle any more bindings for this event,
+        but continue the current binding"""
         self.stopScriptFlag = True
 
     def event(self, evt, val=None, timestamp=None, sync=False):
@@ -998,7 +1008,8 @@ class BaseChandlerScriptContext:
 
     def addNamespace(self, name):
         """If name is foo, Makes variables named 'foo.bar'
-        accessible via an actual foo obj. Kind of a hack to allow a flat list of vars"""
+        accessible via an actual foo obj.
+        Kind of a hack to allow a flat list of vars"""
 
         self.namespaces[name] = NamespaceGetter(self.variables, name)
 

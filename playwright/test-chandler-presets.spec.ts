@@ -159,7 +159,6 @@ test('test', async ({ page }) => {
     .locator('summary')
     .click();
   await waitForTasks(page);
-
   await page
     .locator('div')
     .filter({ hasText: /^blue0\.000$/ })

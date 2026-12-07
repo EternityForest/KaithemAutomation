@@ -7,7 +7,7 @@ import time
 import uuid
 import weakref
 from collections.abc import Callable, Iterator
-from typing import Any, Protocol
+from typing import Any, Protocol, override
 
 import pycrdt
 import quart
@@ -186,6 +186,7 @@ class SyncDatabaseWidget(widgets.DataSource):
         # trusted. Updates are broadcast explicitly instead.
         self.echo = False
 
+    @override
     def on_new_subscriber(self, user, connection_id, **kw):
         """Send the version first, then the document session ID."""
         db = self._db
@@ -197,6 +198,7 @@ class SyncDatabaseWidget(widgets.DataSource):
             connection_id,
         )
 
+    @override
     def on_subscriber_disconnected(self, user, connection_id, **kw):
         """Forget the version a disconnected subscriber reported."""
         self._db._connection_versions.pop(connection_id, None)
@@ -428,6 +430,7 @@ class SyncDatabase:
     @property
     def widget(self) -> widgets.DataSource:
         """Return the underlying widget for this database."""
+        assert self._widget
         return self._widget
 
     def set_permissions(
@@ -611,6 +614,7 @@ class SyncDatabase:
                 self.widget.send({"session": self.document_session_id})
             self.broadcast_update(self._crdt.get_update())
 
+    @override
     def __repr__(self) -> str:
         return f"<SyncDatabase: {self.name}>"
 
@@ -932,7 +936,7 @@ class WebsocketClient:
                     self._owner_thread,
                 )
                 _unobserve(
-                    db.awareness,
+                    db.awareness,  # ty: ignore[invalid-argument-type]
                     self._awareness_subscription,
                     self._owner_thread,
                 )
