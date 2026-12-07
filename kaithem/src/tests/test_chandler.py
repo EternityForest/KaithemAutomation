@@ -508,11 +508,25 @@ def test_midi():
 
             # Note we have converted to the note name here
             grp.cue.rules = [
-                ["midi.note:1.C4", [["goto", "=GROUP", "cue2"]]],
+                {
+                    "event": "midi.note:1.C4",
+                    "commands": [
+                        {"command": "goto", "group": "=GROUP", "cue": "cue2"}
+                    ],
+                },
             ]
 
             grp.cues["cue2"].rules = [
-                ["midi.noteoff:1.C4", [["goto", "=GROUP", "default"]]],
+                {
+                    "event": "midi.noteoff:1.C4",
+                    "commands": [
+                        {
+                            "command": "goto",
+                            "group": "=GROUP",
+                            "cue": "default",
+                        }
+                    ],
+                },
             ]
 
             core.wait_frame()
@@ -1356,8 +1370,22 @@ def test_cue_logic():
             s.add_cue(
                 "cue2",
                 rules=[
-                    ["cue.enter", [["goto", s2.name, "cue2"]]],
-                    ["cue.enter", [["set_alpha", "=GROUP", "0.76"]]],
+                    {
+                        "event": "cue.enter",
+                        "commands": [
+                            {"command": "goto", "group": s2.name, "cue": "cue2"}
+                        ],
+                    },
+                    {
+                        "event": "cue.enter",
+                        "commands": [
+                            {
+                                "command": "set_alpha",
+                                "group": "=GROUP",
+                                "alpha": "0.76",
+                            }
+                        ],
+                    },
                 ],
             )
 
@@ -1374,7 +1402,12 @@ def test_cue_logic():
             # Test variable based rules
             s2.script_context.setVar("test_var", 1)
             s2.cue.rules = [
-                ["=test_var", [["goto", s2.name, "default"]]],
+                {
+                    "event": "=^test_var",
+                    "commands": [
+                        {"command": "goto", "group": s2.name, "cue": "default"}
+                    ],
+                },
             ]
             assert s2.cue.name == "cue2"
 
@@ -1384,7 +1417,17 @@ def test_cue_logic():
 
             # Test var change rules
             s2.cues["cue2"].rules = [
-                ["=~test_var", [["goto", s2.name, "default"]]],
+                {
+                    "event": "=test_var",
+                    "commands": [
+                        {"command": "on_change", "input": "=_"},
+                        {
+                            "command": "goto",
+                            "group": s2.name,
+                            "cue": "default",
+                        },
+                    ],
+                },
             ]
             s2.goto_cue("cue2")
             core.wait_frame()
@@ -1399,7 +1442,17 @@ def test_cue_logic():
             # Test rising edge rules
             s2.script_context.setVar("test_var", 1)
             s2.cues["cue2"].rules = [
-                ["=/test_var", [["goto", s2.name, "default"]]],
+                {
+                    "event": "=test_var",
+                    "commands": [
+                        {"command": "on_rising_edge", "input": "=_"},
+                        {
+                            "command": "goto",
+                            "group": s2.name,
+                            "cue": "default",
+                        },
+                    ],
+                },
             ]
             s2.goto_cue("cue2")
             s2.script_context.setVar("test_var", 1)
@@ -1416,7 +1469,17 @@ def test_cue_logic():
             # Test change-to-nonzero rules
             s2.script_context.setVar("test_var", 1)
             s2.cues["cue2"].rules = [
-                ["=+test_var", [["goto", s2.name, "default"]]],
+                {
+                    "event": "=test_var",
+                    "commands": [
+                        {"command": "on_count", "input": "=_"},
+                        {
+                            "command": "goto",
+                            "group": s2.name,
+                            "cue": "default",
+                        },
+                    ],
+                },
             ]
             s2.goto_cue("cue2")
 
@@ -1451,14 +1514,18 @@ def test_cue_logic_function_blocks():
         sending_group.add_cue(
             "cue2",
             rules=[
-                [
-                    "script.poll",
-                    [
-                        ["return", "=tv('/logic_test_tag')"],
-                        ["lowpass", "=_", "1"],
-                        ["set_tag", "/logic_test_tag_o", "=_"],
+                {
+                    "event": "script.poll",
+                    "commands": [
+                        {"command": "return", "v": "=tv('/logic_test_tag')"},
+                        {"command": "lowpass", "input": "=_", "tc": "1"},
+                        {
+                            "command": "set_tag",
+                            "tag": "/logic_test_tag_o",
+                            "value": "=_",
+                        },
                     ],
-                ],
+                },
             ],
         )
 
@@ -1482,7 +1549,7 @@ def test_cue_logic_function_blocks_speed():
         assert sending_group in board.active_groups
         assert sending_group.cue.name == "default"
 
-        logic_test_tag = tagpoints.Tag("/logic_test_tag")
+        _logic_test_tag = tagpoints.Tag("/logic_test_tag")
         logic_test_tag_o = tagpoints.Tag("/logic_test_tag_o")
 
         # This should set a tag, and also, when a different tag gets set,
@@ -1490,13 +1557,17 @@ def test_cue_logic_function_blocks_speed():
         sending_group.add_cue(
             "cue2",
             rules=[
-                [
-                    "=tv('/logic_test_tag')",
-                    [
-                        ["lowpass", "=_", "1"],
-                        ["set_tag", "/logic_test_tag_o", "=_"],
+                {
+                    "event": "=tv('/logic_test_tag')",
+                    "commands": [
+                        {"command": "lowpass", "input": "=_", "tc": "1"},
+                        {
+                            "command": "set_tag",
+                            "tag": "/logic_test_tag_o",
+                            "value": "=_",
+                        },
                     ],
-                ],
+                },
             ],
             rules_poll_rate=100,
         )
@@ -1526,17 +1597,17 @@ def test_cue_logic_function_block_cooldown():
         sending_group.add_cue(
             "cue2",
             rules=[
-                [
-                    "test",
-                    [
-                        ["cooldown", "3", "1"],
-                        [
-                            "set_tag",
-                            "/logic_test_tag",
-                            "=tv('/logic_test_tag') + 1",
-                        ],
+                {
+                    "event": "test",
+                    "commands": [
+                        {"command": "cooldown", "limit": "3", "window": "1"},
+                        {
+                            "command": "set_tag",
+                            "tag": "/logic_test_tag",
+                            "value": "=tv('/logic_test_tag') + 1",
+                        },
                     ],
-                ],
+                },
             ],
         )
 
@@ -1561,18 +1632,22 @@ def test_cue_logic_function_block_cooldown():
         assert logic_test_tag.value == 3
 
 
-def test_cue_logic_migration():
-    """Migrate cue logic from legacy format.  Remove someday"""
-    with TempGroup("migrate") as grp:
-        grp.add_cue(
+def test_cue_logic_rejects_legacy_rules():
+    """Legacy nested-list rules have been removed."""
+    with TempGroup("legacy_rules") as grp:
+        cue = grp.add_cue(
             "cue2",
-            rules=[
-                ["cue.enter", [["goto", "sending_group", "cue2"]]],
-            ],
+            rules=[["cue.enter", [["goto", "sending_group", "cue2"]]]],
         )
+        assert cue.error_lockout
+        assert cue.rules == []
 
-        cue = grp.cues["cue2"]
-        assert cue.rules == [
+        with pytest.raises(TypeError):
+            grp.cues["default"].rules = [
+                ["=+test_var", [["goto", "sending_group", "cue2"]]]
+            ]
+
+        rules = [
             {
                 "event": "cue.enter",
                 "commands": [
@@ -1584,31 +1659,8 @@ def test_cue_logic_migration():
                 ],
             }
         ]
-
-        grp.add_cue(
-            "cue3",
-            rules=[
-                ["=+test_var", [["goto", "sending_group", "cue2"]]],
-            ],
-        )
-
-        cue = grp.cues["cue3"]
-        assert cue.rules == [
-            {
-                "event": "=test_var",
-                "commands": [
-                    {
-                        "command": "on_count",
-                        "input": "=_",
-                    },
-                    {
-                        "command": "goto",
-                        "group": "sending_group",
-                        "cue": "cue2",
-                    },
-                ],
-            }
-        ]
+        grp.cues["default"].rules = rules
+        assert grp.cues["default"].rules == rules
 
 
 def test_cue_logic_tags():
@@ -1639,11 +1691,26 @@ def test_cue_logic_tags():
             sending_group.add_cue(
                 "cue2",
                 rules=[
-                    [
-                        "=tv('/logic_test_tag')",
-                        [["goto", "recv_group", "cue2"]],
-                    ],
-                    ["cue.enter", [["set_tag", "/test_set_tag", "5"]]],
+                    {
+                        "event": "=^tv('/logic_test_tag')",
+                        "commands": [
+                            {
+                                "command": "goto",
+                                "group": "recv_group",
+                                "cue": "cue2",
+                            }
+                        ],
+                    },
+                    {
+                        "event": "cue.enter",
+                        "commands": [
+                            {
+                                "command": "set_tag",
+                                "tag": "/test_set_tag",
+                                "value": "5",
+                            }
+                        ],
+                    },
                 ],
             )
 
@@ -1685,8 +1752,26 @@ def test_commands():
             s.add_cue(
                 "cue2",
                 rules=[
-                    ["cue.enter", [["goto", s2.name, "cue2"]]],
-                    ["cue.enter", [["set_alpha", "=GROUP", "0.76"]]],
+                    {
+                        "event": "cue.enter",
+                        "commands": [
+                            {
+                                "command": "goto",
+                                "group": s2.name,
+                                "cue": "cue2",
+                            }
+                        ],
+                    },
+                    {
+                        "event": "cue.enter",
+                        "commands": [
+                            {
+                                "command": "set_alpha",
+                                "group": "=GROUP",
+                                "alpha": "0.76",
+                            }
+                        ],
+                    },
                 ],
             )
 
@@ -1706,7 +1791,16 @@ def test_exit_cue_action():
         s.add_cue(
             "cue2",
             rules=[
-                ["cue.exit", [["set_alpha", "=GROUP", "0.65"]]],
+                {
+                    "event": "cue.exit",
+                    "commands": [
+                        {
+                            "command": "set_alpha",
+                            "group": "=GROUP",
+                            "alpha": "0.65",
+                        }
+                    ],
+                },
             ],
         )
 
@@ -2112,7 +2206,12 @@ def test_cue_logic_plugin():
             s.add_cue(
                 "cue2",
                 rules=[
-                    ["cue.enter", [["foo_command", "test_val"]]],
+                    {
+                        "event": "cue.enter",
+                        "commands": [
+                            {"command": "foo_command", "x": "test_val"}
+                        ],
+                    },
                 ],
             )
 
@@ -2140,7 +2239,10 @@ def test_cue_logic_plugin():
             assert s2.entered_cue == 0
 
             s.cues["default"].rules = [
-                ["cue.enter", [["foo_command", "test_val"]]],
+                {
+                    "event": "cue.enter",
+                    "commands": [{"command": "foo_command", "x": "test_val"}],
+                },
             ]
 
             core.wait_frame()
@@ -2167,23 +2269,18 @@ def test_cue_logic_plugin():
             assert s2.cue.name == "cue2"
 
 
-def test_cue_logic_rules_cue_set_alpha_old():
-    from kaithem.src.chandler import core
-
+def test_cue_logic_rules_cue_set_alpha_legacy_rejected():
     with TempGroup() as grp:
-        grp.add_cue(
+        cue = grp.add_cue(
             "__rules__",
             rules=[
                 ["cue.enter", [["set_alpha", "=GROUP", "0.7"]]],
             ],
         )
 
-        grp.goto_cue("default")
-
-        core.wait_frame()
-        core.wait_frame()
-
-        assert grp.alpha == 0.7
+        assert cue.error_lockout
+        assert cue.rules == []
+        assert "__rules__" in grp.cues
 
 
 def test_cue_logic_rules_cue_set_alpha_new():
@@ -2221,7 +2318,16 @@ def test_cue_logic_inherit():
         s.add_cue(
             "cue2",
             rules=[
-                ["cue.enter", [["set_alpha", "=GROUP", "0.7"]]],
+                {
+                    "event": "cue.enter",
+                    "commands": [
+                        {
+                            "command": "set_alpha",
+                            "group": "=GROUP",
+                            "alpha": "0.7",
+                        }
+                    ],
+                },
             ],
         )
 
@@ -2242,7 +2348,16 @@ def test_cue_logic_inherit_loop():
         s.add_cue(
             "cue2",
             rules=[
-                ["cue.enter", [["set_alpha", "=GROUP", "0.7"]]],
+                {
+                    "event": "cue.enter",
+                    "commands": [
+                        {
+                            "command": "set_alpha",
+                            "group": "=GROUP",
+                            "alpha": "0.7",
+                        }
+                    ],
+                },
             ],
             inherit_rules="default",
         )
@@ -2329,3 +2444,144 @@ def test_fade_in():
 
 #     # But c1 does set this tag so that should be working.
 #     assert tagpoints.Tag("/unit_testing/t2").value == 183.0
+
+
+class _FakeMqttConnection:
+    def __init__(self):
+        self.subscribed = set()
+        self.unsubscribed = set()
+        self.published = []
+        self.is_connected = True
+
+    def subscribe(self, topic):
+        self.subscribed.add(topic)
+
+    def unsubscribe(self, topic):
+        self.subscribed.discard(topic)
+        self.unsubscribed.add(topic)
+
+    def publish(self, topic, message):
+        self.published.append((topic, message))
+
+    def disconnect(self):
+        pass
+
+
+def test_mqtt_rule_subscriptions():
+    from kaithem.src.chandler import core
+
+    with TempGroup() as grp:
+        connection = _FakeMqttConnection()
+        grp.mqttConnection = connection
+        grp.mqttSubscribed = {}
+        grp.unusedMqttTopics = {}
+
+        grp.add_cue(
+            "cue2",
+            rules=[
+                {
+                    "event": "$mqtt:test/topic",
+                    "commands": [{"command": "pass"}],
+                }
+            ],
+        )
+
+        grp.goto_cue("cue2")
+        core.wait_frame()
+        core.wait_frame()
+
+        assert "test/topic" in connection.subscribed
+
+        grp.cues["cue2"].rules = []
+        grp.refresh_rules()
+        grp.doMqttSubscriptions(keepUnused=0)
+
+        assert "test/topic" in connection.unsubscribed
+        assert "test/topic" not in connection.subscribed
+
+        grp.mqttConnection = None
+
+
+def test_send_mqtt_command():
+    from kaithem.src.chandler import core
+
+    with TempGroup() as grp:
+        connection = _FakeMqttConnection()
+        grp.mqttConnection = connection
+
+        grp.add_cue(
+            "cue2",
+            rules=[
+                {
+                    "event": "cue.enter",
+                    "commands": [
+                        {
+                            "command": "send_mqtt",
+                            "topic": "test/out",
+                            "message": "hello",
+                        }
+                    ],
+                }
+            ],
+        )
+
+        grp.goto_cue("cue2")
+        core.wait_frame()
+        core.wait_frame()
+
+        assert connection.published == [("test/out", json.dumps("hello"))]
+
+        grp.mqttConnection = None
+
+
+def test_chandler_api_event_provider_exports():
+    from kaithem.api import chandler as chandler_api
+    from kaithem.src import scriptbindings
+
+    assert chandler_api.Observable is scriptbindings.Observable
+    assert chandler_api.EventProvider is scriptbindings.EventProvider
+    assert (
+        chandler_api.register_event_provider
+        is scriptbindings.register_event_provider
+    )
+
+
+def test_environment_description_includes_commands():
+    sent = []
+    original = board.linkSend
+
+    def capture(msg):
+        sent.append(msg)
+
+    board.linkSend = capture  # type: ignore
+    try:
+        board._send_environment_description()
+    finally:
+        board.linkSend = original  # type: ignore
+
+    assert sent[0][0] == "environmentDescription"
+    commands = sent[0][1]["commands"]
+    assert "set_tag" in commands
+    assert "goto" in commands
+    assert "send_mqtt" in commands
+    assert "sendMQTT" in commands
+
+
+def test_builtin_events_metadata():
+    from kaithem.src.chandler import core
+
+    names = {i["name"] for i in core.BUILTIN_EVENTS}
+    assert "=^expression" in names
+    assert "=expression" in names
+    assert "=/expression" not in names
+    assert "=~expression" not in names
+    assert "=+expression" not in names
+
+
+def test_cue_schema_rules_use_commands():
+    from kaithem.src import schemas
+
+    cue_schema = schemas.get_schema("chandler/cue")
+    rule_props = cue_schema["properties"]["rules"]["items"]["properties"]
+    assert "commands" in rule_props
+    assert "actions" not in rule_props

@@ -684,26 +684,38 @@ class Cue:
 
     def validate_rules(
         self,
-        r: list[list[str | list[list[str]]]]
-        | list[dict[str, Any]]
-        | list[scriptbindings.EventBindingPipelineConfig],
+        r: (
+            list[dict[str, Any]]
+            | list[scriptbindings.EventBindingPipelineConfig]
+        ),
     ) -> list[scriptbindings.EventBindingPipelineConfig]:
-        """Validate and migrate rules to new dict format.
+        """Validate explicit dict-format rules.
 
-        Handles both old nested list format and new dict format.
-        Automatically migrates old format to new on load.
+        Legacy nested-list rules are rejected.
         """
-
         r = r or []
+        if not isinstance(r, list):
+            raise TypeError("Rules must be a list")
 
-        if len(r) > 0 and isinstance(r[0], list):
-            r = self.getGroup().script_context.migrate_old_bindings(r)
+        for rule in r:
+            if not isinstance(rule, dict):
+                raise TypeError(
+                    "Legacy list-format rules are no longer supported. "
+                    "Use dict pipelines: [{'event': ..., 'commands': [...]}]"
+                )
+            event = rule.get("event")
+            if not isinstance(event, str) or not event.strip():
+                raise ValueError(f"Invalid or empty event name: {rule}")
+            commands = rule.get("commands")
+            if not isinstance(commands, list):
+                raise TypeError(f"Missing commands list: {rule}")
+            for command in commands:
+                if not isinstance(command, dict) or not isinstance(
+                    command.get("command"), str
+                ):
+                    raise TypeError(f"Invalid command: {command}")
 
-        # Convert to JSON and back for validation, with legacy name fixes
-        s = json.dumps(r, ensure_ascii=False)
-        # Legacy name fix
-        s = s.replace('"=SCENE"', '"=GROUP"')
-        return json.loads(s)
+        return json.loads(json.dumps(r, ensure_ascii=False))
 
     @property
     def rules(self) -> list[scriptbindings.EventBindingPipelineConfig]:
@@ -712,8 +724,7 @@ class Cue:
     @rules.setter
     def rules(
         self,
-        r: list[list[str | list[list[str]]]]
-        | list[dict[str, Any]]
+        r: list[dict[str, Any]]
         | list[scriptbindings.EventBindingPipelineConfig],
     ):
         r = self.validate_rules(r)

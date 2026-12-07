@@ -115,7 +115,7 @@ def cl_trigger_shortcut_code(code: str, props: dict[str, Any] = {}):
         try:
             x = i()
             if x:
-                x.go()
+                x.go(props=props)
 
         except Exception:
             print(traceback.format_exc())

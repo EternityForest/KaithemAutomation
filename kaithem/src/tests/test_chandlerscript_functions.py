@@ -4,7 +4,7 @@ from kaithem.src import scriptbindings
 
 
 def test_onchange():
-    ctx = scriptbindings.ChandlerScriptContext()
+    ctx = scriptbindings.BaseChandlerScriptContext()
 
     b = scriptbindings.OnChangeBlock(ctx)
 
@@ -16,7 +16,7 @@ def test_onchange():
 
 
 def test_on_rising_edge():
-    ctx = scriptbindings.ChandlerScriptContext()
+    ctx = scriptbindings.BaseChandlerScriptContext()
 
     b = scriptbindings.OnRisingEdgeBlock(ctx)
 
@@ -31,7 +31,7 @@ def test_on_rising_edge():
 
 
 def test_on_counter_block():
-    ctx = scriptbindings.ChandlerScriptContext()
+    ctx = scriptbindings.BaseChandlerScriptContext()
 
     b = scriptbindings.OnCounterIncreaseBlock(ctx)
 
@@ -53,8 +53,9 @@ def test_on_counter_block():
 
 
 def test_hysteresis_block():
-    ctx = scriptbindings.ChandlerScriptContext()
+    ctx = scriptbindings.BaseChandlerScriptContext()
     b = scriptbindings.HysteresisBlock(ctx)
+    assert b.get_script_context() is ctx
 
     assert b.call(0, window=1) is None
     assert b.call(0, window=1) is None
@@ -78,7 +79,7 @@ def test_hysteresis_block():
 
 
 def test_cooldown_block():
-    ctx = scriptbindings.ChandlerScriptContext()
+    ctx = scriptbindings.BaseChandlerScriptContext()
     b = scriptbindings.CooldownBlock(ctx)
 
     ctx.setVar("_", 1)

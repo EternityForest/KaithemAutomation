@@ -1,3 +1,11 @@
+"""This file implements ChandlerScript, a DSL for pipelines of events triggered
+by commands, called bindings.
+
+This module is application agnostic. Applications inject their own values,
+commands, and event sources through ``globalUsrFunctions``,
+``predefinedcommands``, and ``register_event_provider``.
+"""
+
 from __future__ import annotations
 
 # SPDX-License-Identifier: GPL-3.0-or-later
@@ -7,73 +15,21 @@ import inspect
 import logging
 import math
 import random
+import re
 import subprocess
 import threading
 import time
 import traceback
 import weakref
 from collections.abc import Callable
-from types import FunctionType, MethodType
-from typing import Any, TypedDict
+from typing import Any, Protocol, TypedDict, override
 
-import pydantic
 import simpleeval
 from scullery import workers
 from scullery.scheduling import scheduler
 
-from kaithem.api import lifespan
-
-from . import settings_overrides, tagpoints, util
-
-"""This file implements ChandlerScript, a DSL for piplines of events triggered by
-commands, called bindings.
-
-One binding fits on one line:
-
-event: action1 argument1 argument2 | action2 "A quoted argument" $variable
-
-commands have a return value. Should one return None, the pipeline stops right there.
-
-The pipeline also stops if an error is encountered.
-
-
-Bindings live in a "Context Object". You can trigger an event in such an object with
-ctx.event("event")
-
-You can add an action by simply adding it as a function to the weak dict ctx.commands
-
-Arguments are preprocessed before being supplied as positional args.
-However, the dict based variant supplies args as keywords, so be aware.
-
-Anything beginning with $ is considered a variable, it is expanded based on variables
-in the context.
-
-Anything that looks like it could be a number is automatically converted to a float or
-int, unless it is quoted.
-
-The return value of the previous function is always available as $chain
-
-This means functions can potentially recieve any python data type.
-All functions should be strongly typed for this reason and should do checking.
-
-commands can have a manifest property applied to the function.
-
-It must look like:
-{
-    "description":"Foo",
-    "args":[
-        {"name":"foo","type":"str","default":"bar"},
-        {"name":"bar","type":"int","default":"1"}
-    ]
-}
-
-This allows GUIs to auto-generate a UI for visually creating pipelines.
-
-If there is an unrecognized type, it is treated as a string.
-"""
-
-
-simpleeval.MAX_POWER = 1024
+# pyrefly: ignore [bad-assignment]
+simpleeval.MAX_POWER = 1024  # ty: ignore[invalid-assignment]
 
 
 # Command metadata type definitions
@@ -111,7 +67,8 @@ class LoadedEventBindingPipeline(TypedDict):
 
 
 class NamespaceGetter:
-    "Takes a dict and a prefix. Responds to attr requests with dict[prefix+.+key]"
+    """Takes a dict and a prefix.
+    Responds to attr requests with dict[prefix+.+key]"""
 
     def __init__(self, d, prefix):
         self.__attr_prefix = prefix
@@ -119,79 +76,6 @@ class NamespaceGetter:
 
     def __getattr__(self, k):
         return self.__attr_dict[f"{self.__attr_prefix}.{k}"]
-
-
-def paramDefault(p):
-    if p.name == "self":
-        return None
-    if (
-        p.kind == p.POSITIONAL_ONLY
-        or p.kind == p.VAR_POSITIONAL
-        or p.kind == p.VAR_KEYWORD
-    ):
-        return None
-
-    p = p.default
-    if isinstance(p, int | float):
-        return f"{str(p)}"
-
-    if isinstance(p, str):
-        return str(p)
-
-    if isinstance(p, bool):
-        return 1 if p else 0
-
-    if p is None:
-        return ""
-    return ""
-
-
-def _legacy_get_function_info(
-    f: Callable[..., Any],
-) -> CommandManifest:
-    """Extract complete metadata from function signature.
-
-    Returns metadata with enhanced arg information:
-    {
-        "doc": "...",
-        "args": [
-            {"name": "argname", "type": "str", "default": ""},
-            ...
-        ],
-    }
-
-    Note: defaults are returned as empty strings. Explicit manifests should
-    provide proper UI defaults. This fallback is used only for functions
-    without explicit manifest attributes.
-    """
-    sig = inspect.signature(f)
-    p = sig.parameters
-
-    # Build enhanced args list with name, type, and empty default
-    args: list[CommandArgManifest] = []
-    for param_name, param in p.items():
-        # Skip 'self' parameter
-        if param_name == "self":
-            continue
-        # Skip *args and **kwargs
-        if param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD):
-            continue
-        # Skip parameters with no defaults (required parameters)
-        if param.default is param.empty:
-            continue
-
-        arg_info: CommandArgManifest = {
-            "name": param_name,
-            "type": "any",
-            "default": "",  # Explicit manifests must provide UI defaults
-        }
-        args.append(arg_info)
-
-    d: CommandManifest = {
-        "doc": inspect.getdoc(f) or "",
-        "args": args,
-    }
-    return d
 
 
 def safesqrt(x):
@@ -204,8 +88,15 @@ def millis():
     return time.monotonic() * 1000
 
 
-def cfg(key: str):
-    return settings_overrides.get_val(key)
+def _mentions_name(text: str, name: str) -> bool:
+    "True if name appears as a standalone token in text."
+    return (
+        re.search(
+            r"(?<![A-Za-z0-9_])" + re.escape(name) + r"(?![A-Za-z0-9_])",
+            text,
+        )
+        is not None
+    )
 
 
 # API subject to change, user defined blocks not supported yets
@@ -229,8 +120,8 @@ class FunctionBlock:
         assert isinstance(ctx, BaseChandlerScriptContext)
         self.ctx: BaseChandlerScriptContext = ctx
 
-    def call(self, *args, **kwargs):
-        raise NotImplementedError
+    # def call(self) -> Any:
+    #     raise NotImplementedError
 
     def close(self):
         pass
@@ -251,6 +142,7 @@ class SetVar(StatelessFunction):
         {"name": "value", "type": "any", "default": "=42"},
     ]
 
+    @override
     def call(self, name, value):
         ctx = self.get_script_context()
         if not isinstance(name, str):
@@ -279,13 +171,14 @@ class OnChangeBlock(FunctionBlock):
     doc = "Trigger only when input value changes from previous input"
     args = [{"name": "input", "type": "str", "default": "=_"}]
 
-    def __init__(self, ctx: ChandlerScriptContext, *args, **kwargs):
+    def __init__(self, ctx: BaseChandlerScriptContext, *args, **kwargs):
         super().__init__(ctx, *args, **kwargs)
         self.lastValue = None
 
     def call(self, input: Any = "=_", **kwds: Any) -> Any:
         """
-        If the input is the same as the last input, or this is the first input, return None
+        If the input is the same as the last input,
+        or this is the first input, return None
         """
         if self.lastValue is None:
             self.lastValue = input
@@ -300,7 +193,7 @@ class OnRisingEdgeBlock(FunctionBlock):
     doc = "Trigger only when input value changes from falsy to truthy"
     args = [{"name": "input", "type": "str", "default": "=_"}]
 
-    def __init__(self, ctx: ChandlerScriptContext, *args, **kwargs):
+    def __init__(self, ctx: BaseChandlerScriptContext, *args, **kwargs):
         super().__init__(ctx, *args, **kwargs)
         self.lastValue = True
 
@@ -320,7 +213,7 @@ class OnCounterIncreaseBlock(FunctionBlock):
     doc = "Trigger when the counter increases, or when it wraps back around"
     args = [{"name": "input", "type": "str", "default": "=_"}]
 
-    def __init__(self, ctx: ChandlerScriptContext, *args, **kwargs):
+    def __init__(self, ctx: BaseChandlerScriptContext, *args, **kwargs):
         super().__init__(ctx, *args, **kwargs)
         self.lastValue = None
 
@@ -348,7 +241,7 @@ class LowPassFilterBlock(FunctionBlock):
         {"name": "tc", "type": "number", "default": "1.0"},
     ]
 
-    def __init__(self, ctx: ChandlerScriptContext, *args, **kwargs):
+    def __init__(self, ctx: BaseChandlerScriptContext, *args, **kwargs):
         super().__init__(ctx, *args, **kwargs)
         self.state: float = 0.0
         self.t = 0
@@ -385,7 +278,7 @@ class CooldownBlock(FunctionBlock):
         {"name": "window", "type": "number", "default": "1.0"},
     ]
 
-    def __init__(self, ctx: ChandlerScriptContext, *args, **kwargs):
+    def __init__(self, ctx: BaseChandlerScriptContext, *args, **kwargs):
         super().__init__(ctx, *args, **kwargs)
         self.credits = 0
         self.timestamp = 0
@@ -412,7 +305,8 @@ class HysteresisBlock(FunctionBlock):
         {"name": "window", "type": "number", "default": "1.0"},
     ]
 
-    def __init__(self, ctx: ChandlerScriptContext, *args, **kwargs):
+    def __init__(self, ctx: BaseChandlerScriptContext, *args, **kwargs):
+        super().__init__(ctx, *args, **kwargs)
         self.last_mark = None
         self.direction = 0
 
@@ -460,7 +354,6 @@ globalUsrFunctions = {
     "sin": math.sin,
     "cos": math.cos,
     "sqrt": safesqrt,
-    "cfg": cfg,
 }
 
 
@@ -484,7 +377,8 @@ class Maybe(StatelessFunction):
 
 
 class ContinueIf(StatelessFunction):
-    doc = "Continue if the first parameter is True. The param can be an expression like '= event.value=50'"
+    doc = """Continue if the first parameter is True. 
+The param can be an expression like '= event.value=50'"""
     args = [{"name": "v", "type": "str", "default": ""}]
 
     def call(self, v):
@@ -497,103 +391,6 @@ class Return(StatelessFunction):
 
     def call(self, v):
         return v
-
-
-class SetTag(FunctionBlock):
-    doc = (
-        "Set a Tagpoint. If a priority is given, set the given claim priority."
-    )
-    args = [
-        {
-            "name": "tag",
-            "type": "TagpointName",
-            "default": "foo",
-        },
-        {"name": "value", "type": "any", "default": "=0"},
-        {"name": "priority", "type": "number", "default": "0"},
-    ]
-
-    def __init__(self, ctx: ChandlerScriptContext, *args, **kwargs):
-        super().__init__(ctx, *args, **kwargs)
-        self.tagpoints = {}
-        self.tagHandlers = {}
-        self.tagClaims = {}
-
-    def close(self):
-        for i in self.tagClaims:
-            if not self.tagClaims[i].name == "default":
-                self.tagClaims[i].release()
-        self.tagClaims = {}
-
-    def call(
-        self,
-        tag="chandlerscript_tag_foo",
-        value: float | int | str = 0,
-        priority=0,
-    ):
-        """Set a Tagpoint.
-
-        If a priority is given, set the given claim priority, and the claim
-        will persist until it is released or the group is stopped.
-
-        If priority empty or zero, just set the default base value layer,
-        and the value will stay until overwritten or the tag is deleted.
-
-        Use a value of None to unset existing tags. If the tag does not
-
-        exist, the type is auto-guessed based on the type of the value.
-        None will silently return and do nothing if the tag does not exist.
-        """
-
-        if not tag[0] == "/":
-            tag = f"/{tag}"
-
-        tagType = None
-        if str(priority).strip():
-            priority = float(priority)
-        else:
-            priority = None
-
-        if not tagType:
-            if isinstance(value, str):
-                tagType = tagpoints.StringTag
-            elif value is not None:
-                tagType = tagpoints.Tag
-            elif value is None:
-                # Semi idempotence, no need to set if it is not already there.
-                if tag not in self.tagClaims:
-                    return True
-
-        if tagType is None:
-            raise ValueError("Could not guess proper tag type")
-
-        if tag in self.tagClaims:
-            tc = self.tagClaims[tag]
-            if value is None:
-                tc.release()
-                del self.tagClaims[tag]
-                return True
-            else:
-                tc.set(value)
-                self.get_script_context().setVar(f"$tag:{tag}", value, True)
-        else:
-            self.tagpoints[tag] = tagType(tag)
-
-            if priority:
-                tc = tagType(tag).claim(
-                    value=value,  # type: ignore
-                    priority=priority,
-                    name="ChandlerFunctionBlock",
-                )
-            else:
-                tc = tagType(tag).default_claim
-
-            self.tagClaims[tag] = tc
-
-            tc.set(value)
-            self.get_script_context().setVar(f"$tag:{tag}", value, True)
-
-        return True
 
 
 class Shell(StatelessFunction):
@@ -623,7 +420,6 @@ predefinedcommands: dict[str, type[FunctionBlock]] = {
     "on_rising_edge": OnRisingEdgeBlock,
     "on_count": OnCounterIncreaseBlock,
     "cooldown": CooldownBlock,
-    "set_tag": SetTag,
     "shell": Shell,
     "var": DefaultVar,
     "set": SetVar,
@@ -633,54 +429,205 @@ predefinedcommands: dict[str, type[FunctionBlock]] = {
 lock = threading.RLock()
 
 
-class ScheduleTimer:
-    def __init__(self, selector, context):
-        self.eventName = selector
+class Observable:
+    """A subscription to an event source for one script context.
+
+    Event providers return one of these when a context binds an event name.
+    ``emit`` notifies the context, and ``close`` releases provider resources.
+    """
+
+    # True if the context should call poll() periodically while subscribed.
+    needs_polling: bool = False
+
+    def __init__(self, context: BaseChandlerScriptContext, event_name: str):
         self.context = weakref.ref(context)
+        self.event_name = event_name
+        self.closed = False
 
-        selector = selector.strip()
-        if not selector:
-            return
-        if not selector[0] == "@":
-            raise ValueError("Invalid")
+    def get_context(self) -> BaseChandlerScriptContext | None:
+        return self.context()
 
-        ref = datetime.datetime.now()
+    def emit(
+        self, value: Any = None, timestamp: float | None = None, sync=False
+    ):
+        "Notify the bound context that this event happened."
+        ctx = self.context()
+        if ctx is not None and not self.closed:
+            ctx.event(self.event_name, value, timestamp=timestamp, sync=sync)
 
-        self.selector = util.get_rrule_selector(selector[1:], ref)
+    def poll(self):
+        "Called periodically by the context when needs_polling is True."
 
-        nextruntime = self.selector.after(datetime.datetime.now(), False)
-        self.nextruntime = nextruntime.timestamp()
+    def close(self):
+        "Release any resources used by this subscription."
+        self.closed = True
+
+
+class EventProvider(Protocol):
+    """Supplies an Observable when a context binds a matching event name."""
+
+    def subscribe(
+        self, event_name: str, context: BaseChandlerScriptContext
+    ) -> Observable | None:
+        "Return an Observable, or None if this provider does not handle it."
+
+
+class TimeObservable(Observable):
+    "Repeating event generated from an RRULE selector."
+
+    def __init__(
+        self,
+        context: BaseChandlerScriptContext,
+        event_name: str,
+        selector_factory: Callable[[str, datetime.datetime], Any],
+    ):
+        super().__init__(context, event_name)
+        name = event_name.strip()
+        if name == "@":
+            raise ValueError("Empty time event")
+
+        self.selector = selector_factory(name[1:], datetime.datetime.now())
+        self.nextruntime = self.selector.after(
+            datetime.datetime.now(), False
+        ).timestamp()
         self.next = scheduler.schedule(self.handler, self.nextruntime, False)
+        context.onTimerChange(self.event_name, self.nextruntime)
 
     def handler(self, *a, **k):
-        nextruntime = self.selector.after(datetime.datetime.now(), False)
         ctx = self.context()
-
-        # We don't want to reschedule if the context no longer exists
-        if not ctx:
+        if not ctx or self.closed:
             return
+        nextruntime = self.selector.after(datetime.datetime.now(), False)
         try:
-            ctx.event(self.eventName)
-
+            self.emit()
             self.nextruntime = nextruntime.timestamp()
             self.next = scheduler.schedule(
                 self.handler, self.nextruntime, False
             )
-            ctx.onTimerChange(self.eventName, self.nextruntime)
-
+            ctx.onTimerChange(self.event_name, self.nextruntime)
         finally:
             del ctx
 
-    def stop(self):
+    def close(self):
+        super().close()
         try:
             self.next.unregister()
         except Exception:
             pass
 
 
+class ScheduledPollObservable(Observable):
+    "Event that fires at a fixed ~24Hz rate while bound."
+
+    def __init__(self, context: BaseChandlerScriptContext, event_name: str):
+        super().__init__(context, event_name)
+        self.next = scheduler.schedule_repeating(self._tick, 1 / 24.0)
+
+    def _tick(self):
+        self.emit()
+
+    def close(self):
+        super().close()
+        try:
+            self.next.unregister()
+        except Exception:
+            pass
+
+
+class ExpressionObservable(Observable):
+    "Polled expression event. ``=expr`` always fires, ``=^expr`` only if truthy."
+
+    needs_polling = True
+
+    def poll(self):
+        ctx = self.context()
+        if not ctx or self.closed:
+            return
+        name = self.event_name
+        try:
+            ctx.eval_times = 0
+            if name.startswith("=^"):
+                r = ctx.eval(name[2:])
+                if not r:
+                    return
+            else:
+                r = ctx.eval(name[1:])
+            ctx.event(name, r, ctx.eval_times or time.time())
+        except Exception:
+            ctx.event(
+                "script.error",
+                f"{ctx.contextName}\n{traceback.format_exc(chain=True)}",
+            )
+            raise
+
+
+class TimeEventProvider:
+    "Handles @schedule events using an injected RRULE selector factory."
+
+    def subscribe(
+        self, event_name: str, context: BaseChandlerScriptContext
+    ) -> Observable | None:
+        if not event_name.strip().startswith("@"):
+            return None
+        if _rrule_selector_factory is None:
+            return None
+        return TimeObservable(context, event_name, _rrule_selector_factory)
+
+
+class ExpressionEventProvider:
+    "Handles = and =^ polled expression events."
+
+    def subscribe(
+        self, event_name: str, context: BaseChandlerScriptContext
+    ) -> Observable | None:
+        if event_name.strip().startswith("="):
+            return ExpressionObservable(context, event_name)
+        return None
+
+
+class PollEventProvider:
+    "Handles the script.poll event."
+
+    def subscribe(
+        self, event_name: str, context: BaseChandlerScriptContext
+    ) -> Observable | None:
+        if event_name.strip() == "script.poll":
+            return ScheduledPollObservable(context, event_name)
+        return None
+
+
+_rrule_selector_factory: Callable[[str, datetime.datetime], Any] | None = None
+
+
+def set_rrule_selector_factory(
+    factory: Callable[[str, datetime.datetime], Any],
+):
+    "Inject the application RRULE parser used by TimeEventProvider."
+    global _rrule_selector_factory
+    _rrule_selector_factory = factory
+
+
+# Built-in providers are tried first, in order. Applications may append their
+# own providers with register_event_provider.
+event_providers: list[EventProvider] = [
+    TimeEventProvider(),
+    ExpressionEventProvider(),
+    PollEventProvider(),
+]
+
+
+def register_event_provider(provider: EventProvider):
+    "Register an external event provider. Providers are tried in order."
+    event_providers.append(provider)
+    return provider
+
+
+# Set by the application integration to report leaked command registrations.
+command_gc_warning: Callable[[str], None] | None = None
+
+
 class ScriptActionKeeper:
-    """This typecheck wrapper is courtesy
-    of two hours spent debugging at 2am, and my desire to avoid repeating that"""
+    """Type-checking registry for script command classes."""
 
     def __init__(self):
         self.scriptcommands: weakref.WeakValueDictionary[
@@ -688,43 +635,21 @@ class ScriptActionKeeper:
         ] = weakref.WeakValueDictionary()
         self.debug_refs = {}
 
-    def __setitem__(self, key, value: type[FunctionBlock] | FunctionType):
+    def __setitem__(self, key, value: type[FunctionBlock]):
         if not isinstance(key, str):
             raise TypeError("Keys must be string function names")
 
-        if isinstance(value, MethodType):
-            raise TypeError("Bound method type not supported")
+        if not (isinstance(value, type) and issubclass(value, FunctionBlock)):
+            raise TypeError("Script commands must be FunctionBlock subclasses")
 
-        if not (
-            isinstance(value, FunctionType)
-            or isinstance(value, type(FunctionBlock))
-        ):
-            raise TypeError(
-                "Script commands must be functions, StatelessFunction instances, or subclasses of FunctionBlock"
-            )
+        self.scriptcommands[key] = value
 
-        if isinstance(value, FunctionType):
-
-            class LegacyFunctionWrapper(StatelessFunction):
-                doc = _legacy_get_function_info(value)["doc"]
-                args = _legacy_get_function_info(value)["args"]
-
-                def call(self, *args, **kwargs):
-                    return value(*args, **kwargs)
-
-            self.scriptcommands[key] = LegacyFunctionWrapper
-        else:
-            self.scriptcommands[key] = value
-
-        # Cache metadata at registration time
-        if hasattr(value, "manifest"):
-            manifest: CommandManifest = value.manifest()  # type: ignore
-            self._validate_manifest(key, value, manifest)
+        manifest: CommandManifest = value.manifest()
+        self._validate_manifest(key, value, manifest)
 
         def warn_chandler_gc(x):
-            # Lifespan will be None during system exit
-            if lifespan and not lifespan.is_shutting_down:
-                print(f"Chandler action {key} is no longer valid")
+            if command_gc_warning:
+                command_gc_warning(key)
 
         self.debug_refs[key] = weakref.ref(value, warn_chandler_gc)
 
@@ -740,17 +665,11 @@ class ScriptActionKeeper:
     def _validate_manifest(
         self,
         name: str,
-        func: Callable[..., Any] | type[FunctionBlock] | StatelessFunction,
+        func: type[FunctionBlock],
         manifest: CommandManifest,
     ) -> None:
-        """Validate that manifest matches function signature."""
-        if isinstance(func, type(FunctionBlock)):
-            sig = inspect.signature(func.call)
-        elif isinstance(func, StatelessFunction):
-            sig = inspect.signature(func.call)
-        else:
-            sig = inspect.signature(func)
-
+        """Validate that the explicit manifest matches the call signature."""
+        sig = inspect.signature(func.call)
         params = [p for p in sig.parameters if p != "self"]
         manifest_args = [arg["name"] for arg in manifest["args"]]
 
@@ -774,11 +693,11 @@ class BaseChandlerScriptContext:
         self,
         parentContext: BaseChandlerScriptContext | None = None,
         gil: threading.RLock | None = None,
-        functions: dict[str, Callable[..., Any]] = {},
+        functions: dict[str, Callable[..., Any]] | None = None,
         variables: dict[str, Any] | None = None,
         constants: dict[str, Any] | None = None,
-        contextFunctions: dict[str, Callable[..., Any]] = {},
-        contextName: str = "script",
+        contextFunctions: dict[str, Callable[..., Any]] | None = None,
+        contextName: str = "ScriptContext",
         wait_for_all_async_commands_callback: Callable[[], Any] | None = None,
     ):
         # Used so external code can give us a way to wait for any custom events to be done.
@@ -790,8 +709,8 @@ class BaseChandlerScriptContext:
         # when doing so directly would cause a deadlock
         self.event_queue: list[Callable[[], Any]] = []
 
-        # Map event names to a list of pipelines, where each pipeline
-        # is a list of commands, a command being a list of strings.
+        # Map event names to loaded pipelines. Each pipeline is a dict with
+        # an event name and a list of loaded commands.
         self.event_listeners: list[LoadedEventBindingPipeline] = []
 
         self.variables: dict[str, Any] = (
@@ -808,11 +727,9 @@ class BaseChandlerScriptContext:
         )
         self.contextName = contextName
 
-        # Cache whether or not any binding is watching a variable
-        # or variable. False positives are acceptable, it's just a slight
-        # Performance hit
+        # Cache whether or not any binding is watching a variable.
+        # False positives are acceptable, it's just a slight performance hit.
         self.need_refresh_for_variable: dict[str, bool] = {}
-        self.need_refresh_for_tag: dict[str, bool] = {}
 
         # Used to track stuff like tag values that have timestamps
         # Tag value getters set it to the highest of the tag time and its current val.
@@ -841,9 +758,12 @@ class BaseChandlerScriptContext:
 
         # Even though we use a flat list of vars.
         self.namespaces: dict[str, NamespaceGetter] = {}
-        self.contextName = "ScriptContext"
 
-        self.time_events: dict[str, ScheduleTimer] = {}
+        # Event providers subscribe once per event name. Events without a
+        # matching provider can still be triggered explicitly.
+        self.event_observables: dict[str, Observable] = {}
+        self._subscribed_events: set[str] = set()
+        self.pollrate = 1.0
         self.poller = None
         self.slowpoller = None
         selfid = id(self)
@@ -851,12 +771,6 @@ class BaseChandlerScriptContext:
         # Stack to keep track of the $event variable for the current event we
         # are running, For nested events
         self.eventValueStack: list[Event] = []
-
-        # Look for rising edge detects that already fired
-        self.risingEdgeDetects = {}
-
-        # State tracking for change detection
-        self.changeDetects = {}
 
         if parentContext:
 
@@ -878,7 +792,7 @@ class BaseChandlerScriptContext:
         # client about the current set of variables
         self.changedVariables: dict[str, Any] = {}
 
-        functions = functions.copy()
+        functions = (functions or {}).copy()
         functions.update(globalUsrFunctions)
 
         c = {}
@@ -886,12 +800,15 @@ class BaseChandlerScriptContext:
 
         def wrap(self, f):
             def wrapped(*a, **k):
-                f(self, *a, **k)
+                return f(self, *a, **k)
 
             return wrapped
 
-        for i in contextFunctions:
-            c[i] = wrap(self, contextFunctions[i])
+        ctx_functions = contextFunctions or {}
+        for i in ctx_functions:
+            c[i] = wrap(self, ctx_functions[i])
+
+        functions.update(c)
 
         self.functions = functions
 
@@ -912,33 +829,13 @@ class BaseChandlerScriptContext:
             time.sleep(0.001)
 
     def checkPollEvents(self):
-        """Check every event that is actually an expression, to see if it should
-        be triggered
-        """
+        "Ask every polled-event observable to evaluate itself."
         with self.gil:
-            for i in self.event_listeners:
-                try:
-                    if i["event"].startswith("=^"):
-                        self.eval_times = 0
-                        r = self.preprocessArgument(i["event"])
-                        if r:
-                            self.event(
-                                i["event"], r, self.eval_times or time.time()
-                            )
+            observables = list(self.event_observables.values())
 
-                    elif i["event"].startswith("="):
-                        self.eval_times = 0
-                        r = self.preprocessArgument(i["event"])
-                        self.event(
-                            i["event"], r, self.eval_times or time.time()
-                        )
-
-                except Exception:
-                    self.event(
-                        "script.error",
-                        f"{self.contextName}\n{traceback.format_exc(chain=True)}",
-                    )
-                    raise
+        for observable in observables:
+            if observable.needs_polling:
+                observable.poll()
 
     def do_async(self, f):
         self.event_queue.append(f)
@@ -994,7 +891,10 @@ class BaseChandlerScriptContext:
         self.stopScriptFlag = True
 
     def event(self, evt, val=None, timestamp=None, sync=False):
-        "Queue an event to run in the background. Queued events run in FIFO"
+        """Queue an event. Queued events run FIFO on a worker thread.
+
+        sync=True runs the event immediately in the calling thread.
+        """
 
         # Capture the depth we are at, so we can make sure that _event knows if
         # it was caused by another event.
@@ -1006,7 +906,7 @@ class BaseChandlerScriptContext:
             depth = 0
 
         def f():
-            self._event(evt, val, depth)
+            self._event(evt, val, depth, timestamp=timestamp)
 
         if len(self.event_queue) > 128:
             raise RuntimeError("Too Many queued events!!!")
@@ -1125,95 +1025,64 @@ class BaseChandlerScriptContext:
         raise NameError(f"No such name: {n}")
 
     def setVar(self, k: str, v: Any, force=False):
+        """Set a variable.
+
+        force=True bypasses specialVariableHook and automatic poll refresh,
+        for internal values such as tag mirrors.
+        """
         if not self.gil.acquire(timeout=10):
             raise RuntimeError("Could not get lock")
         try:
+            if not force:
+                self.specialVariableHook(k, v)
+
             self.variables[k] = v
             self.changedVariables[k] = v
             self.onVarSet(k, v)
-            if k not in self.need_refresh_for_variable:
-                self.need_refresh_for_variable[k] = False
-                for i in self.event_listeners:
-                    if k in i:
-                        self.need_refresh_for_variable[k] = True
-            if self.need_refresh_for_variable[k]:
-                self.checkPollEvents()
+            if not force:
+                if k not in self.need_refresh_for_variable:
+                    self.need_refresh_for_variable[k] = any(
+                        self._binding_mentions(i, k)
+                        for i in self.event_listeners
+                    )
+                if self.need_refresh_for_variable[k]:
+                    self.checkPollEvents()
         finally:
             self.gil.release()
+
+    def specialVariableHook(self, k: str, v: Any):
+        "Called before setting a variable unless force=True."
+
+    def _binding_mentions(
+        self, pipeline: LoadedEventBindingPipeline, name: str
+    ) -> bool:
+        "True if the event name or an argument expression mentions name."
+        if _mentions_name(pipeline["event"], name):
+            return True
+        for command in pipeline["commands"]:
+            for key, value in command.items():
+                if key == "command":
+                    continue
+                if isinstance(value, str) and _mentions_name(value, name):
+                    return True
+        return False
 
     def onVarSet(self, k: str, v: Any):
         pass
 
-    def addBindings(
-        self,
-        b: list[EventBindingPipelineConfig] | list[list[str | list[list[str]]]],
-    ):
-        """Add bindings, auto-converting old list format to dict format if needed."""
+    def addBindings(self, b: list[EventBindingPipelineConfig]):
+        """Add explicit dict-format bindings.
+
+        Legacy list-format rules are rejected.
+        """
         if not b:
             return
-
-        # Auto-detect format and convert old lists to dicts
-        if isinstance(b[0], list):
-            self.addBindingsFromDict(self.migrate_old_bindings(b))  # type: ignore
-        else:
-            self.addBindingsFromDict(b)  # type: ignore
-
-    def migrate_old_bindings(
-        self, old_bindings: list[list[str | list[list[str]]]]
-    ) -> list[EventBindingPipelineConfig]:
-        """Convert old list format to dict format.
-
-        Old format: [["event", [["cmd", "arg1"], ["cmd2"]]]]
-        New format: [{"event": "evt", "commands": [{"command": "cmd", ...}]}]
-        """
-        result = []
-
-        for binding in old_bindings:
-            if not isinstance(binding, list) or len(binding) < 2:
-                continue
-
-            event_name = binding[0]
-            assert isinstance(event_name, str)
-
-            commands = binding[1] if isinstance(binding[1], list) else []
-
-            if event_name.startswith("=+"):
-                event_name = "=" + event_name[2:]
-                commands = [["on_count", "=_"]] + commands
-
-            elif event_name.startswith("=~"):
-                event_name = "=" + event_name[2:]
-                commands = [["on_change", "=_"]] + commands
-
-            elif event_name.startswith("=/"):
-                event_name = "=" + event_name[2:]
-                commands = [["on_rising_edge", "=_"]] + commands
-
-            elif event_name.startswith("="):
-                commands = [["continue_if", "=_ > 0"]] + commands
-
-            actions = []
-            for cmd in commands:
-                if not isinstance(cmd, list) or not cmd:
-                    raise ValueError(f"Invalid binding: {binding}")
-
-                cmd_name = cmd[0]
-                args = cmd[1:] if len(cmd) > 1 else []
-
-                # Get expected arg names for this command
-                arg_names = self._get_command_arg_names(cmd_name)
-
-                # Build action dict with command and arguments
-                action = {"command": cmd_name}
-                for arg_name, arg_value in zip(arg_names, args):
-                    action[arg_name] = arg_value
-
-                actions.append(action)
-
-            if event_name and actions:
-                result.append({"event": event_name, "commands": actions})
-
-        return result
+        if not isinstance(b, list) or not isinstance(b[0], dict):
+            raise TypeError(
+                "Legacy list-format rules are no longer supported. "
+                "Use dict pipelines: [{'event': ..., 'commands': [...]}]"
+            )
+        self.addBindingsFromDict(b)
 
     def set_poll_rate(self, hz: float):
         if hz > 1000:
@@ -1227,19 +1096,33 @@ class BaseChandlerScriptContext:
         self.slowpoller.interval = 1.0 / hz
 
     def _import_dict_bindings(self, rules: list[EventBindingPipelineConfig]):
-        """Import dict-format bindings directly.
+        """Load explicit dict-format bindings.
 
         Args:
-            rules: Rules in dict format [{"event": "evt", "commands": [...]}]
+            rules: [{"event": "evt", "commands": [{"command": "name", ...}]}]
         """
+        if not isinstance(rules, list):
+            raise TypeError("Bindings must be a list")
+
+        for rule in rules:
+            if not isinstance(rule, dict):
+                raise TypeError(
+                    "Legacy list-format rules are no longer supported. "
+                    "Use dict pipelines: [{'event': ..., 'commands': [...]}]"
+                )
+            event_name = rule.get("event")
+            if not isinstance(event_name, str) or not event_name.strip():
+                raise ValueError(f"Invalid or empty event name: {rule}")
+            if not isinstance(rule.get("commands"), list):
+                raise TypeError(f"Missing commands list: {rule}")
+
         rules = copy.deepcopy(rules)
         loaded_rules: list[LoadedEventBindingPipeline] = []
         has_now = False
 
         with self.gil:
             for rule in rules:
-                event_name = rule.get("event", "")
-
+                event_name = rule["event"]
                 if event_name == "now":
                     has_now = True
 
@@ -1254,7 +1137,6 @@ class BaseChandlerScriptContext:
                             "Missing command in action: " + str(action)
                         )
 
-                    # Handle FunctionBlock instantiation
                     x = self.lookup_command(cmd_name)
                     cmd = x(self)
 
@@ -1268,73 +1150,56 @@ class BaseChandlerScriptContext:
 
             self.event_listeners.extend(loaded_rules)
 
-        if has_now:
-            self.event("now")
-            self.event_listeners = [
-                i for i in self.event_listeners if i["event"] != "now"
-            ]
+            # Bindings changed, so variable reference caches are stale.
+            self.need_refresh_for_variable = {}
 
-        # Need to do this at least once to make the bindings know what to
-        # Listen to
+        if has_now:
+            # The listener is intentionally kept so "now" can also be
+            # triggered explicitly later.
+            self.event("now")
+
+        # Run once so polled expressions and tag lookups initialize.
         self.checkPollEvents()
 
     def addBindingsFromDict(self, rules: list[EventBindingPipelineConfig]):
-        """Add bindings from dict format.
-
-        Native execution format: [{"event": "evt", "commands": [...]}]
-
-        Args:
-            rules: Rules in dict format
-        """
+        "Add explicit dict-format bindings."
         self._import_dict_bindings(rules)
 
-    def _get_command_arg_names(self, cmd_name: str) -> list[str]:
-        """Get parameter names in order for a command using cached metadata.
+    def onBindingAdded(self, evt: str):
+        "Called when a binding is added that listens to evt."
 
-        Args:
-            cmd_name: Name of the command
+    def _subscribe_event(self, event_name: str):
+        if event_name in self._subscribed_events:
+            return
+        self._subscribed_events.add(event_name)
 
-        Returns:
-            List of parameter names in order, from cached metadata
-        """
+        for provider in event_providers:
+            observable = provider.subscribe(event_name, self)
+            if observable is not None:
+                self.event_observables[event_name] = observable
+                break
 
-        # Check parent context
-        cmd = self.lookup_command(cmd_name)
-
-        return [arg["name"] for arg in cmd.manifest()["args"]]
-
-    def onBindingAdded(self, evt):
-        "Called when a binding is added that listens to evt"
+        self.onBindingAdded(event_name)
 
     def startTimers(self):
-        needCheck = 0
+        """Subscribe to every bound event and start the poll loop if needed."""
+        need_check = False
         with self.gil:
-            for i in self.event_listeners:
-                event_name = i["event"]
-                if event_name.strip()[0] == "@":
-                    if event_name not in self.time_events:
-                        self.time_events[event_name] = ScheduleTimer(
-                            event_name, self
-                        )
-                        self.onTimerChange(
-                            event_name, self.time_events[event_name].nextruntime
-                        )
-                if event_name == "script.poll":
-                    if not self.poller:
-                        self.poller = scheduler.schedule_repeating(
-                            self.poll, 1 / 24.0
-                        )
-                # Really just a fallback for various insta-check triggers like tag changes
-                if event_name.strip().startswith("="):
-                    if not self.slowpoller:
-                        needCheck = True
-                        self.slowpoller = scheduler.schedule_repeating(
-                            self.checkPollEvents, 1.0 / self.pollrate
-                        )
+            for pipeline in self.event_listeners:
+                self._subscribe_event(pipeline["event"])
 
-            # Run right away for faster response
-            if needCheck:
-                self.checkPollEvents()
+            need_check = any(
+                i.needs_polling for i in self.event_observables.values()
+            )
+
+            if need_check and not self.slowpoller:
+                self.slowpoller = scheduler.schedule_repeating(
+                    self.checkPollEvents, 1.0 / self.pollrate
+                )
+
+        # Run right away for faster response.
+        if need_check:
+            self.checkPollEvents()
 
     def poll(self):
         self.event("script.poll")
@@ -1350,14 +1215,15 @@ class BaseChandlerScriptContext:
                     if not isinstance(j["command"], StatelessFunction):
                         j["command"].close()
 
-            # Cache is invalidated, bindings have changed
+            # Cache is invalidated, bindings have changed.
             self.need_refresh_for_variable = {}
-            self.need_refresh_for_tag = {}
 
             self.event_listeners = []
-            for i in self.time_events:
-                self.time_events[i].stop()
-            self.time_events = {}
+
+            for observable in self.event_observables.values():
+                observable.close()
+            self.event_observables = {}
+            self._subscribed_events = set()
 
             if self.poller:
                 self.poller.unregister()
@@ -1369,185 +1235,10 @@ class BaseChandlerScriptContext:
 
             self.on_clearBindingsHook()
 
-            # Odd behavior note: Clearing a binding resets the edge detect behavior
-            self.risingEdgeDetects = {}
-
     def clearState(self):
-        """Only called manually at times like stopping a chandler group"""
+        """Only called manually at times like stopping a chandler group."""
         with self.gil:
             self.clearBindings()
 
             self.variables = {}
             self.changedVariables = {}
-
-
-class ChandlerScriptContext(BaseChandlerScriptContext):
-    tagDefaultPrefix = "/sandbox/"
-
-    def onTagChange(self, tagname, val, timestamp):
-        """We make a best effort to run this synchronously. If we cannot,
-        We let the background thread handle it.
-        """
-
-        def f():
-            if isinstance(val, str) and len(val) > 16000:
-                raise RuntimeError(f"{tagname} val too long for chandlerscript")
-            self.setVar(f"$tag:{tagname}", val, True)
-            if tagname not in self.need_refresh_for_tag:
-                self.need_refresh_for_tag[tagname] = False
-                for i in self.event_listeners:
-                    if tagname in i:
-                        self.need_refresh_for_tag[tagname] = True
-            if self.need_refresh_for_tag[tagname]:
-                self.checkPollEvents()
-
-        if len(self.event_queue) > 128:
-            raise RuntimeError("Too Many queued events!!!")
-
-        # All tag point changes happen async
-        self.do_async(f)
-
-    def setupTag(self, tag: tagpoints.GenericTagPointClass[Any]):
-        if tag.name in self.tagpoints:
-            return
-
-        def onchange(v, ts, an):
-            self.onTagChange(tag.name, v, ts)
-
-        tag.subscribe(onchange)
-        self.need_refresh_for_tag[tag.name] = True
-        self.tagHandlers[tag.name] = (tag, onchange)
-        self.tagpoints[tag.name] = tag
-
-    def canGetTagpoint(self, t):
-        if t not in self.tagpoints and len(self.tagpoints) > 128:
-            raise RuntimeError("Too many tagpoints")
-        if t.startswith(self.tagDefaultPrefix):
-            return t
-
-    def specialVariableHook(self, k, v):
-        if k.startswith("$tag:"):
-            raise NameError(
-                "Tagpoint variables are not writable. Use setTag(name, value, claimPriority)"
-            )
-
-    def on_clearBindingsHook(self):
-        for i in self.tagHandlers:
-            self.tagHandlers[i][0].unsubscribe(self.tagHandlers[i][1])
-
-            try:
-                self.setVar(f"$tag:{i}", "Unsubscribed", force=True)
-            except Exception:
-                pass
-
-        # Clear all the tagpoints that we may have been watching for changes
-        self.tagHandlers = {}
-        self.tagpoints: dict[str, tagpoints.GenericTagPointClass[Any]] = {}
-
-    def __init__(self, *a, **k):
-        BaseChandlerScriptContext.__init__(self, *a, **k)
-
-        self.tagHandlers = {}
-        self.tagpoints: dict[str, tagpoints.GenericTagPointClass[Any]] = {}
-
-        self.pollrate = 1.0
-
-        def tagpoint(t):
-            tagName = self.canGetTagpoint(t)
-            if not tagName:
-                raise RuntimeError(f"It seems you do not have access to:{t}")
-            t = tagpoints.Tag(tagName)
-            self.setupTag(t)
-            self.setVar(f"$tag:{t.name}", t.value, True)
-            self.eval_times = max(t.timestamp, self.eval_times)
-            return t.value
-
-        def stringtagpoint(t):
-            tagName = self.canGetTagpoint(t)
-            if not tagName:
-                raise RuntimeError(f"It seems you do not have access to:{t}")
-            t = tagpoints.StringTag(tagName)
-            self.setupTag(t)
-            self.setVar(f"$tag:{t.name}", t.value, True)
-            self.eval_times = max(t.timestamp, self.eval_times)
-            return t.value
-
-        c = {}
-
-        c["tagValue"] = tagpoint
-        c["tv"] = tagpoint
-
-        c["stringTagValue"] = stringtagpoint
-        c["stv"] = stringtagpoint
-
-        self.functions.update(c)
-
-
-@pydantic.validate_call(
-    config=pydantic.ConfigDict(arbitrary_types_allowed=True)
-)
-def migrate_rules(
-    context: BaseChandlerScriptContext,
-    rules: list[list[str | list[list[str]]]] | list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    if len(rules) == 0:
-        return []
-    if isinstance(rules[0], list):
-        return context.migrate_old_bindings(rules)  # type: ignore
-    return rules  # type: ignore
-
-
-##### SELFTEST ##########
-
-
-# c = ChandlerScriptContext()
-
-# x = []
-# desired = ["Playing Baseball", "A bat goes with a glove"]
-
-
-# def baseball():
-#     x.append("Playing Baseball")
-#     return True
-
-
-# def bat(a):
-#     x.append(f"A bat goes with a {a}")
-#     return None
-
-
-# def no(*a, **k):
-#     raise RuntimeError("This shouldn't run, the prev command returning None stops the pipe")
-
-
-# c.commands["baseball"] = baseball
-# c.commands["bat"] = bat
-# c.commands["no"] = no
-# c.commands
-
-# b: list[list[str | list[list[str]]]] = [
-#     ["window", [["baseball"], ["bat", "='glove'"], ["no", "this", "shouldn't", "run"]]],
-#     ["test", [["set", "foo", "bar"]]],
-# ]
-
-# c.addBindings(b)
-
-# # Bind event window to an action with three commands
-
-# # Top level list of b is a list of event name,commands pairs.
-# #
-# # commands is a list of commands. Every action is a list where the first
-# # Is th name of the command, and the rest are arguments.
-
-# # Note that the first arg of bat stats with an equals sign
-# # so it gets evaluated, just like a LibreOffice Calc cell.
-
-# c.event("window")
-# c.event("test")
-
-# c.waitForEvents()
-
-# if not x == desired:
-#     raise RuntimeError("The ChandlerScript module isn't working as planned")
-# if not c.variables["foo"] == "bar":
-#     raise RuntimeError("The ChandlerScript module isn't working as planned")

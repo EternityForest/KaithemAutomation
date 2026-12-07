@@ -18,7 +18,7 @@ from kaithem.api.midi import list_midi_inputs
 from kaithem.api.web import has_permission
 from kaithem.api.widgets import APIWidget
 
-from .. import scriptbindings, tagpoints
+from .. import tagpoints
 from ..alerts import getAlertState
 from ..auth import canUserDoThis
 from . import (
@@ -29,6 +29,9 @@ from . import (
     groups,
     soundmanager,
     universes,
+)
+from . import (
+    scriptbindings_integration as scriptbindings,
 )
 from .core import disallow_special
 from .cue import fnToCueName

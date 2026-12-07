@@ -96,10 +96,12 @@ def test_script_timer_triggers():
         with time_machine.travel(start, tick=True) as traveller:
             in_5_minutes = start + datetime.timedelta(minutes=5)
             grp.cue.rules = [
-                [
-                    f"@{in_5_minutes.strftime('%I:%M%p')}",
-                    [["goto", grp.name, "cue2"]],
-                ]
+                {
+                    "event": f"@{in_5_minutes.strftime('%I:%M%p')}",
+                    "commands": [
+                        {"command": "goto", "group": grp.name, "cue": "cue2"}
+                    ],
+                }
             ]
             traveller.shift(datetime.timedelta(minutes=6))
             time.sleep(3)

@@ -127,7 +127,7 @@ const example_events_base = [
   ["now", "Run when script loads"],
   ["cue.exit", "When exiting the cue"],
   ["cue.enter", "When entering a cue"],
-  ["=tv('TagPointName')", "Run when tag point is nonzero"],
+  ["=^tv('TagPointName')", "Run when tag point is nonzero"],
   ["button.a", "A button in groups sidebar"],
   [
     "keydown.a",
@@ -140,13 +140,13 @@ const example_events_base = [
   ["@january 5th", "Run every jan 5 at midnight"],
   ["@every day at 2am US/Pacific", "Time zones supported"],
   ["@every 10 seconds", "Simple repeating trigger"],
-  ["=isNight()", "Run while it is nighttime(polled)"],
-  ["=isNight()", "Run while it is nighttime(polled)"],
+  ["=^isNight()", "Run while it is nighttime(polled)"],
+  ["=^isNight()", "Run while it is nighttime(polled)"],
   [
-    "=tv('/system/alerts.level') >= 30 ",
+    "=^tv('/system/alerts.level') >= 30 ",
     "Run if the highest priority alert is warning(30), error(40), or critical(50) level",
   ],
-  ["=isDark()", "Run if it is civil twilight"],
+  ["=^isDark()", "Run if it is civil twilight"],
   [
     "script.poll",
     "Run every fast(~24Hz) polling cycle of the script, not the same as =expressions",
@@ -164,7 +164,7 @@ const example_events = computed( () => {
 
       for (let n in props.availabletags) {
         let i = props.availabletags[n];
-        event_.push(["=tv('" + n + "')", "Repeat while tag is nonzero"]);
+        event_.push(["=^tv('" + n + "')", "Repeat while tag is nonzero"]);
       }
 
       return event_;

@@ -142,7 +142,7 @@ properties:
         event:
           type: string
 
-        actions:
+        commands:
           type: array
           items:
             type: object
@@ -151,8 +151,15 @@ properties:
                 type: string
                 pattern: "^[A-Za-z0-9_]+$"
 
+            required:
+              - command
+
             additionalProperties:
               type: string
+
+      required:
+        - event
+        - commands
 
 
   probability:

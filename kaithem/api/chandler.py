@@ -4,13 +4,18 @@ from kaithem.src.chandler import global_actions as _global_actions
 from kaithem.src.chandler import groups as _groups
 from kaithem.src.chandler.core import serialized_async_with_core_lock
 from kaithem.src.chandler.global_actions import ShortcutCodeListener
-from kaithem.src.scriptbindings import StatelessFunction
+from kaithem.src.scriptbindings import (
+    EventProvider,
+    Observable,
+    StatelessFunction,
+    register_event_provider,
+)
 
 
-def add_command(name: str, f: StatelessFunction):
-    """Add a command which will be available in the
-    Logic Editor.  Params should be strings.  Defaults and
-    docstrings will be used.
+def add_command(name: str, f: type[StatelessFunction]):
+    """Add a StatelessFunction subclass command to the Logic Editor.
+
+    The class must define explicit ``doc`` and ``args`` manifests.
     """
     _groups.rootContext.commands[name] = f
 
@@ -39,4 +44,7 @@ __all__ = [
     "shortcut",
     "ShortcutCodeListener",
     "StatelessFunction",
+    "Observable",
+    "EventProvider",
+    "register_event_provider",
 ]

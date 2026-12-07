@@ -188,6 +188,9 @@ sigterm = true
 
 exclude_also = ["if TYPE_CHECKING"]
 
+[tool.ty.rules]
+missing-override-decorator = "error"
+
 
 [tool.liccheck]
 authorized_licenses = [

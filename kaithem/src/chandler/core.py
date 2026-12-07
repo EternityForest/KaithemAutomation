@@ -308,22 +308,12 @@ BUILTIN_EVENTS = [
     },
     {
         "name": "=expression",
-        "description": "While expression is truthy (polled)",
+        "description": "Evaluated every poll cycle; always triggers",
         "hasValue": True,
     },
     {
-        "name": "=/expression",
-        "description": "Rising edge of expression",
-        "hasValue": True,
-    },
-    {
-        "name": "=~expression",
-        "description": "On change of expression",
-        "hasValue": True,
-    },
-    {
-        "name": "=+expression",
-        "description": "Increment count on change",
+        "name": "=^expression",
+        "description": "Evaluated every poll cycle; triggers only when truthy",
         "hasValue": True,
     },
     {

@@ -30,10 +30,15 @@ from .. import (
     alerts,
     context_restrictions,
     schemas,
-    scriptbindings,
     util,
 )
-from . import core, group_media, mqtt, persistance
+from . import (
+    core,
+    group_media,
+    mqtt,
+    persistance,
+    scriptbindings_integration,
+)
 from .core import disallow_special
 from .cue import (
     Cue,
@@ -153,7 +158,7 @@ def makeWrappedConnectionClass(parent: Group) -> type[mqtt.MQTTConnection]:
 cue_transition_rate_limiter = ratelimits.RateLimiter(hz=20, burst=20)
 
 
-class DebugScriptContext(scriptbindings.ChandlerScriptContext):
+class DebugScriptContext(scriptbindings_integration.ChandlerScriptContext):
     def __init__(self, parent_group: Group, *a: Any, **k: Any):
         self.parent_group: weakref.ref[Group] = weakref.ref(parent_group)
         self.groupName: str = parent_group.name
@@ -182,7 +187,7 @@ class DebugScriptContext(scriptbindings.ChandlerScriptContext):
             if not group.enable_timing:
                 return
 
-        scriptbindings.ChandlerScriptContext.event(
+        scriptbindings_integration.ChandlerScriptContext.event(
             self, evt, val, timestamp=timestamp, sync=sync
         )
         try:
@@ -229,7 +234,8 @@ def add_group_property_update_handler(
 
 
 class Group:
-    "An objecting representing one group. If noe default cue present one is made"
+    """An objecting representing one group.
+    If noe default cue present one is made"""
 
     @slow_group_lock_context.object_session_entry_point
     def __init__(
@@ -326,7 +332,7 @@ class Group:
                     )
                 )
                 logger.warning(
-                    f"Group id for {name} changed from {old_id} to {id} because it was already in use by {groups[old_id].name}"
+                    f"Group id for {name} changed from {old_id} to {id} because it was already in use by {groups[old_id].name}"  # noqa: E501
                 )
 
         self.id: str = id or uuid.uuid4().hex
@@ -376,9 +382,11 @@ class Group:
                 # Just goto the cue
                 self.goto_cue(val, cause="tagpoint")
 
-        self.cueTagHandler = cueTagHandler
+        self.cueTagHandler: Callable[[str, float, Any], None] | None = (
+            cueTagHandler
+        )
 
-        self.cueTag.subscribe(cueTagHandler)
+        self.cueTag.subscribe(self.cueTagHandler)
 
         # This is used to expose the state of the music cue mostly.
         self.cueInfoTag = tags.ObjectTag(
@@ -419,7 +427,9 @@ class Group:
             self.setAlpha(val)
 
         self.alphaTag.subscribe(alphaTagHandler)
-        self.alphaTagHandler = alphaTagHandler
+        self.alphaTagHandler: Callable[[float, float, Any], None] | None = (
+            alphaTagHandler
+        )
 
         self.active = False
 
@@ -451,11 +461,13 @@ class Group:
         self.lastTap: float = 0
         self.tapSequence = 0
 
-        # A pointer into that list pointing at the current cue. We have to update all this
+        # A pointer into that list pointing at the current cue.
+        # We have to update all this
         # every time we change the lists
         self.cuePointer = 0
 
-        # Used for storing when the sound file  or slide ended. 0 indicates a sound file end event hasn't
+        # Used for storing when the sound file  or slide ended.
+        #  0 indicates a sound file end event hasn't
         # happened since the cue started
         self.media_ended_at: float = 0
 
@@ -477,14 +489,16 @@ class Group:
         self.blend = blend
         self.default_active = default_active
 
-        # Used to indicate that the most recent frame has changed something about the group
+        # Used to indicate that the most recent frame
+        #  has changed something about the group
         # Metadata that GUI clients need to know about.
 
         # An entry here means the board with that ID is all good
         # Clear this to indicate everything needs to be sent to web.
         self.metadata_already_pushed_by: dict[str, bool] = {}
 
-        # Set to true every time the alpha value changes or a group value changes
+        # Set to true every time the
+        # alpha value changes or a group value changes
         # set to false at end of rendering
         self.poll_again_flag = False
 
@@ -656,14 +670,15 @@ class Group:
     def set_cue_keypoint_key(
         self, cue_id: str, effect: str, universe: str, key: str, value: Any
     ):
-        """Find the keypoint targeting the given fixture, or None if not found"""
+        """Find the keypoint targeting
+        the given fixture, or None if not found"""
         with self.lock:
             with core.render_loop_lock:
                 cue = self.cues[cue_id]
                 kp = cue.get_fixture_keypoint(effect, universe)
                 if not kp:
                     raise RuntimeError(
-                        f"Cue has no keypoint or effect matching {effect} {universe}"
+                        f"Cue has no keypoint or effect matching {effect} {universe}"  # noqa: E501
                     )
                 if value is None:
                     assert key not in ("target", "values")
@@ -717,7 +732,8 @@ class Group:
                 "uuid": self.id,
             }
 
-            # Call the cue provider to save any cues that aren't normal cues and are
+            # Call the cue provider
+            #  to save any cues that aren't normal cues and are
             # Instead imported from somewhere.
             fpe = True
             for i in self.cues:
@@ -749,8 +765,10 @@ class Group:
     def check_sound_state(self):
         if not self.active:
             return
-        # If the cuelen isn't 0 it means we are using the newer version that supports randomizing lengths.
-        # We keep this in case we get a sound format we can'r read the length of in advance
+        # If the cuelen isn't 0 it means we are using the
+        # newer version that supports randomizing lengths.
+        # We keep this in case we get a sound format we
+        # can'r read the length of in advance
         if self.cuelen == 0:
             # Forbid any crazy error loopy business with too short sounds
             if (time.time() - self.entered_cue) > 1 / 5:
@@ -808,12 +826,14 @@ class Group:
             try:
                 if self.cueTagHandler:
                     self.cueTag.unsubscribe(self.cueTagHandler)
+                del self.cueTagHandler
             except Exception:
                 print(traceback.format_exc())
 
             try:
                 if self.alphaTagHandler:
                     self.alphaTag.unsubscribe(self.alphaTagHandler)
+                del self.alphaTagHandler
             except Exception:
                 print(traceback.format_exc())
 
@@ -823,7 +843,8 @@ class Group:
         return f
 
     def evalExpr(self, s: str | int | float | bool | None):
-        """Given A string, return a number if it looks like one, evaluate the expression if it starts with =, otherwise
+        """Given A string, return a number if it looks like one,
+        evaluate the expression if it starts with =, otherwise
         return the input.
 
         Given a number, return it.
@@ -970,7 +991,8 @@ class Group:
         statusOnly: bool = False,
         keys: None | Iterable[str] = None,
     ):
-        # Push cue first so the client already has that data when we jump to the new display
+        # Push cue first so the client
+        # already has that data when we jump to the new display
         if cue and self.cue:
             core.add_data_pusher_to_all_boards(
                 lambda s: s.pushCueMeta(self.cue.id)
@@ -1049,7 +1071,8 @@ class Group:
         Picks a random cue from a list of cue names.
 
         Args:
-            cues (List[str] | Set[str] | Dict[str, Any]): A list, set, or dictionary of cue names.
+            cues (List[str] | Set[str] | Dict[str, Any]):
+            A list, set, or dictionary of cue names.
 
         Returns:
             str: The randomly selected cue name.
@@ -1088,8 +1111,10 @@ class Group:
     @slow_group_lock_context.required
     def _parseCueName(self, cue_name: str) -> tuple[str, float | int]:
         """
-        Take a raw cue name and find an actual matching cue. Handles things like shuffle
-        Returns a tuple of cuename, entered_time because some special cues are things
+        Take a raw cue name and find an actual matching cue.
+         Handles things like shuffle
+        Returns a tuple of cuename, entered_time because
+        some special cues are things
         like stored checkpoints which may have an old entered_time.
         """
         if cue_name == "__shuffle__":
@@ -1166,7 +1191,8 @@ class Group:
 
                 if shuffle:
                     # Do the "Shuffle logic" that avoids  recently used cues.
-                    # Eliminate until only two remain, the min to not get stuck in
+                    # Eliminate until only two remain,
+                    # the min to not get stuck in
                     # A fixed pattern.
                     for history_item in list(reversed(self.cueHistory[-15:])):
                         if len(x) < 3:
@@ -1199,25 +1225,32 @@ class Group:
         cause: str = "generic",
     ):
         """
-        A method to go to a specific cue with optional time, synchronization, event generation, and cause specification.
+        A method to go to a specific cue with optional time,
+         synchronization, event generation, and cause specification.
 
-        :param cue: The name of the cue to go to.  May be a cue number or a special value like __random__
+        :param cue: The name of the cue to go to.
+        May be a cue number or a special value like __random__
         :param t: Optional time parameter, defaults to None.
-        :param sendSync: Boolean indicating whether to send synchronization message, defaults to True.
-        :param generateEvents: Boolean indicating whether to generate events, defaults to True.
-        :param cause: The cause of the cue transition, defaults to "generic".
+        :param sendSync: Boolean indicating whether to send
+        synchronization message, defaults to True.
+        :param generateEvents: Boolean indicating whether to
+        generate events, defaults to True.
+        :param cause: The cause of the cue transition,
+        defaults to "generic".
         """
 
         if cue == "__next__":
             self.next_cue(cause=cause)
             return
-        # Globally raise an error if there's a big horde of cue transitions happening
+        # Globally raise an error if there's a big horde
+        #  of cue transitions happening
         if cue_transition_rate_limiter.limit() < 1:
             raise RuntimeError("Too many cue transitions happening")
 
         # Wait until a full frame has passed since the last cue change
         # So the previous cue's effects can propagate.
-        # Imagine if we turn something on and then off, we want to see at least a frame
+        # Imagine if we turn something on and then off,
+        # we want to see at least a frame
         # of it.
         # There is a big problem here in that this cue transition
         # itself could be what is blocking everything up
@@ -1229,7 +1262,8 @@ class Group:
                 ):
                     time.sleep(0.05)
 
-        # Ignore old cue transitions, but with some slop margin for bad time sync
+        # Ignore old cue transitions,
+        # but with some slop margin for bad time sync
         if cue_entered_time and cue_entered_time < self.entered_cue - 60:
             return
 
@@ -1307,19 +1341,23 @@ class Group:
                     if not (cobj.reentrant or skip_reentrant_check):
                         return
             else:
-                # Act like we actually we in the default cue, but allow reenter no matter what since
+                # Act like we actually we in the default cue,
+                #  but allow reenter no matter what since
                 # We weren't in any cue
                 self.cue = self.cues["default"]
                 self.cueTagClaim.set(self.cue.name, annotation="GroupObject")
 
             self.entered_cue = cue_entered_time
 
-            # Allow specifying an "Exact" time to enter for zero-drift stuff, so things stay in sync
-            # I don't know if it's fully correct to set the timestamp before exit...
+            # Allow specifying an "Exact" time to enter
+            #  for zero-drift stuff, so things stay in sync
+            # I don't know if it's fully correct to set the
+            #  timestamp before exit...
             # However we really don't want to queue up a bazillion transitions
             # If we can't keep up, so we limit that to 3s
             # if t and t>time.time()-3:
-            # Also, limit to 500ms in the future, seems like there could be bugs otherwise
+            # Also, limit to 500ms in the future,
+            # seems like there could be bugs otherwise
             #   self.entered_cue = min(t,self.entered_cue+0.5)
 
             entered = self.entered_cue
@@ -1512,9 +1550,11 @@ class Group:
                     v = 0
                 else:
                     try:
-                        # If we are doing crossfading, we have to stop slightly early for
+                        # If we are doing crossfading,
+                        # we have to stop slightly early for
                         # The crossfade to work
-                        # TODO this should not stop early if the next cue overrides
+                        # TODO this should not stop early
+                        # if the next cue overrides
                         duration = core.get_audio_duration(path) or 0
                         loops_temp = self.script_context.preprocessArgument(
                             self.cue.sound_loops
@@ -1575,7 +1615,9 @@ class Group:
                         logger.exception(
                             "Error getting length for sound " + str(path)
                         )
-                        # Default to 5 mins just so it's obvious there is a problem, and so that the cue actually does end eventually
+                        # Default to 5 mins just so it's obvious there
+                        # is a problem, and so that the
+                        #  cue actually does end eventually
                         self.cuelen = 300.0
                         return
 
@@ -1585,13 +1627,16 @@ class Group:
                     pass
                 else:
                     try:
-                        # If we are doing crossfading, we have to stop slightly early for
+                        # If we are doing crossfading,
+                        #  we have to stop slightly early for
                         # The crossfade to work
-                        # TODO this should not stop early if the next cue overrides
+                        # TODO this should not stop early
+                        #  if the next cue overrides
                         duration = core.get_audio_duration(path) or 0
                         if duration > 0:
                             slen = (duration - self.crossfade) + float(cuelen)
-                            # Choose the longer of slide and main sound if both present
+                            # Choose the longer of slide
+                            # and main sound if both present
                             v = max(0, self.randomizeModifier + slen, v)
                         else:
                             raise RuntimeError("Failed to get length")
@@ -1599,14 +1644,17 @@ class Group:
                         logger.exception(
                             "Error getting length for sound " + str(path)
                         )
-                        # Default to 5 mins just so it's obvious there is a problem, and so that the cue actually does end eventually
+                        # Default to 5 mins just so it's obvious there
+                        #  is a problem, and so that the cue actually
+                        #  does end eventually
                         self.cuelen = 300.0
                         return
 
         if v <= 0:
             self.cuelen = 0.0
         else:
-            # never go below 0.1*the setting or else you could go to zero and get a never ending cue
+            # never go below 0.1*the setting
+            # or else you could go to zero and get a never ending cue
             self.cuelen = max(
                 0, float(v * 0.1), self.randomizeModifier + float(v)
             )
@@ -1621,18 +1669,13 @@ class Group:
 
         scriptContext.addNamespace("pagevars")
 
-        def sendMQTT(t, m):
-            self.sendMqttMessage(t, m)
-            return True
-
-        self.wrMqttCmdSendWrapper = sendMQTT
-        scriptContext.commands["sendMQTT"] = sendMQTT
         return scriptContext
 
     @slow_group_lock_context.object_session_entry_point
     def refresh_rules(self, rulesFrom: Cue | None = None):
         with self.lock:
-            # We copy over the event recursion depth so that we can detect infinite loops
+            # We copy over the event recursion depth
+            # so that we can detect infinite loops
             if not self.script_context:
                 self.script_context = self.make_script_context()
 
@@ -1660,7 +1703,8 @@ class Group:
 
                 x = (rulesFrom or self.cue).inherit_rules
                 while x and x.strip():
-                    # Avoid infinite loop should the user define a cycle of cue inheritance
+                    # Avoid infinite loop should
+                    # the user define a cycle of cue inheritance
                     if x.strip() in loopPrevent:
                         break
 
@@ -1712,15 +1756,19 @@ class Group:
 
             # Ignore messages from self
             if not self.mqttNodeSessionID == m["senderSessionID"]:
-                # # Don't listen to old messages, those are just out of sync nonsense that could be
-                # # some error.  However if the time is like, really old.  more than 10 hours, assume that
+                # # Don't listen to old messages, those are j
+                # ust out of sync nonsense that could be
+                # # some error.  However if the time is like,
+                #  really old.  more than 10 hours, assume that
                 # # It's because of an NTP issue and we're just outta sync.
-                # if (not ((m['time'] < (time.time()-15) )  and (abs(m['time'] - time.time() )> 36000  ))):
+                # if (not ((m['time'] < (time.time()-15) )
+                # and (abs(m['time'] - time.time() )> 36000  ))):
 
                 # TODO: Just ignore cues that do not have a sync match
 
                 if m["cue"] in self.cues:
-                    # Don't adjust out start time too much. It only exists to fix network latency.
+                    # Don't adjust out start time too much.
+                    #  It only exists to fix network latency.
                     self.goto_cue(
                         m["cue"],
                         cue_entered_time=max(
@@ -1735,42 +1783,47 @@ class Group:
             if self.mqtt_sync_features.get("syncGroup", False):
                 # In the future we will not use a leading slash
                 self.mqttConnection.subscribe(
-                    f"/kaithem/chandler/syncgroup/{self.mqtt_sync_features.get('syncGroup', False)}"
+                    f"/kaithem/chandler/syncgroup/{self.mqtt_sync_features.get('syncGroup', False)}"  # noqa: E501
                 )
                 self.mqttConnection.subscribe(
-                    f"kaithem/chandler/syncgroup/{self.mqtt_sync_features.get('syncGroup', False)}"
+                    f"kaithem/chandler/syncgroup/{self.mqtt_sync_features.get('syncGroup', False)}"  # noqa: E501
                 )
 
         if self.mqttConnection and self.script_context:
+            mqtt_events = {
+                i["event"][len("$mqtt:") :]
+                for i in self.script_context.event_listeners
+                if i["event"].startswith("$mqtt:")
+            }
+
             # Subscribe to everything we aren't subscribed to
-            for i in self.script_context.event_listeners:
-                if i.startswith("$mqtt:"):
-                    x = i.split(":", 1)
-                    if x[1] not in self.mqttSubscribed:
-                        self.mqttConnection.subscribe(x[1])
-                        self.mqttSubscribed[x[1]] = True
+            for topic in mqtt_events:
+                if topic not in self.mqttSubscribed:
+                    self.mqttConnection.subscribe(topic)
+                    self.mqttSubscribed[topic] = True
 
             # Unsubscribe from no longer used things
             to_rm = []
 
-            for i in self.mqttSubscribed:
-                if "$mqtt:" + i not in self.script_context.event_listeners:
-                    if i not in self.unusedMqttTopics:
-                        self.unusedMqttTopics[i] = time.monotonic()
+            for topic in self.mqttSubscribed:
+                if topic not in mqtt_events:
+                    if topic not in self.unusedMqttTopics:
+                        self.unusedMqttTopics[topic] = time.monotonic()
                         continue
                     elif (
-                        self.unusedMqttTopics[i] > time.monotonic() - keepUnused
+                        self.unusedMqttTopics[topic]
+                        > time.monotonic() - keepUnused
                     ):
                         continue
-                    self.mqttConnection.unsubscribe(i)
-                    del self.unusedMqttTopics[i]
-                    to_rm.append(i)
+                    self.mqttConnection.unsubscribe(topic)
+                    del self.unusedMqttTopics[topic]
+                    to_rm.append(topic)
                 else:
-                    if i in self.unusedMqttTopics:
-                        del self.unusedMqttTopics[i]
+                    if topic in self.unusedMqttTopics:
+                        del self.unusedMqttTopics[topic]
 
-            for i in to_rm:
-                del self.mqttSubscribed[i]
+            for topic in to_rm:
+                del self.mqttSubscribed[topic]
 
     def sendMqttMessage(self, topic, message):
         "JSON encodes message, and publishes it to the group's MQTT server"
@@ -2000,7 +2053,8 @@ class Group:
         self.metadata_already_pushed_by = {}
 
     def tap(self, t: float | None = None):
-        "Do a tap tempo tap. If the tap happened earlier, use t to enter that time"
+        """Do a tap tempo tap.
+        If the tap happened earlier, use t to enter that time"""
         t = t or time.time()
 
         x = t - self.lastTap
@@ -2050,7 +2104,6 @@ class Group:
     def stop(self):
         with self.lock:
             # No need to set rerender
-            # pyrefly: ignore [redundant-condition]
             if self.script_context:
                 self.script_context.clearBindings()
                 self.script_context.clearState()
@@ -2099,7 +2152,8 @@ class Group:
 
     @slow_group_lock_context.object_session_entry_point
     def refresh_lighting(self):
-        # No idea why this deadlocked one time, the lock showed as owned by a thread
+        # No idea why this deadlocked one time,
+        #  the lock showed as owned by a thread
         # that seemed to have no possible place it could have gotten it.
         if self.lock.acquire(timeout=30):
             try:
@@ -2109,7 +2163,7 @@ class Group:
                 self.lock.release()
         else:
             core.rl_log_exc(
-                f"{self.name} Unable to acquire group lock to refresh lighting: {self.lock}"
+                f"{self.name} Unable to acquire group lock: {self.lock}"
             )
 
     def noteOn(self, ch: int, note: int, vel: float):
@@ -2291,7 +2345,8 @@ class Group:
         # If core.cl_context is active then the group lock comes after,
         # if the group lock context is active then core lock context
         # Can handle avoiding opening after.
-        # I think these two check handle all the cases without having to use a wrapper.
+        # I think these two check handle all
+        # the cases without having to use a wrapper.
         assert core.cl_context.active or slow_group_lock_context.active
 
         with self.lock:
@@ -2315,7 +2370,9 @@ class Group:
             else:
                 fadePosition = 1
 
-            # Remember, we can and do the next cue thing and still need to repaint, because sometimes the next cue thing does nothing
+            # Remember, we can and do the next cue
+            #  thing and still need to repaint,
+            #  because sometimes the next cue thing does nothing
             if force_repaint or (not self.lighting_manager.fade_in_completed):
                 self.lighting_manager.fade_position = fadePosition
                 self.lighting_manager.mark_need_repaint_onto_universes()

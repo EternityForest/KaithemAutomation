@@ -12,10 +12,10 @@ from scullery import workers
 import kaithem.src.plugins.CorePluginTTS as tts
 
 from .. import scriptbindings
-from . import core
+from . import core, scriptbindings_integration
 from .global_actions import cl_event, cl_trigger_shortcut_code
 
-rootContext = scriptbindings.ChandlerScriptContext()
+rootContext = scriptbindings_integration.ChandlerScriptContext()
 
 
 class CueLogicStatelessFunction(scriptbindings.StatelessFunction):
@@ -243,9 +243,8 @@ class SendMqttCommand(CueLogicStatelessFunction):
     ]
 
     def call(self, topic: str = "", message: str = ""):
-        raise RuntimeError(
-            "This was supposed to be overridden by a group specific version"
-        )
+        self.get_parent_group().sendMqttMessage(topic, message)
+        return True
 
 
 # Register global command instances
@@ -266,3 +265,4 @@ rootContext.commands["send_event"] = _event_cmd
 rootContext.commands["console_notification"] = _console_notification_cmd
 rootContext.commands["speak"] = _speak_cmd
 rootContext.commands["send_mqtt"] = _send_mqtt_cmd
+rootContext.commands["sendMQTT"] = _send_mqtt_cmd

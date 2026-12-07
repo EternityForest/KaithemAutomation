@@ -69,7 +69,12 @@ def test_cue_logic_relays():
             s.cue.rules = []
 
             s2.cue.rules = [
-                ["cue.enter", [["goto", s.name, "default"]]],
+                {
+                    "event": "cue.enter",
+                    "commands": [
+                        {"command": "goto", "group": s.name, "cue": "default"}
+                    ],
+                },
             ]
 
             for i in range(10):
@@ -110,14 +115,32 @@ def test_cue_logic_oscillate_changes():
                 s.cue.shortcut = "test_sc"
 
                 s2.cue.rules = [
-                    ["cue.enter", [["goto", s.name, "default"]]],
+                    {
+                        "event": "cue.enter",
+                        "commands": [
+                            {
+                                "command": "goto",
+                                "group": s.name,
+                                "cue": "default",
+                            }
+                        ],
+                    },
                 ]
 
                 for i in range(5):
                     s.cue.rules = []
 
                     s2.cue.rules = [
-                        ["cue.enter", [["goto", s.name, "default"]]],
+                        {
+                            "event": "cue.enter",
+                            "commands": [
+                                {
+                                    "command": "goto",
+                                    "group": s.name,
+                                    "cue": "default",
+                                }
+                            ],
+                        },
                     ]
                     s2.cue.shortcut = "test_sc2"
                     s.setAlpha(random.random())
