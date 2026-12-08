@@ -1,18 +1,25 @@
 name: kaithem
 services:
 
-  # This strictly builds the platform-independent wheel.
-  # That is why only linux/amd64 is supported
-  # Platform specific stuff is installed from uv or apt
-  # or cargo in the native-rust-builder
-  kaithem-builder:
+  # Build step. Strictly builds the platform-independent wheel.
+  # That is why only linux/amd64 is supported. Runs on the host.
+  kaithem-build:
     restart: "no"
-    image: kaithem-builder:${KAITHEM_VERSION:?error}
+    image: kaithem-build:${KAITHEM_VERSION:?error}
     build:
       # Expects to be in a projects directory containing
       # Kaithem alongside Dashbeard.
       context: ../../
       dockerfile: KaithemAutomation/docker/build/Dockerfile
+
+  # Platform-build step. Runs once per platform, installing the wheel from
+  # build into a native venv with all compiled deps. The app image copies it.
+  kaithem-platform-build:
+    restart: "no"
+    image: kaithem-platform-build:${KAITHEM_VERSION:?error}
+    build:
+      context: ../../
+      dockerfile: KaithemAutomation/docker/platform-build/Dockerfile
 
   playwright:
     restart: "no"

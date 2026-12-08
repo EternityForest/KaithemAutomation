@@ -182,11 +182,13 @@ This a tiny python script living in the kaithem-scripts repo that installs with 
 
 ### The Docker Compose images
 
-kaithem-builder: Builds the python wheel. Build on amd64 only, wheel runs anywhere
+### The Docker build steps
 
-kaithem: the production image
-
-kiosk: Chromium configured for kiosk use.
+* build (`kaithem-build`): platform-independent python wheel, built on amd64 only, runs on the host.
+* platform-build (`kaithem-platform-build`): runs per platform, installs that wheel into a native `.venv` with all compiled deps. Only build and platform-build need `kaithem/data/debian_setup_dependencies.sh`.
+* kaithem (app): copies the platform-build venv into the slim runtime image.
+* kaithem-dev: extends build; dev and build only run on the host (amd64).
+* kiosk: Chromium configured for kiosk use.
 
 ### Build for production
 

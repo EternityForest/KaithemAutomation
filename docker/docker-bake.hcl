@@ -15,13 +15,26 @@ variable "CACHE_DIR" {
 
 
 
-# Platform-independent wheel builder.
-target "kaithem-builder" {
+# Build step: platform-independent wheel. amd64 only, runs on the host.
+target "kaithem-build" {
   platforms  = ["linux/amd64"]
   output     = ["type=cache"]
-  cache-from = ["type=local,src=${CACHE_DIR}/builder"]
-  cache-to   = ["type=local,dest=${CACHE_DIR}/builder,mode=max"]
+  cache-from = ["type=local,src=${CACHE_DIR}/build"]
+  cache-to   = ["type=local,dest=${CACHE_DIR}/build,mode=max"]
   
+  args = {
+    SOURCE_DATE_EPOCH = "${SOURCE_DATE_EPOCH}"  
+  }
+}
+
+# Platform-build step: installs the wheel from build into a native venv with
+# all compiled deps. Runs once per target platform.
+target "kaithem-platform-build" {
+  contexts   = { kaithem-build = "target:kaithem-build" }
+  platforms  = ["linux/amd64", "linux/arm64"]
+  output     = ["type=cache"]
+  cache-from = ["type=local,src=${CACHE_DIR}/platform-build"]
+  cache-to   = ["type=local,dest=${CACHE_DIR}/platform-build,mode=max"]
   args = {
     SOURCE_DATE_EPOCH = "${SOURCE_DATE_EPOCH}"  
   }
@@ -39,7 +52,7 @@ target "kaithem-native-rust-builder" {
 }
 
 target "kaithem" {
-  contexts   = { kaithem-builder = "target:kaithem-builder" }
+  contexts   = { kaithem-platform-build = "target:kaithem-platform-build" }
   platforms  = ["linux/amd64", "linux/arm64"]
   output     = ["type=oci,dest=${DOCKER_BUILD_DIR}/kaithem-${KAITHEM_VERSION}.tar,rewrite-timestamp=true"]
   cache-from = ["type=local,src=${CACHE_DIR}/kaithem"]
@@ -72,7 +85,7 @@ target "kaithem-embedded-lab-rust" {
 }
 
 target "kaithem-dev" {
-  contexts   = { kaithem-builder = "target:kaithem-builder" }
+  contexts   = { kaithem-build = "target:kaithem-build" }
   platforms  = ["linux/amd64"]
   output     = ["type=oci,dest=${DOCKER_BUILD_DIR}/kaithem-dev-${KAITHEM_VERSION}.tar,rewrite-timestamp=true"]
   cache-from = ["type=local,src=${CACHE_DIR}/dev"]

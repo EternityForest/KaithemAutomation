@@ -2,7 +2,7 @@ ARG KAITHEM_VERSION
 ARG KAITHEM_UID
 ARG KAITHEM_GID
 
-FROM --platform=${BUILDPLATFORM} kaithem-builder AS builder
+FROM --platform=${BUILDPLATFORM} kaithem-build AS builder
 
 ARG TARGETARCH
 
