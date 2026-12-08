@@ -74,9 +74,7 @@ async def test_get_web_resource_global_target():
     )
 
     assert os.path.isfile(path)
-    assert os.path.abspath(path).startswith(
-        os.path.abspath(directories.datadir)
-    )
+    assert os.path.abspath(path).startswith(os.path.abspath(directories.vardir))
 
 
 async def test_get_web_resource_derives_name_from_url():

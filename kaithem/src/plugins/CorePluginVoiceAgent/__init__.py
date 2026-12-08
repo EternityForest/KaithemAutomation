@@ -44,6 +44,7 @@ from kaithem.api import resource_types, web
 from kaithem.api.lifespan import at_shutdown
 from kaithem.api.web import dialogs, quart_app
 from kaithem.src import modules_state
+from kaithem.src import quart_app as quart_app_module
 
 logger = structlog.get_logger(__name__)
 
@@ -389,7 +390,8 @@ def list_portaudio_devices() -> list[dict[str, str]]:
 
 
 def list_portaudio_output_devices() -> list[dict[str, str]]:
-    """PortAudio output devices as ``[{"index", "name", "default_samplerate"}]``.
+    """PortAudio output devices as
+    ``[{"index", "name", "default_samplerate"}]``.
 
     ``name`` is the stable identifier stored in the settings and resolved
     at playback time, so the settings survive device renumbering.
@@ -465,7 +467,7 @@ def _ensure_silero_model() -> str:
         try:
             # Run the async download via run_coroutine_threadsafe on the
             # server's event loop so we can call this from a thread.
-            loop = getattr(quart_app, "main_web_loop", None)
+            loop = getattr(quart_app_module, "main_web_loop", None)
             if loop is None or not loop.is_running():
                 raise RuntimeError(
                     "Server event loop not available; cannot download VAD model"
@@ -610,29 +612,32 @@ class CactusSTTVAD:
             callback=callback,
         ):
             while self._running:
-                # Wait for VAD to report a finished speech segment
-                event = self._vad.front
-                if event.is_final:
-                    # Concatenate all buffered samples into one utterance
-                    with pending_lock:
-                        utterance_samples = (
-                            np.concatenate(pending)
-                            if pending
-                            else np.array([], dtype=np.float32)
-                        )
-                        pending.clear()
-                    if len(utterance_samples) > 0:
-                        try:
-                            result = cactus.transcribe(
-                                utterance_samples,
-                                keywords=self._config.recognition_keywords(),
-                            )
-                            text = str(result.get("text") or "").strip()
-                            if text:
-                                self._on_utterance(text)
-                        except Exception:
-                            logger.exception("Utterance transcription failed")
-                    self._vad.pop()
+                # VAD only queues complete utterances; wait for one.
+                if self._vad.empty():
+                    time.sleep(0.02)
+                    continue
+                segment = self._vad.front
+                # ``segment.samples`` is the entire detected utterance.  The
+                # ``pending`` buffer is only for window alignment, not content.
+                utterance_samples = np.asarray(
+                    segment.samples, dtype=np.float32
+                )
+                self._vad.pop()
+                if len(utterance_samples) == 0:
+                    continue
+                try:
+                    result = cactus.transcribe(
+                        utterance_samples,
+                        keywords=self._config.recognition_keywords(),
+                    )
+                    text = str(result.get("text") or "").strip()
+                    if text:
+                        self._on_utterance(text)
+                except Exception:
+                    logger.exception("Utterance transcription failed")
+
+            # Drain any segment the VAD was holding when we stopped.
+            self._vad.flush()
 
     def _resolve_device(self) -> int | None:
         """The configured PortAudio input device index, or the default."""
@@ -904,7 +909,8 @@ class VoiceAgentRuntime(resource_types.ResourceTypeRuntimeObject):
                     on_error=self._on_error,
                 )
             else:
-                # Default: VAD-based accumulation via sherpa-onnx + cactus.transcribe()
+                # Default: VAD accumulation via sherpa-onnx +
+                # cactus.transcribe()
                 self._stt = CactusSTTVAD(
                     config=self.config,
                     on_utterance=self._on_utterance,
@@ -1148,45 +1154,43 @@ VOICE_AGENT_DEFAULT: dict[str, Any] = {
 def _data_from_kwargs(
     existing: dict[str, Any], kwargs: dict[str, Any]
 ) -> dict[str, Any]:
-    """Build a resource ``data`` dict from submitted form values."""
+    """Build a resource ``data`` dict from submitted form values.
+
+    A field that the form submitted wins even when it is empty, so the
+    edit dialog can clear a value.  Only fields the form did not send fall
+    back to the existing data.
+    """
     raw = dict(existing)
-    raw["title"] = str(
-        kwargs.get("title") or kwargs.get("name") or raw.get("title") or ""
-    ).strip()
-    raw["device_name"] = str(
-        kwargs.get("device_name") or raw.get("device_name") or ""
-    ).strip()
-    raw["backend"] = _coerce_backend(
-        kwargs.get("backend") or raw.get("backend")
-    )
-    raw["wake_phrase"] = str(
-        kwargs.get("wake_phrase") or raw.get("wake_phrase") or ""
-    ).strip()
+
+    def submitted(key: str) -> Any:
+        if key in kwargs:
+            return kwargs.get(key)
+        return raw.get(key)
+
+    title = submitted("title")
+    if not title:
+        # On create the display name defaults to the resource name.
+        title = kwargs.get("name")
+    raw["title"] = str(title or "").strip()
+    raw["device_name"] = str(submitted("device_name") or "").strip()
+    raw["backend"] = _coerce_backend(submitted("backend"))
+    raw["wake_phrase"] = str(submitted("wake_phrase") or "").strip()
     raw["wake_timeout"] = _coerce_float(
-        kwargs.get("wake_timeout", raw.get("wake_timeout")),
+        submitted("wake_timeout"),
         MIN_WAKE_TIMEOUT,
         MAX_WAKE_TIMEOUT,
         DEFAULT_WAKE_TIMEOUT,
     )
-    raw["agent_id"] = str(
-        kwargs.get("agent_id") or raw.get("agent_id") or ""
-    ).strip()
+    raw["agent_id"] = str(submitted("agent_id") or "").strip()
     raw["output_tokens"] = _coerce_int(
-        kwargs.get("output_tokens", raw.get("output_tokens")),
+        submitted("output_tokens"),
         MIN_OUTPUT_TOKENS,
         MAX_OUTPUT_TOKENS,
         DEFAULT_OUTPUT_TOKENS,
     )
-    raw["tts_model"] = str(
-        kwargs.get("tts_model") or raw.get("tts_model") or ""
-    ).strip()
-    raw["tts_device"] = str(
-        kwargs.get("tts_device") or raw.get("tts_device") or ""
-    ).strip()
-    if "keywords" in kwargs:
-        raw["keywords"] = _parse_keywords(kwargs["keywords"])
-    else:
-        raw["keywords"] = _parse_keywords(raw.get("keywords"))
+    raw["tts_model"] = str(submitted("tts_model") or "").strip()
+    raw["tts_device"] = str(submitted("tts_device") or "").strip()
+    raw["keywords"] = _parse_keywords(submitted("keywords"))
     return raw
 
 

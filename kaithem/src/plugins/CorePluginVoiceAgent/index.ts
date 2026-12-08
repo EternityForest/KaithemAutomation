@@ -512,14 +512,19 @@ export class VoiceAgent extends LitElement {
           <select
             id="va-backend"
             class="w-full"
-            .value="${this.form.backend}"
             @change="${(e: Event) =>
               this.editForm({
                 backend: (e.target as HTMLSelectElement).value,
               })}"
           >
             ${(this.meta?.backends ?? ["cactus-vad"]).map(
-              (backend) => html`<option value="${backend}">${backend}</option>`,
+              (backend) =>
+                html`<option
+                  value="${backend}"
+                  ?selected="${backend === this.form.backend}"
+                >
+                  ${backend}
+                </option>`,
             )}
           </select>
         </div>
@@ -688,6 +693,8 @@ export class VoiceAgent extends LitElement {
 
   private renderSpeech(): TemplateResult {
     const models: TtsModel[] = this.meta?.tts_models ?? [];
+    const current = this.form.tts_model;
+    const known = models.some((model) => model.name === current);
     return html`
       <section class="card va-section">
         <h2>Speech output</h2>
@@ -700,16 +707,21 @@ export class VoiceAgent extends LitElement {
           <select
             id="va-tts-model"
             class="w-full"
-            .value="${this.form.tts_model}"
             @change="${(e: Event) =>
               this.editForm({
                 tts_model: (e.target as HTMLSelectElement).value,
               })}"
           >
-            <option value="">None</option>
+            <option value="" ?selected="${!current}">None</option>
+            ${current && !known
+              ? html`<option value="${current}" selected>${current}</option>`
+              : nothing}
             ${models.map((model) => {
               const size = model.size > 0 ? ` ${model.size}MB` : "";
-              return html`<option value="${model.name}">
+              return html`<option
+                value="${model.name}"
+                ?selected="${model.name === current}"
+              >
                 ${model.name}${size}
               </option>`;
             })}

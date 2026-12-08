@@ -36,6 +36,17 @@ RUN --mount=type=cache,id=apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=
     --mount=type=cache,id=apt-lists-${TARGETARCH},target=/var/lib/apt/lists,sharing=locked \
     apt-get update && bash /workspace/debian_runtime_dependencies.sh
 
+# Not exactly ideal to have these python wheel compiling deps
+# in the final docker, but I think
+# it is acceptable for now
+COPY ./KaithemAutomation/kaithem/data/debian_setup_dependencies.sh \
+    /workspace/debian_setup_dependencies.sh
+
+RUN --mount=type=cache,id=apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=apt-lists-${TARGETARCH},target=/var/lib/apt/lists,sharing=locked \
+    apt-get update && bash /workspace/debian_setup_dependencies.sh
+
+
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 ENV UV_TOOL_DIR=/opt/uv-tools
 ENV UV_TOOL_BIN_DIR=/usr/local/bin

@@ -276,10 +276,10 @@ dev-build-embedded-lab-docker:
 	@echo "Building docker cross platform images for Kaithem ${KAITHEM_VERSION}"
 	@cd ./docker
 	@mkdir -p ${DOCKER_BUILD_DIR}
-	@BUILDX_BUILDER=kaithem-multiarch-builder docker buildx bake -f docker-compose.yaml -f docker-bake.hcl --progress=plain
+	@BUILDX_BUILDER=kaithem-multiarch-builder docker buildx bake -f docker-compose.yaml -f docker-bake.hcl --progress=plain embedded-lab-rust
 
 	@echo "Pushing images to local registry on port 5000"
-	@skopeo copy --multi-arch all oci-archive:${DOCKER_BUILD_DIR}/kaithem-embedded-lab-${KAITHEM_VERSION}.tar docker://localhost:5000/cooperskeep/kaithem-embedded-lab:${KAITHEM_VERSION} --dest-tls-verify=false
+	@skopeo copy --multi-arch all oci-archive:${DOCKER_BUILD_DIR}/kaithem-embedded-lab-${KAITHEM_VERSION}.tar docker://localhost:5000/cooperskeep/kaithem-embedded-lab:${KAITHEM_VERSION} --dest-tls-verify=false --dest-compress-format zstd:chunked
 # Pull those images locally
 	@docker pull localhost:5000/cooperskeep/kaithem-embedded-lab:${KAITHEM_VERSION}
 
@@ -292,9 +292,9 @@ dev-build-docker-production:
 	@BUILDX_BUILDER=kaithem-multiarch-builder docker buildx bake -f docker-compose.yaml -f docker-bake.hcl --progress=plain
 
 	@echo "Pushing images to local registry on port 5000"
-	@skopeo copy --multi-arch all oci-archive:${DOCKER_BUILD_DIR}/kaithem-${KAITHEM_VERSION}.tar docker://localhost:5000/cooperskeep/kaithem:${KAITHEM_VERSION} --dest-tls-verify=false
-	@skopeo copy --multi-arch all oci-archive:${DOCKER_BUILD_DIR}/kaithem-kiosk-${KAITHEM_VERSION}.tar docker://localhost:5000/cooperskeep/kaithem-kiosk:${KAITHEM_VERSION} --dest-tls-verify=false
-	@skopeo copy --multi-arch all oci-archive:${DOCKER_BUILD_DIR}/kaithem-dev-${KAITHEM_VERSION}.tar docker://localhost:5000/cooperskeep/kaithem-dev:${KAITHEM_VERSION} --dest-tls-verify=false
+	@skopeo copy --multi-arch all oci-archive:${DOCKER_BUILD_DIR}/kaithem-${KAITHEM_VERSION}.tar docker://localhost:5000/cooperskeep/kaithem:${KAITHEM_VERSION} --dest-tls-verify=false --dest-compress-format zstd:chunked
+	@skopeo copy --multi-arch all oci-archive:${DOCKER_BUILD_DIR}/kaithem-kiosk-${KAITHEM_VERSION}.tar docker://localhost:5000/cooperskeep/kaithem-kiosk:${KAITHEM_VERSION} --dest-tls-verify=false --dest-compress-format zstd:chunked
+	@skopeo copy --multi-arch all oci-archive:${DOCKER_BUILD_DIR}/kaithem-dev-${KAITHEM_VERSION}.tar docker://localhost:5000/cooperskeep/kaithem-dev:${KAITHEM_VERSION} --dest-tls-verify=false --dest-compress-format zstd:chunked
 # Pull those images locally
 	@docker pull localhost:5000/cooperskeep/kaithem:${KAITHEM_VERSION}
 	@docker pull localhost:5000/cooperskeep/kaithem-kiosk:${KAITHEM_VERSION}
@@ -305,7 +305,7 @@ dev-docker-upload-main-project:
 	@echo "Uploading image to Docker Hub for Kaithem ${KAITHEM_VERSION}"
 	@confirm-env --provider kaithem-dockerhub-upload --title "Kaithem -> Docker Hub" \
 	bash -c 'echo $$DOCKER_PASSWORD | skopeo login -u $$DOCKER_USERNAME --password-stdin docker.io'
-	@skopeo copy --multi-arch all oci-archive:docker-build/kaithem-${KAITHEM_VERSION}.tar docker://docker.io/cooperskeep/kaithem:${KAITHEM_VERSION}
+	@skopeo copy --multi-arch all oci-archive:docker-build/kaithem-${KAITHEM_VERSION}.tar docker://docker.io/cooperskeep/kaithem:${KAITHEM_VERSION} --dest-compress-format zstd:chunked
 	@echo "Upload complete"
 	@skopeo logout docker.io
 

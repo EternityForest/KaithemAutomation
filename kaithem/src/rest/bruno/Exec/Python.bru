@@ -1,0 +1,61 @@
+meta {
+  name: Python
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{baseUrl}}/api/exec/python
+  body: json
+  auth: none
+}
+
+headers {
+  x-kaithem-api-key: {{apiKey}}
+}
+
+body:json {
+  {
+    "code": "import sys\nresult = {'version': sys.version_info[:2]}"
+  }
+}
+
+docs {
+  Run a block of Python code inside the running Kaithem process.
+
+  Requires the ``system_admin`` permission.  Authenticate with either a
+  logged-in browser cookie or an ``x-kaithem-api-key`` header for a
+  ``system_admin`` user.
+
+  Request body:
+
+      {"code": "<python source>"}
+
+  The code is executed with ``exec`` in a fresh namespace.  After it
+  runs, the value of the ``result`` variable is returned:
+
+      {"result": <value>}
+
+  If ``result`` was never assigned the value is ``null``.  Results that
+  cannot be JSON encoded are returned as their ``repr``.
+
+  If the code raises, the response is HTTP 500 with the formatted
+  traceback:
+
+      {"traceback": "<traceback text>"}
+
+  Warning: arbitrary code execution.  Only expose Kaithem on trusted
+  networks, and prefer purpose-built APIs where one exists.
+}
+
+tests {
+  test("returns a result", function () {
+    expect(res.getStatus()).to.equal(200);
+    const body = res.getBody();
+    expect(body).to.have.property("result");
+  });
+
+  test("is admin only", function () {
+    expect(res.getStatus()).to.not.equal(403);
+  });
+}

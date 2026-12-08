@@ -192,7 +192,10 @@ def _resolve_target(
         safe_global = _validate_relative_name(global_name)
     else:
         safe_global = safe_name
-    targets.append(os.path.join(directories.datadir, safe_global))
+
+    targets.append(
+        os.path.join(directories.vardir, ".cache", ".webresources", safe_global)
+    )
 
     if absolute_path:
         targets.append(os.path.abspath(absolute_path))

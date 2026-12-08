@@ -12,4 +12,7 @@ its parameters and assertions, in the Bruno collection under
 ``rest/bruno``.
 """
 
-from . import theming  # noqa: F401
+from . import (
+    exec_api,  # noqa: F401
+    theming,  # noqa: F401
+)

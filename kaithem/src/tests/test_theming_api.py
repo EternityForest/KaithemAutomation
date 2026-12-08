@@ -51,7 +51,7 @@ async def test_style_css_rejects_unsafe_theme():
 
 async def test_install_css_sets_main_font():
     client = await make_client()
-    response = await client.get("/api/theming/install.css")
+    response = await client.get("/api/theming/dynamic.css")
 
     assert response.status_code == 200
     assert response.mimetype == "text/css"
