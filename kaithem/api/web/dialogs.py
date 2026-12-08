@@ -241,7 +241,8 @@ class SimpleDialog:
     def file_input(
         self, name: str = "file", *, title: str | None = None, disabled=None
     ):
-        "Add a file upload input. Name it 'file' and name an input 'filename'  to auto link them."
+        """Add a file upload input. Name it 'file' and name
+        an input 'filename'  to auto link them."""
         title = title or self.name_to_title(name)
 
         if disabled is None:
@@ -267,7 +268,8 @@ class SimpleDialog:
         disabled=None,
         default="",
     ):
-        "Add a file upload input. Name it 'file' and name an input 'filename'  to auto link them."
+        """Add a file upload input.
+        Name it 'file' and name an input 'filename'  to auto link them."""
         title = title or self.name_to_title(name)
 
         if disabled is None:
@@ -277,7 +279,7 @@ class SimpleDialog:
         self.items.append(
             (
                 title,
-                f'<textarea data-editor="{language}" rows=25 class="w-full" name="{name}" {disabled}>{html.escape(default)}</textarea>',
+                f'<textarea data-editor="{language}" rows=25 class="w-full" name="{name}" {disabled}>{html.escape(default)}</textarea>',  # noqa: E501
             )
         )
 
@@ -347,7 +349,10 @@ class SimpleDialog:
         )
 
     def json_editor(
-        self, name: str, schema: dict[str, Any], default: dict[str, Any] = {}
+        self,
+        name: str,
+        schema: dict[str, Any],
+        default: dict[str, Any] | list[Any] = {},
     ):
         schema = copy.deepcopy(schema)
         dl = _suggestionize(schema)
@@ -391,7 +396,8 @@ class SimpleDialog:
         target: str,
         hidden_inputs: dict[str, str | int | float] | None = None,
     ):
-        "The form will target the given URL and have all the keys and values in hidden inputs"
+        """The form will target the given URL and have all the keys
+        and values in hidden inputs"""
         return pages.render_jinja_template(
             "dialogs/generic.j2.html",
             items=self.items,
