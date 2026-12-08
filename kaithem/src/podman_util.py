@@ -73,7 +73,8 @@ os.chmod("/dev/shm/kaithem-libpod-run", 0o700)
 
 CONTAINER_CONF_CONTENT = """
 [engine]
-tmpdir = "/dev/shm/kaithem-libpod-run
+tmpdir = "/dev/shm/kaithem-libpod-run"
+image_copy_tmp_dir = "{image_copy_tmp_dir}"
 
 """
 
@@ -114,7 +115,15 @@ def _write_storage_conf(storage_path: str) -> None:
     ensure_content(
         _STORAGE_CONF, STORAGE_CONF_CONTENT.format(storage_path=storage_path)
     )
-    ensure_content(_CONTAINERS_CONF, CONTAINER_CONF_CONTENT)
+    # ``image_copy_tmp_dir`` is where podman unpacks OCI archives on
+    # ``load``/``oci-archive:`` pull.  Its default (``/var/tmp``) may not
+    # exist (e.g. in minimal containers), so point it at our disk-backed
+    # scratch dir instead.
+    os.makedirs(IMAGE_TMP_DIR, exist_ok=True)
+    ensure_content(
+        _CONTAINERS_CONF,
+        CONTAINER_CONF_CONTENT.format(image_copy_tmp_dir=IMAGE_TMP_DIR),
+    )
 
 
 try:
@@ -139,7 +148,7 @@ env_extras = {
     ),
     "KAITHEM_PODMAN_STORAGE": os.path.join(v, "podman", "storage"),
     "CONTAINERS_STORAGE_CONF": _STORAGE_CONF,
-    "CONTAINERS_CONF": _STORAGE_CONF,
+    "CONTAINERS_CONF": _CONTAINERS_CONF,
 }
 
 

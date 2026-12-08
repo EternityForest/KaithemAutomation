@@ -1,6 +1,5 @@
 import { test, expect, chromium } from '@playwright/test';
-import { login, logout, makeModule, deleteModule } from './util';
-import { assert } from 'console';
+import { login, logout, makeModule, deleteModule,sleep } from './util';
 
 test('test', async ({ page }) => {
     test.setTimeout(2_400_000);
@@ -24,7 +23,13 @@ test('test', async ({ page }) => {
     // Add a file to folder
     await page.getByTestId('add-resource-button').click();
     await page.getByTestId('add-file').click();
+
+    // Wait for onchange to connect
+    await sleep(250);
     await page.locator('#upload').setInputFiles('badges/linux.png');
+    // Name auto sets
+    await expect(page.getByTestId('filename')).toHaveValue('linux.png');
+    
     await page.getByRole('button', { name: 'Upload' }).click();
 
     // Add a static server at /pages/test_static_server/static pointing at /public
