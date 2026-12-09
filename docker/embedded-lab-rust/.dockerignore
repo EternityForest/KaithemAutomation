@@ -1,0 +1,9 @@
+node_modules
+vendor
+.git
+*.log
+.venv
+.test_venvs
+__pycache__
+.buildx-cache
+docker-build

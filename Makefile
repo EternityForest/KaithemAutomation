@@ -13,7 +13,7 @@ COMPOSE_FILE_BASE := docker/docker-compose.yaml
 COMPOSE_FILE := $(COMPOSE_FILE_BASE)
 IN_DEV_DOCKER := docker compose -f $(COMPOSE_FILE_BASE) up -d --no-build kaithem-dev && docker compose -f $(COMPOSE_FILE_BASE) exec kaithem-dev
 IN_APP_DOCKER := docker compose -f $(COMPOSE_FILE_BASE) up -d --no-build kaithem && docker compose -f $(COMPOSE_FILE_BASE) exec kaithem
-PLAYWRIGHT := docker compose -f $(COMPOSE_FILE_BASE) run --rm playwright npx playwright
+PLAYWRIGHT := docker compose -f $(COMPOSE_FILE_BASE) run --rm --remove-orphans playwright npx playwright
 # We autoselect the user who will be running Kaithem if we install it.
 ifdef KAITHEM_USER
 KAITHEM_UID:=$(shell id -u $(KAITHEM_USER))
@@ -211,15 +211,15 @@ dev-run-all-tests:
 	@killall -w kmakefiletest
 	@sleep 10
 	@sudo bash scripts/virtual-bluetooth-teardown.sh
-	@${IN_DEV_DOCKER} uv run coverage run --append -m pytest
+	@${IN_DEV_DOCKER} uv run coverage run --append -m pytest -vs
 	@${IN_DEV_DOCKER} uv run coverage html -i
 	@open htmlcov/index.html
 	@open playwright-report/index.html
 
 	@echo "Rerunning pytest tests against 3.12 and 3.13 on local machine"
 
-	@UV_PROJECT_ENVIRONMENT=.test_venvs/.venv312  pw-jack  uv run --group dev --python 3.12 pytest
-	@UV_PROJECT_ENVIRONMENT=.test_venvs/.venv313  pw-jack uv run --group dev --python 3.13 pytest
+	@UV_PROJECT_ENVIRONMENT=.test_venvs/.venv312  pw-jack  uv run --group dev --python 3.12 pytest -vs
+	@UV_PROJECT_ENVIRONMENT=.test_venvs/.venv313  pw-jack uv run --group dev --python 3.13 pytest -vs
 
 
 	@echo "Rerunning playwright tests in a clean venv without dev dependencies"

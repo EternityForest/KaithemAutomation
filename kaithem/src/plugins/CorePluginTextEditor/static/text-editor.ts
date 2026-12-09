@@ -561,7 +561,9 @@ class TextEditorPage extends LitElement {
     options: { line?: number; silent?: boolean } = {}
   ) {
     const key = this._canonicalPath(path);
-    if (!key) return;
+    // An empty path and paths that collapse to "." or ".." name a directory,
+    // not a file; opening one would only earn a "not_a_file" from the server.
+    if (!key || key === '.' || key === '..') return;
     const existing = this.tabs.find((t) => t.path === key);
     if (existing) {
       this.activeTab = key;
@@ -1226,6 +1228,9 @@ class TextEditorPage extends LitElement {
     options: { silent?: boolean } = {}
   ) {
     const key = this._canonicalPath(path);
+    // A directory (the workspace root, or the degenerate "." / "..") is not
+    // a source file; a debugger frame can point at one.
+    if (!key || key === '.' || key === '..') return;
     // A path that resolves inside the workspace is an editable workspace
     // file, so reuse its tab instead of opening a second, read-only one.
     if (key && !key.startsWith('/')) {

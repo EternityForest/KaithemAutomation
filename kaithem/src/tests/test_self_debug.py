@@ -22,34 +22,35 @@ from .helpers import make_client
 class _StubProxy:
     """Records the calls the websocket handler makes on the real proxy."""
 
-    def __init__(self, busy: bool = False) -> None:
+    def __init__(self) -> None:
         self.armed = False
-        self.busy = busy
         self.arm_calls = 0
         self.detach_calls = 0
         self.acquire_calls = 0
         self.release_calls = 0
-        self.received: list[str] = []
+        self.received: list[tuple[str, int]] = []
         self.received_event = asyncio.Event()
+        self._gen = 0
 
-    def arm(self) -> int:
+    def arm(self, owner_gen=None) -> int:
         self.arm_calls += 1
         self.armed = True
         return 12345
 
-    def detach(self) -> None:
+    def detach_if_owner(self, gen) -> None:
         self.detach_calls += 1
         self.armed = False
 
-    def acquire_browser(self, loop, queue) -> bool:
+    def acquire_browser(self, loop, queue) -> int:
         self.acquire_calls += 1
-        return not self.busy
+        self._gen += 1
+        return self._gen
 
-    def release_browser(self) -> None:
+    def release_browser(self, gen) -> None:
         self.release_calls += 1
 
-    def from_browser(self, text: str) -> None:
-        self.received.append(text)
+    def from_browser(self, text: str, gen: int) -> None:
+        self.received.append((text, gen))
         self.received_event.set()
 
 
@@ -103,27 +104,49 @@ async def test_self_debug_socket_arms_on_connect_and_detaches(stub_proxy):
     assert stub_proxy.release_calls == 1
     assert stub_proxy.detach_calls == 1
     assert stub_proxy.received == [
-        '{"seq": 1, "type": "request", "command": "threads"}'
+        ('{"seq": 1, "type": "request", "command": "threads"}', 1)
     ]
     assert not stub_proxy.armed
 
 
-async def test_self_debug_socket_refuses_a_second_browser(monkeypatch):
-    # A second browser must be refused without arming or detaching, so it
-    # cannot tear down the session the first browser is using.
-    monkeypatch.setitem(config.config, "self_debug", True)
-    stub = _StubProxy(busy=True)
-    monkeypatch.setattr(self_debug, "get_proxy", lambda: stub)
-    monkeypatch.setattr(
-        self_debug, "disable_main_thread_tracing", lambda _loop: None
-    )
-
+async def test_self_debug_socket_can_reconnect(stub_proxy):
+    # The regression this guards against: the proxy must accept more than one
+    # connection over its lifetime, arming and detaching each time.
     client = await make_client()
-    with pytest.raises(Exception):
+    for _ in range(3):
         async with client.websocket("/text-editor-plugin/self-debug-ws") as ws:
-            await ws.receive()
+            await ws.send('{"seq": 1, "type": "request", "command": "threads"}')
+            await asyncio.wait_for(stub_proxy.received_event.wait(), 5)
+            stub_proxy.received_event.clear()
 
-    assert stub.acquire_calls == 1
-    assert stub.arm_calls == 0
-    assert stub.detach_calls == 0
-    assert stub.release_calls == 0
+    assert stub_proxy.arm_calls == 3
+    assert stub_proxy.acquire_calls == 3
+    assert stub_proxy.release_calls == 3
+    assert stub_proxy.detach_calls == 3
+    assert not stub_proxy.armed
+
+
+async def test_proxy_newer_browser_takes_over_and_stale_ops_ignored():
+    # Exercised against the real proxy (no debugpy needed): a newer browser
+    # supersedes the older one, and the older one's cleanup cannot clobber the
+    # live session.
+    proxy = self_debug.SelfDebugProxy()
+    loop = asyncio.get_running_loop()
+    q1: asyncio.Queue = asyncio.Queue()
+    q2: asyncio.Queue = asyncio.Queue()
+
+    g1 = proxy.acquire_browser(loop, q1)
+    g2 = proxy.acquire_browser(loop, q2)
+    assert g2 > g1
+
+    # The older browser is told to close; the newer one is not.
+    await asyncio.sleep(0)
+    assert q1.get_nowait() is None
+    assert q2.empty()
+
+    # A stale session's release must not clear the live browser.
+    proxy.release_browser(g1)
+    assert proxy._browser_queue is q2
+    # The live session's release does clear it.
+    proxy.release_browser(g2)
+    assert proxy._browser_queue is None

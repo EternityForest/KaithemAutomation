@@ -37,8 +37,11 @@ Lifecycle
 The pydevd link is not permanent.  ``detach`` ends the session (resuming
 any suspended threads, disposing pydevd and restoring tracing) so a later
 ``arm`` can start a fresh one, and the websocket handler detaches when the
-browser disconnects.  ``arm`` is idempotent while armed and retryable after
-a failure, so a reload or a second visit just works.
+browser disconnects.  A newer browser takes over from an older one (a
+reload or a second tab just works): because pydevd cannot be re-initialized
+on a live link, taking over tears the old link down and starts a new one.
+``arm`` is retryable after a failure, so a failed attach does not wedge the
+tool.
 
 We connect with ``wait_for_ready_to_run=False`` on purpose.  The default
 (``True``) blocks inside pydevd's global settrace lock until the client
@@ -153,13 +156,18 @@ class SelfDebugProxy:
 
     A single instance lives for the whole process (see ``get_proxy``) and
     holds at most one pydevd link at a time; ``detach`` tears that link down
-    so a later ``arm`` can start a new one.  At most one browser is bridged
-    at a time; a second connection is refused by the route.
+    so a later ``arm`` can start a new one.  One browser is bridged at a
+    time, but a newer browser supersedes an older one (a reload or a second
+    tab takes over) instead of being refused.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._send_lock = threading.Lock()
+        #: Serialises the slow pydevd settrace/stoptrace handshakes so a
+        #: detach of an old link can never run concurrently with the arm of a
+        #: new one (which would tear down the link the new browser is using).
+        self._lifecycle_lock = threading.Lock()
         self._listener: socket.socket | None = None
         self._sock: socket.socket | None = None
         self._file = None
@@ -168,6 +176,14 @@ class SelfDebugProxy:
         self._arming = False
         self._reader: threading.Thread | None = None
         self._connect_error: BaseException | None = None
+        #: Incremented for every pydevd link we create or tear down.  A read
+        #: loop captures the value it was started with and ignores anything
+        #: once it no longer matches, so a stale reader from a previous link
+        #: can never mutate (or disconnect) the current one.
+        self._link_gen = 0
+        #: Which browser generation owns the current link, or ``None`` when the
+        #: link was armed as a preflight (see the route) and not yet adopted.
+        self._link_owner_gen: int | None = None
         #: Set while arm() waits for the pydevdSystemInfo response.
         self._verify_event = threading.Event()
         self._verify_pid: int | None = None
@@ -180,10 +196,13 @@ class SelfDebugProxy:
         #: Attach state, reset for each browser session.
         self._attached = False
         self._buffered: list[dict[str, Any]] = []
-        #: Browser bridge (one client at a time).
+        #: Browser bridge.  A newer browser supersedes an older one (see
+        #: ``acquire_browser``); these always refer to the current browser.
         self._browser_loop: asyncio.AbstractEventLoop | None = None
         self._browser_queue: asyncio.Queue[str | None] | None = None
-        self._browser_busy = False
+        #: Incremented for every browser that connects; used to tell a live
+        #: session from one that has been superseded.
+        self._browser_gen = 0
 
     # -- arming --
 
@@ -196,33 +215,62 @@ class SelfDebugProxy:
     def port(self) -> int | None:
         return self._port
 
-    def arm(self) -> int:
+    def arm(self, owner_gen: int | None = None) -> int:
         """Start the debugger and return the proxy's listening port.
 
-        Blocking; call it off the event loop.  Idempotent while armed, and
-        retryable after a failure or a ``detach``.  Binds and verifies an
-        exclusive loopback listener *before* telling pydevd to connect, so we
-        never point the debugger at a port we do not own.
-        """
-        with self._lock:
-            if self._sock is not None:
-                return self._port  # type: ignore[return-value]
-            if self._arming:
-                raise RuntimeError("self-debug is already being armed")
-            self._arming = True
-            self._connect_error = None
-        try:
-            return self._arm_impl()
-        except BaseException:
-            # Never leave a half-open link or a stuck pydevd behind: a later
-            # arm() must be able to try again.
-            self.detach()
-            raise
-        finally:
-            with self._lock:
-                self._arming = False
+        Blocking; call it off the event loop.  ``owner_gen`` is the browser
+        generation that will use this link (see ``acquire_browser``).
 
-    def _arm_impl(self) -> int:
+        * A preflight arm (``owner_gen`` is ``None``) only starts a link if
+          none exists; it never disturbs one a browser already owns.
+        * If a link already exists and is owned by ``owner_gen`` (or was armed
+          as a preflight and not yet adopted), it is reused/adopted.
+        * If it is owned by a *different* browser generation, it is torn down
+          and a fresh one is created: pydevd cannot be re-initialized on a
+          live link, so a new browser always needs a fresh link.
+
+        Binds and verifies an exclusive loopback listener *before* telling
+        pydevd to connect, so we never point the debugger at a port we do not
+        own.
+        """
+        with self._lifecycle_lock:
+            with self._lock:
+                if owner_gen is not None and owner_gen != self._browser_gen:
+                    # This browser has already been superseded by a newer one;
+                    # never let its (racing) arm steal the link back.
+                    return self._port  # type: ignore[return-value]
+                if self._sock is not None:
+                    owner = self._link_owner_gen
+                    if owner_gen is None:
+                        # Preflight (route) arm: never disturb a link a browser
+                        # already owns; its own websocket connection handles
+                        # any takeover.
+                        return self._port  # type: ignore[return-value]
+                    if owner is None or owner == owner_gen:
+                        # Preflight link being adopted by its first browser, or
+                        # the same browser asking again: reuse it.
+                        self._link_owner_gen = owner_gen
+                        return self._port  # type: ignore[return-value]
+                if self._arming:
+                    raise RuntimeError("self-debug is already being armed")
+                self._arming = True
+                self._connect_error = None
+            try:
+                if self._sock is not None:
+                    # A superseded browser still owns this link; end it before
+                    # starting a fresh one for the new browser.
+                    self._detach_locked(None)
+                return self._arm_impl(owner_gen)
+            except BaseException:
+                # Never leave a half-open link or a stuck pydevd behind: a
+                # later arm() must be able to try again.
+                self._detach_locked(None)
+                raise
+            finally:
+                with self._lock:
+                    self._arming = False
+
+    def _arm_impl(self, owner_gen: int | None) -> int:
         try:
             _load_pydevd()
         except ImportError as e:
@@ -276,11 +324,18 @@ class SelfDebugProxy:
         conn.settimeout(None)
 
         with self._lock:
+            self._link_gen += 1
+            link_gen = self._link_gen
             self._sock = conn
             self._file = conn.makefile("rb")
+            self._link_owner_gen = owner_gen
+            f = self._file
 
         self._reader = threading.Thread(
-            target=self._read_loop, name="self-debug-read", daemon=True
+            target=self._read_loop,
+            args=(link_gen, conn, f),
+            name="self-debug-read",
+            daemon=True,
         )
         self._reader.start()
 
@@ -368,19 +423,24 @@ class SelfDebugProxy:
     # -- pydevd side --
 
     def _write(self, obj: Any) -> None:
-        sock = self._sock
+        with self._lock:
+            sock = self._sock
+            gen = self._link_gen
         if sock is None:
             return
         try:
             with self._send_lock:
                 _write_dap_message(sock, obj)
         except OSError:
-            self._on_disconnected()
+            self._on_link_closed(gen)
 
-    def _read_loop(self) -> None:
-        f = self._file
-        if f is None:
-            return
+    def _read_loop(self, gen: int, sock: socket.socket, f) -> None:
+        """Forward pydevd messages to the browser until the link ends.
+
+        ``gen`` is the link generation this reader was started for; once it no
+        longer matches the current link the reader exits without touching any
+        state, so a stale reader can never disconnect or corrupt a newer link.
+        """
         while True:
             try:
                 body = _read_dap_message(f)
@@ -399,6 +459,9 @@ class SelfDebugProxy:
                 )
                 self._verify_event.set()
                 continue
+            # Internal responses (threads, disconnect ack) are keyed by a
+            # strictly increasing seq and are cleared on detach, so a stale
+            # reader only ever finds handlers it is still entitled to run.
             with self._lock:
                 handler = self._internal_handlers.pop(
                     msg.get("request_seq"), None
@@ -409,13 +472,21 @@ class SelfDebugProxy:
                 except Exception:
                     logger.exception("self-debug internal response handler")
                 continue
+            # A stale reader must not forward anything to the current browser.
+            with self._lock:
+                if gen != self._link_gen:
+                    break
             self._to_browser(json.dumps(msg))
-        self._on_disconnected()
+        self._on_link_closed(gen)
 
-    def _on_disconnected(self) -> None:
+    def _on_link_closed(self, gen: int) -> None:
+        """Handle the end of link ``gen``; ignore it if it is not current."""
         with self._lock:
+            if gen != self._link_gen:
+                return
             self._sock = None
             self._file = None
+            self._link_owner_gen = None
             self._internal_handlers.clear()
         # Wake arm() if it is still waiting, and tell the browser to close.
         self._verify_event.set()
@@ -437,28 +508,45 @@ class SelfDebugProxy:
         self,
         loop: asyncio.AbstractEventLoop,
         queue: asyncio.Queue[str | None],
-    ) -> bool:
-        """Claim the single browser slot, or return False if taken."""
+    ) -> int:
+        """Take over the browser bridge and return this session's generation.
+
+        A newer browser supersedes any older one rather than being refused:
+        a reload, a second tab, or a stale socket the server has not noticed
+        closing would otherwise lock out the tool forever.  The previous
+        browser is told to close by pushing ``None`` onto its queue.
+        """
         with self._lock:
-            if self._browser_busy:
-                return False
-            self._browser_busy = True
+            self._browser_gen += 1
+            gen = self._browser_gen
+            old_loop = self._browser_loop
+            old_queue = self._browser_queue
             self._browser_loop = loop
             self._browser_queue = queue
             self._attached = False
             self._buffered = []
-            return True
+        if old_loop is not None and old_queue is not None:
+            try:
+                old_loop.call_soon_threadsafe(old_queue.put_nowait, None)
+            except Exception:
+                pass
+        return gen
 
-    def release_browser(self) -> None:
+    def release_browser(self, gen: int) -> None:
+        """Release the browser slot, but only if ``gen`` is still current."""
         with self._lock:
-            self._browser_busy = False
+            if gen != self._browser_gen:
+                return
             self._browser_loop = None
             self._browser_queue = None
             self._attached = False
             self._buffered = []
 
-    def from_browser(self, text: str) -> None:
+    def from_browser(self, text: str, gen: int) -> None:
         """Filter and forward one raw DAP message from the browser."""
+        with self._lock:
+            if gen != self._browser_gen:
+                return
         try:
             msg = json.loads(text)
         except ValueError:
@@ -557,12 +645,43 @@ class SelfDebugProxy:
         Resumes any suspended threads (via a DAP ``disconnect``), then
         disposes pydevd and restores tracing, which clears the global
         debugger.  Safe to call when not armed, and blocking, so call it off
-        the event loop.
+        the event loop.  This unconditionally tears the link down, whatever
+        browser owns it.
+        """
+        with self._lifecycle_lock:
+            self._detach_locked(None)
+
+    def detach_if_owner(self, gen: int) -> None:
+        """Detach only if browser generation ``gen`` still owns the link.
+
+        The websocket handler calls this on disconnect; a newer browser that
+        has since taken over must not have its link torn down by the old
+        session's cleanup.
+        """
+        with self._lifecycle_lock:
+            self._detach_locked(gen)
+
+    def _detach_locked(self, only_if_browser_gen: int | None) -> None:
+        """Tear down the pydevd link.  Caller must hold ``_lifecycle_lock``.
+
+        ``only_if_browser_gen`` is ``None`` to tear down unconditionally, or
+        a browser generation that must still own the link for the teardown to
+        proceed.
         """
         with self._lock:
+            if (
+                only_if_browser_gen is not None
+                and self._link_owner_gen != only_if_browser_gen
+            ):
+                return
             sock = self._sock
+            file = self._file
             self._sock = None
             self._file = None
+            self._link_owner_gen = None
+            # Invalidate the current link so its reader thread exits without
+            # touching anything, and so a new arm() starts a fresh generation.
+            self._link_gen += 1
             self._internal_handlers.clear()
             self._attached = False
             self._buffered = []
@@ -594,8 +713,19 @@ class SelfDebugProxy:
             # pydevd resumes any suspended threads before it acknowledges, so
             # wait for that; fall back to the timeout if it never arrives.
             ack.wait(_DISCONNECT_WAIT_S)
+            # shutdown() unblocks the reader thread, which may be parked in a
+            # blocking recv on the makefile() dup; close() alone would not.
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             try:
                 sock.close()
+            except Exception:
+                pass
+        if file is not None:
+            try:
+                file.close()
             except Exception:
                 pass
 
@@ -609,11 +739,22 @@ class SelfDebugProxy:
         self._close_listener()
         with self._lock:
             sock = self._sock
+            file = self._file
             self._sock = None
             self._file = None
+            self._link_gen += 1
         if sock is not None:
             try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
                 sock.close()
+            except Exception:
+                pass
+        if file is not None:
+            try:
+                file.close()
             except Exception:
                 pass
 

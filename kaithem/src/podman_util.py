@@ -44,6 +44,16 @@ CLEANUP_MAX_AGE = 60 * 60 * 24 * 365
 # Anything older than this is considered stale by ``prune``.  One week.
 PRUNE_MAX_AGE = "168h"
 
+# Every podman subprocess is launched from this directory.  Rootless podman
+# re-execs itself: it saves the inherited cwd, unshares the user and mount
+# namespaces, then ``chdir``s back to that path.  If Kaithem's cwd is not
+# reachable in the new mount namespace (for example a host path that is
+# masked or not yet mounted there), podman aborts with ``cannot chdir to
+# <path>: No such file or directory``.  Launching from ``/``, which is always
+# reachable, avoids that.  Podman's own paths are all absolute, so the cwd
+# does not otherwise matter.
+PODMAN_CWD = "/"
+
 if os.environ.get("KAITHEM_IS_TESTING") == "y":
     v = os.path.join(
         os.path.dirname(os.path.abspath(__file__)),
@@ -191,12 +201,24 @@ def _podman(*args: str) -> list[str]:
     return [podman, *args]
 
 
+def _podman_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    """Environment for a podman subprocess, pinned to an accessible cwd."""
+    return {
+        **os.environ,
+        **env_extras,
+        **(env or {}),
+        # Keep PWD consistent with the ``cwd`` we pass to Popen.
+        "PWD": PODMAN_CWD,
+    }
+
+
 def _podman_run(
     *args: str, env: dict[str, str] | None = None, **kwargs: Any
 ) -> subprocess.Popen[bytes]:
     return subprocess.Popen[bytes](
         _podman(*args),
-        env={**os.environ, **env_extras, **(env or {})},
+        env=_podman_env(env),
+        cwd=PODMAN_CWD,
         stdout=subprocess.PIPE,
         stdin=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -482,7 +504,8 @@ def run_container(
     try:
         p = subprocess.Popen(
             cmd,
-            env={**os.environ, **env_extras},
+            env=_podman_env(),
+            cwd=PODMAN_CWD,
             stdin=stdin,
             stdout=stdout,
             stderr=stderr,
@@ -592,7 +615,8 @@ def exec_container(
     cmd += [_container_name(name), *args]
     return subprocess.Popen(
         cmd,
-        env={**os.environ, **env_extras},
+        env=_podman_env(),
+        cwd=PODMAN_CWD,
         stdin=stdin,
         stdout=stdout,
         stderr=stderr,
@@ -606,7 +630,8 @@ def container_logs(name: str, follow: bool = False) -> subprocess.Popen[bytes]:
         cmd.append("--follow")
     return subprocess.Popen(
         cmd,
-        env={**os.environ, **env_extras},
+        env=_podman_env(),
+        cwd=PODMAN_CWD,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,

@@ -758,10 +758,12 @@ async def text_editor_self_debug():
 async def text_editor_self_debug_ws():
     """Bridge the browser debugger to Kaithem's own debugpy session.
 
-    Only one browser may be attached at a time.  Before bridging we turn
+    A newer browser takes over from an older one rather than being refused,
+    so a reload or a second tab always works.  Before bridging we turn
     tracing off on the main thread, so a breakpoint can never stop the
     event loop and wedge the whole server.  When the browser disconnects we
-    detach, ending the pydevd session so a later visit can attach again.
+    detach (if it still owns the link), ending the pydevd session so a later
+    visit can attach again.
     """
     require("system_admin")
 
@@ -778,21 +780,21 @@ async def text_editor_self_debug_ws():
 
     proxy = self_debug.get_proxy()
     out_queue: asyncio.Queue[str | None] = asyncio.Queue()
-    # Claim the single browser slot before arming, so no other session can
-    # arm or detach the link while we are bridging it.
-    if not proxy.acquire_browser(loop, out_queue):
-        await ws.close(4009, "self_debug_busy")
-        return
+    # Take over the browser bridge; a newer connection supersedes any older
+    # one (a reload, a second tab, or a stale socket), which is told to close
+    # via a ``None`` on its queue.
+    gen = proxy.acquire_browser(loop, out_queue)
 
     try:
-        if not proxy.armed:
-            # A page reload reconnects without going through the arm route.
-            try:
-                await asyncio.to_thread(proxy.arm)
-            except Exception:
-                logger.exception("Failed to arm the self-debugger")
-                await ws.close(1011, "self_debug_arm_failed")
-                return
+        # Arm (or adopt) the link for this browser generation.  pydevd cannot
+        # be re-initialized on a live link, so arm() tears down a link owned
+        # by a different browser and starts a fresh one.
+        try:
+            await asyncio.to_thread(proxy.arm, gen)
+        except Exception:
+            logger.exception("Failed to arm the self-debugger")
+            await ws.close(1011, "self_debug_arm_failed")
+            return
 
         # The event loop runs on the main thread; make sure breakpoints there
         # can never suspend it.
@@ -814,19 +816,21 @@ async def text_editor_self_debug_ws():
                     break
                 if isinstance(data, bytes):
                     data = data.decode("utf-8")
-                proxy.from_browser(data)
+                proxy.from_browser(data, gen)
         except Exception:
             pass
         finally:
             pump_task.cancel()
     finally:
-        # Detach before releasing the slot, so a fast reconnect cannot race a
-        # half-torn-down link, and the next session starts clean.
+        # Detach only if this browser still owns the link (a newer one may
+        # have taken over), then release the slot if it is still ours.  Both
+        # are under the lifecycle lock, so a fast reconnect cannot race a
+        # half-torn-down link.
         try:
-            await asyncio.to_thread(proxy.detach)
+            await asyncio.to_thread(proxy.detach_if_owner, gen)
         except Exception:
             logger.exception("Failed to detach the self-debugger")
-        proxy.release_browser()
+        proxy.release_browser(gen)
 
 
 def filter_text_editor_resources(

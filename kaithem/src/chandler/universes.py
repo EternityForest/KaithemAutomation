@@ -862,34 +862,41 @@ class ArtNetSender:
             import time
             import traceback
 
-            interval = 1.1 / self.framerate
+            # While frames are arriving we stream at the configured
+            # framerate. Once nothing is changing we drop to a slower
+            # 10Hz keepalive to save bandwidth. Art-Net nodes time out
+            # and go to a safe state if no packets arrive, so we must
+            # keep sending even when idle. "onFrame" only fires on
+            # changes, so we can't rely on it for the keepalive.
+            active_interval = 1.0 / self.framerate
+            idle_interval = max(active_interval, 1.0 / 10.0)
+            interval = idle_interval
 
             while self.running:
                 try:
                     s = time.time()
+                    # Wake immediately if a frame arrives, otherwise wait
+                    # for the next tick.
                     x = self.frame.wait(interval)
-                    if not x:
-                        interval = min(60, interval * 1.3)
-                    else:
-                        interval = 1.5 / self.framerate
-                    if self.data is False:
-                        continue
                     with self.lock:
                         if self.data is None:
                             print("Stopping ArtNet Sender for " + self.addr)
                             return
-
+                        data = self.data
                         addr = self.addr
                         self.frame.clear()
+                    if data is False:
+                        time.sleep(idle_interval)
+                        continue
                     try:
-                        self.sock.sendto(self.data, (addr, self.port))
+                        self.sock.sendto(data, (addr, self.port))
                     except Exception:
                         time.sleep(5)
                         raise
-
-                    time.sleep(
-                        max(((1.0 / self.framerate) - (time.time() - s)), 0)
-                    )
+                    # A real frame means stream at full speed. A timeout
+                    # means we're idle, so use the slow keepalive rate.
+                    interval = active_interval if x else idle_interval
+                    time.sleep(max((interval - (time.time() - s)), 0))
                 except Exception:
                     core.rl_log_exc("Error in artnet universe")
                     print(traceback.format_exc())
