@@ -549,6 +549,7 @@ class Group:
 
         workers.do(self.scan_cue_providers)
 
+    @override
     def __setattr__(self, name: str, value: Any) -> None:
         object.__setattr__(self, name, value)
         if name in property_update_handlers:
@@ -684,7 +685,7 @@ class Group:
                     assert key not in ("target", "values")
                     del kp[key]  # type: ignore
                 else:
-                    kp[key] = value  # type: ignore
+                    kp[key] = value
 
     @slow_group_lock_context.object_session_entry_point
     def scan_cue_providers(self):
@@ -1891,6 +1892,7 @@ class Group:
                 c = c[0]
                 self.goto_cue(c, cause=cause)
 
+    @override
     def __repr__(self):
         try:
             return f"<Group {self.name} {id(self)}>"

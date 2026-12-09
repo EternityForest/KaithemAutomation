@@ -19,7 +19,7 @@ import uuid
 import weakref
 from collections.abc import Callable
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, override
 
 from scullery import messagebus, scheduling, snake_compat
 from typing_extensions import TypedDict
@@ -466,6 +466,7 @@ class Cue:
         # with half set up cues
         self._provider = (provider or "").strip()
 
+    @override
     def __setattr__(self, name: str, value: Any) -> None:
         if not hasattr(self, "group"):
             if name == "group":
@@ -531,6 +532,7 @@ class Cue:
                 return k
         return None
 
+    @override
     def __repr__(self):
         gr = None
         if hasattr(self, "group"):

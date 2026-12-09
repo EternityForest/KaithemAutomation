@@ -33,7 +33,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, override
 from urllib.parse import quote
 
 import quart
@@ -841,7 +841,7 @@ class VoiceAgentRuntime(resource_types.ResourceTypeRuntimeObject):
         self._listeners: set[Callable[[dict[str, Any]], None]] = set()
         self._listeners_lock = threading.Lock()
 
-        self._stt: CactusSTT | None = None
+        self._stt: CactusSTT | CactusSTTVAD | None = None
         self._agent_session: Any = None
         self._agent_queue: queue.Queue[Any] = queue.Queue()
         self._tts_engine: Any = None
@@ -1048,6 +1048,7 @@ class VoiceAgentRuntime(resource_types.ResourceTypeRuntimeObject):
             "session_active": self._router.session_active,
         }
 
+    @override
     def close(self) -> None:
         if self._closed:
             return
@@ -1203,10 +1204,11 @@ class VoiceAgentType(resource_types.ResourceType):
         )
 
     # -- lifecycle --------------------------------------------------------
-
+    @override
     def on_load(self, module, resource, data):
         VoiceAgentRuntime(module, resource, data)
 
+    @override
     def on_update(self, module, resource, data):
         runtime = _get_runtime(module, resource)
         if runtime is None:
@@ -1214,14 +1216,17 @@ class VoiceAgentType(resource_types.ResourceType):
         else:
             runtime.apply_config(data.get("data", {}))
 
+    @override
     def on_unload(self, module, resource, data):
         runtime = _get_runtime(module, resource)
         if runtime is not None:
             runtime.close()
 
+    @override
     def on_delete(self, module, resource, data):
         self.on_unload(module, resource, data)
 
+    @override
     def on_delete_module(self, module):
         with _active_agents_lock:
             keys = [key for key in _active_agents if key[0] == module]
@@ -1231,7 +1236,7 @@ class VoiceAgentType(resource_types.ResourceType):
                 runtime.close()
 
     # -- editor -----------------------------------------------------------
-
+    @override
     def blurb(self, module, resource, data):
         raw = dict(data.get("data") or {})
         parts = [
@@ -1275,6 +1280,7 @@ class VoiceAgentType(resource_types.ResourceType):
             suggestions.append((name, label))
         return suggestions
 
+    @override
     def create_page(self, module, path):
         d = dialogs.SimpleDialog("New Voice Agent")
         d.text_input("name", title="Resource Name")
@@ -1315,6 +1321,7 @@ class VoiceAgentType(resource_types.ResourceType):
         d.submit_button("Save")
         return d.render(self.get_create_target(module, path))
 
+    @override
     def edit_page(self, module, resource, data):
         raw = dict(data.get("data") or {})
         d = dialogs.SimpleDialog("Editing Voice Agent")
@@ -1378,6 +1385,7 @@ class VoiceAgentType(resource_types.ResourceType):
         d.submit_button("Save")
         return d.render(self.get_update_target(module, resource))
 
+    @override
     def on_create_request(self, module, resource, kwargs):
         return {
             "resource": {"type": RESOURCE_TYPE},
@@ -1385,6 +1393,7 @@ class VoiceAgentType(resource_types.ResourceType):
             "data": _data_from_kwargs({}, kwargs),
         }
 
+    @override
     def on_update_request(self, module, resource, data, kwargs):
         new_data = resource_types.mutable_copy_resource(data)
         new_data["data"] = _data_from_kwargs(
