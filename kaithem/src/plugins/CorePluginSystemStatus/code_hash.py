@@ -28,7 +28,10 @@ def hash_dir(dir: str, root_dir: str, hash_obj: Any | None = None):
             relpath = os.path.relpath(fullpath, root_dir)
             hash.update(relpath.encode("utf-8") + b"\n")
             with open(fullpath, "rb") as f:
-                hash.update(f.read())
+                try:
+                    hash.update(f.read())
+                except Exception as e:
+                    raise RuntimeError(f"Could not read {fullpath}: {e}")
     return hash
 
 

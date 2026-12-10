@@ -1,0 +1,35 @@
+meta {
+  name: Me
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{baseUrl}}/api/users/me
+  body: none
+  auth: none
+}
+
+headers {
+  x-kaithem-api-key: {{apiKey}}
+}
+
+docs {
+  Return the username the request authenticates as.
+
+  Public and stable.  A request with no credentials returns
+  ``{"username": "__guest__"}``.  A request carrying an
+  ``x-kaithem-api-key`` header returns the user that key belongs to, so
+  a container app can verify that Kaithem sees it as the right user.
+
+  Response:
+
+      {"username": "<username>"}
+}
+
+tests {
+  test("returns a username", function () {
+    expect(res.getStatus()).to.equal(200);
+    expect(res.getBody()).to.have.property("username");
+  });
+}

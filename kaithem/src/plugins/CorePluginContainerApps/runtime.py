@@ -90,6 +90,13 @@ RESTART_DELAY: Final = 2.0
 KEEPALIVE_ENTRYPOINT: Final = "sleep"
 KEEPALIVE_ARGS: Final = ["infinity"]
 
+#: Container apps are trusted first-party code.  Host networking lets an
+#: app reach ``KAITHEM_ADDRESS`` and other host services even though
+#: Kaithem itself only listens on the loopback interface.  The app's web
+#: interface still goes through the Unix socket proxy, not a published
+#: port.
+CONTAINER_NETWORK: Final = "host"
+
 StatusCallback = Callable[[ContainerStatus], None]
 #: Called with ``(script_name, chunk)`` for each piece of output as it
 #: arrives.  A chunk is raw terminal text, so it may hold several lines,
@@ -274,6 +281,7 @@ class ContainerSession:
             entrypoint=KEEPALIVE_ENTRYPOINT,
             detach=True,
             track=True,
+            network=CONTAINER_NETWORK,
             # Trusted first-party apps run as the host user so bind mounts
             # are owned by the invoking account, not a subordinate UID.
             keep_user=True,

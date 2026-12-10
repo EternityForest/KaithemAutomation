@@ -944,6 +944,21 @@ def test_run_container_pulls_only_when_missing(monkeypatch):
     assert "--pull=missing" in captured["cmd"]
 
 
+def test_run_container_can_join_host_network(monkeypatch):
+    """Container apps need host networking to reach KAITHEM_ADDRESS."""
+    captured: dict[str, list[str]] = {}
+
+    def fake_popen(cmd, **_kwargs):
+        captured["cmd"] = list(cmd)
+        return _FakePopen()
+
+    monkeypatch.setattr(podman_util, "_podman", lambda *a: ["podman", *a])
+    monkeypatch.setattr(podman_util.subprocess, "Popen", fake_popen)
+    podman_util.run_container("alpine", "demo", network="host")
+    index = captured["cmd"].index("--network")
+    assert captured["cmd"][index + 1] == "host"
+
+
 # -- DAP debug entry points ---------------------------------------------
 
 

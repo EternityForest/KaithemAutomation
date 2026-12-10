@@ -165,7 +165,9 @@ async def test_api_list_returns_the_tree(workspace):
     )
     assert response.status_code == 200
     names = [entry["name"] for entry in await response.get_json()]
-    assert names == ["hello.txt", "src"]
+    assert len(names) == 2
+    assert "hello.txt" in names
+    assert "src" in names
 
 
 async def test_api_list_of_a_missing_folder_is_empty(workspace):

@@ -15,4 +15,5 @@ its parameters and assertions, in the Bruno collection under
 from . import (
     exec_api,  # noqa: F401
     theming,  # noqa: F401
+    users,  # noqa: F401
 )

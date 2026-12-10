@@ -82,12 +82,15 @@ async def test_get_web_resource_derives_name_from_url():
     from kaithem.api import web_resources
     from kaithem.src import directories
 
-    path = await web_resources.get_web_resource(SERVER + "/")
+    path = await web_resources.get_web_resource(
+        SERVER + "/docs/mdtemplate/help.md"
+    )
 
     assert os.path.isfile(path)
     assert os.path.abspath(path).startswith(
-        os.path.join(os.path.abspath(directories.datadir), "web_resources")
+        os.path.join(os.path.abspath(directories.vardir), "web-resources")
     )
+    assert path.endswith("mdtemplate/help.md")
 
 
 async def test_get_web_resource_module_option_controls_location():

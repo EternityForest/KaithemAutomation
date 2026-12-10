@@ -56,6 +56,9 @@ services:
         - KAITHEM_VERSION=${KAITHEM_VERSION:?error}
 
     privileged: true
+    # Container apps run podman inside this container, and podman needs to
+    # mount the host cgroup tree to create nested containers.
+    cgroup: host
 
     cap_add:
       - SYS_NICE

@@ -49,7 +49,7 @@ import uuid
 import zipfile
 from dataclasses import dataclass
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import unquote, urlparse
 
 import httpx
@@ -139,7 +139,7 @@ def _validate_relative_name(name: str) -> str:
     return str(PurePosixPath(*parts))
 
 
-def _derive_name(url: str) -> str:
+def _derive_name_from_url(url: str) -> str:
     """Derive a stable relative path name from a URL."""
     parsed = urlparse(url)
     host = _safe_part(parsed.hostname or "unknown")
@@ -152,7 +152,7 @@ def _derive_name(url: str) -> str:
 
     path_text = parsed.path.rstrip("/")
     path = PurePosixPath(path_text)
-    parts = [_safe_part(part) for part in path.parts if part not in ("/", "")]
+    parts = [_safe_part(part) for part in path.parts if part not in ("",)]
     parts = [part for part in parts if part]
 
     if not parsed.path or parsed.path.endswith("/"):
@@ -194,7 +194,7 @@ def _resolve_target(
         safe_global = safe_name
 
     targets.append(
-        os.path.join(directories.vardir, ".cache", ".webresources", safe_global)
+        os.path.join(directories.vardir, ".cache", "web-resources", safe_global)
     )
 
     if absolute_path:
@@ -624,22 +624,15 @@ def _install_file(source: str, target: str) -> None:
             os.unlink(temporary)
 
 
-def _install_file_to_targets(
-    source: str,
-    targets: list[str],
-) -> None:
-    for target in targets:
-        _install_file(source, target)
-
-
-def _install_existing_file_to_targets(
+def _install_existing_file_to_first_target(
     source: str,
     targets: list[str],
 ) -> None:
     for target in targets:
         if os.path.abspath(target) == os.path.abspath(source):
-            continue
+            return
         _install_file(source, target)
+        return
 
 
 def _copy_tree(source: str, destination: str) -> None:
@@ -694,22 +687,15 @@ def _install_tree(source: str, target: str) -> None:
         logger.info("Previous web resource tree saved at %s", backup)
 
 
-def _install_tree_to_targets(
-    source: str,
-    targets: list[str],
-) -> None:
-    for target in targets:
-        _install_tree(source, target)
-
-
-def _install_existing_tree_to_targets(
+def _install_existing_tree_to_first_target(
     source_target: str,
     targets: list[str],
 ) -> None:
     for target in targets:
         if os.path.abspath(target) == os.path.abspath(source_target):
-            continue
+            return
         _install_tree(source_target, target)
+        return
 
 
 def _safe_archive_member(name: str) -> PurePosixPath:
@@ -766,27 +752,30 @@ def _extract_zip(archive_path: str, dest_dir: str) -> None:
     with zipfile.ZipFile(archive_path, "r") as archive:
         for info in archive.infolist():
             target, relative = _member_destination(dest_dir, info.filename)
-            external_mode = (info.external_attr >> 16) & 0xFFFF
-            if external_mode and stat.S_ISLNK(external_mode):
-                raise ValueError("Unsafe symlink in archive")
-            if external_mode and not (
-                stat.S_ISREG(external_mode) or stat.S_ISDIR(external_mode)
-            ):
-                raise ValueError("Unsafe file type in archive")
+            external_mode = (info.external_attr >> 16) & 0xFFF
+            file_type = stat.S_IFMT(external_mode)
+
+            if info.create_system == 3 and file_type:
+                if external_mode and stat.S_ISLNK(external_mode):
+                    raise ValueError("Unsafe symlink in archive")
+                if external_mode and not (
+                    stat.S_ISREG(external_mode) or stat.S_ISDIR(external_mode)
+                ):
+                    raise ValueError(
+                        f"Unsafe file type in archive on {info.filename}"
+                    )
             if info.is_dir():
                 os.makedirs(target, exist_ok=True)
                 continue
             if not relative.parts:
-                raise ValueError("Unsafe archive member path")
+                raise ValueError(f"Unsafe archive member path {info.filename}")
             mode = _regular_file_mode(external_mode or 0o644)
             with archive.open(info, "r") as source:
                 _write_archive_stream(source, target, mode)
 
 
 def _extract_tar(
-    archive_path: str,
-    dest_dir: str,
-    mode: str,
+    archive_path: str, dest_dir: str, mode: Literal["r:gz", "r:bz2"]
 ) -> None:
     with tarfile.open(
         archive_path,
@@ -796,9 +785,11 @@ def _extract_tar(
         for member in archive.getmembers():
             target, relative = _member_destination(dest_dir, member.name)
             if member.issym() or member.islnk():
-                raise ValueError("Unsafe symlink in archive")
+                raise ValueError(f"Unsafe symlink in archive on {member.name}")
             if not (member.isfile() or member.isdir()):
-                raise ValueError("Unsafe file type in archive")
+                raise ValueError(
+                    f"Unsafe file type in archive on {member.name}"
+                )
             if member.isdir():
                 os.makedirs(target, exist_ok=True)
                 os.chmod(
@@ -807,7 +798,7 @@ def _extract_tar(
                 )
                 continue
             if not relative.parts:
-                raise ValueError("Unsafe archive member path")
+                raise ValueError(f"Unsafe archive member path {member.name}")
             source = archive.extractfile(member)
             if source is None:
                 raise RuntimeError("Could not read archive member")
@@ -862,7 +853,7 @@ async def _download_file_to_targets(
     try:
         result = await _download_to_temp(web_url, staging_dir)
         await asyncio.to_thread(
-            _install_file_to_targets,
+            _install_existing_file_to_first_target,
             result.path,
             targets,
         )
@@ -907,7 +898,7 @@ async def _download_archive_to_targets(
         )
         await asyncio.to_thread(_touch_tree, tree_dir, time.time())
         await asyncio.to_thread(
-            _install_tree_to_targets,
+            _install_existing_tree_to_first_target,
             tree_dir,
             targets,
         )
@@ -1001,7 +992,13 @@ async def _get_web_file(
     for target in targets:
         if os.path.isfile(target):
             if _is_fresh(target, cache_refresh) or web_url is None:
-                return os.path.abspath(target)
+                if not target == targets[0]:
+                    await asyncio.to_thread(
+                        _install_existing_file_to_first_target,
+                        target,
+                        targets,
+                    )
+                return os.path.abspath(targets[0])
             needs_refresh = True
             break
 
@@ -1010,7 +1007,7 @@ async def _get_web_file(
         if shared:
             if _is_fresh(shared, cache_refresh) or web_url is None:
                 await asyncio.to_thread(
-                    _install_existing_file_to_targets,
+                    _install_existing_file_to_first_target,
                     shared,
                     targets,
                 )
@@ -1029,7 +1026,14 @@ async def _get_web_file(
             if not os.path.isfile(target):
                 continue
             if _is_fresh(target, cache_refresh):
-                return os.path.abspath(target)
+                if not target == targets[0]:
+                    await asyncio.to_thread(
+                        _install_existing_file_to_first_target,
+                        target,
+                        targets,
+                    )
+                return os.path.abspath(targets[0])
+
             if await _needs_full_refresh(target, web_url, cache_refresh):
                 needs_download = True
                 break
@@ -1040,7 +1044,7 @@ async def _get_web_file(
             if shared:
                 if _is_fresh(shared, cache_refresh):
                     await asyncio.to_thread(
-                        _install_existing_file_to_targets,
+                        _install_existing_file_to_first_target,
                         shared,
                         targets,
                     )
@@ -1049,17 +1053,19 @@ async def _get_web_file(
                     shared, web_url, cache_refresh
                 ):
                     await asyncio.to_thread(
-                        _install_existing_file_to_targets,
+                        _install_existing_file_to_first_target,
                         shared,
                         targets,
                     )
                     return os.path.abspath(targets[0])
 
         result = await _download_file_to_targets(web_url, targets)
-        return result
     except BaseException:
         success = False
         raise
+
+    else:
+        return result
     finally:
         _release_slot(slot, success)
 
@@ -1075,7 +1081,7 @@ async def _get_web_archive(
     if match:
         if _is_fresh(match.marker, cache_refresh) or web_url is None:
             await asyncio.to_thread(
-                _install_existing_tree_to_targets,
+                _install_existing_tree_to_first_target,
                 match.target,
                 targets,
             )
@@ -1091,7 +1097,7 @@ async def _get_web_archive(
         if shared:
             if _is_fresh(shared.marker, cache_refresh) or web_url is None:
                 await asyncio.to_thread(
-                    _install_existing_tree_to_targets,
+                    _install_existing_tree_to_first_target,
                     shared.target,
                     targets,
                 )
@@ -1118,6 +1124,12 @@ async def _get_web_archive(
             if not await _needs_full_refresh(
                 match.marker, web_url, cache_refresh
             ):
+                if not match.root == targets[0]:
+                    await asyncio.to_thread(
+                        _install_existing_tree_to_first_target,
+                        match.target,
+                        targets,
+                    )
                 return match.root
             needs_download = True
 
@@ -1126,7 +1138,7 @@ async def _get_web_archive(
             if shared:
                 if _is_fresh(shared.marker, cache_refresh):
                     await asyncio.to_thread(
-                        _install_existing_tree_to_targets,
+                        _install_existing_tree_to_first_target,
                         shared.target,
                         targets,
                     )
@@ -1139,7 +1151,7 @@ async def _get_web_archive(
                     shared.marker, web_url, cache_refresh
                 ):
                     await asyncio.to_thread(
-                        _install_existing_tree_to_targets,
+                        _install_existing_tree_to_first_target,
                         shared.target,
                         targets,
                     )
@@ -1150,10 +1162,11 @@ async def _get_web_archive(
                         return installed
 
         result = await _download_archive_to_targets(web_url, name, targets)
-        return result
     except BaseException:
         success = False
         raise
+    else:
+        return result
     finally:
         _release_slot(slot, success)
 
@@ -1185,7 +1198,7 @@ async def get_web_resource(
 
     if not name:
         if web_url:
-            name = _derive_name(web_url)
+            name = _derive_name_from_url(web_url)
         elif absolute_path:
             name = (
                 os.path.basename(os.path.normpath(absolute_path)) or "resource"

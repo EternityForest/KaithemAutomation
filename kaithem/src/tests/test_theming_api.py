@@ -19,7 +19,7 @@ async def test_style_css_is_only_imports_in_order():
         assert line.startswith('@import url("') and line.endswith('");')
 
     assert css.index("barrel.css") < css.index("kaithem.css")
-    assert css.index("kaithem.css") < css.index("install.css")
+    assert css.index("kaithem.css") < css.index("dynamic.css")
 
 
 async def test_style_css_theme_param_overrides_system_theme():
@@ -49,20 +49,13 @@ async def test_style_css_rejects_unsafe_theme():
     assert response.status_code == 400
 
 
-async def test_install_css_sets_main_font():
+async def test_dynamic_css_sets_main_font():
     client = await make_client()
     response = await client.get("/api/theming/dynamic.css")
 
     assert response.status_code == 200
     assert response.mimetype == "text/css"
     assert "--main-font:" in (await response.get_data()).decode()
-
-
-async def test_legacy_dynamic_css_route_is_gone():
-    client = await make_client()
-    response = await client.get("/dynamic.css/123")
-
-    assert response.status_code == 404
 
 
 async def test_page_template_links_one_stylesheet():

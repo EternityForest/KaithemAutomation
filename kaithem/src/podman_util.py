@@ -55,7 +55,7 @@ PRUNE_MAX_AGE = "168h"
 PODMAN_CWD = "/"
 
 if os.environ.get("KAITHEM_IS_TESTING") == "y":
-    v = os.path.join(
+    v = os.environ.get("KAITHEM_TEST_PODMAN_STORAGE") or os.path.join(
         os.path.dirname(os.path.abspath(__file__)),
         "../..",
         ".kaithem-podman-storage",
@@ -64,25 +64,43 @@ else:
     v = os.path.expandvars("$HOME/.local/share/kaithem-containers/")
 
 v = os.path.normpath(v)
+
+# Podman subprocesses run from "/" so a rootless re-exec can always chdir
+# back.  That means the small config files must live somewhere reachable
+# from "/" too.  The storage itself can stay in the repo for tests, but the
+# conf files go on tmpfs so podman can stat them after re-exec.
+if os.environ.get("KAITHEM_IS_TESTING") == "y":
+    CONF_DIR = "/dev/shm/kaithem-podman-conf"
+else:
+    CONF_DIR = os.path.join(v, "podman", "conf")
+
 # Scratch space for image archives.  Deliberately on disk (not the vardir,
 # which may be tmpfs) because exported images can be large.
 IMAGE_TMP_DIR = os.path.join(v, "tmp")
 
-# Path of the ``storage.conf`` we hand to podman.  Populated by
-# ``_write_storage_conf`` so we can keep rewriting it when the storage
-# location changes without relying on shell-style env var expansion in the
-# conf file.
-_STORAGE_CONF = os.path.join(v, "podman", "conf", "storage.conf")
-_CONTAINERS_CONF = os.path.join(v, "podman", "conf", "containers.conf")
+# Paths of the config files we hand to podman.  ``set_storage`` rewrites
+# storage.conf whenever the storage location changes without relying on
+# shell-style env var expansion in the conf file.
+_STORAGE_CONF = os.path.join(CONF_DIR, "storage.conf")
+_CONTAINERS_CONF = os.path.join(CONF_DIR, "containers.conf")
+_REGISTRIES_CONF = os.path.join(CONF_DIR, "registries.conf")
 
-os.makedirs("/dev/shm/kaithem-podman-run", exist_ok=True)
+# Podman's runtime dir.  ``/dev/shm`` works in containers where
+# ``/run/user/<uid>`` is missing; a test or host runner can point it
+# somewhere else if its ``/dev/shm`` mount confuses podman.
+PODMAN_RUNTIME_DIR = os.environ.get(
+    "KAITHEM_PODMAN_RUNTIME_DIR", "/dev/shm/kaithem-podman-run"
+)
+
+os.makedirs(PODMAN_RUNTIME_DIR, exist_ok=True)
 os.makedirs("/dev/shm/kaithem-libpod-run", exist_ok=True)
-os.chmod("/dev/shm/kaithem-podman-run", 0o700)
+os.chmod(PODMAN_RUNTIME_DIR, 0o700)
 os.chmod("/dev/shm/kaithem-libpod-run", 0o700)
 
 
 CONTAINER_CONF_CONTENT = """
 [engine]
+cgroup_manager = "cgroupfs"
 tmpdir = "/dev/shm/kaithem-libpod-run"
 image_copy_tmp_dir = "{image_copy_tmp_dir}"
 
@@ -137,13 +155,11 @@ def _write_storage_conf(storage_path: str) -> None:
 
 
 try:
-    os.makedirs(os.path.join(v, "podman", "conf"), exist_ok=True)
+    os.makedirs(CONF_DIR, exist_ok=True)
     os.makedirs(IMAGE_TMP_DIR, exist_ok=True)
 
-    if not os.path.exists(os.path.join(v, "podman", "conf", "registries.conf")):
-        with open(
-            os.path.join(v, "podman", "conf", "registries.conf"), "w"
-        ) as f:
+    if not os.path.exists(_REGISTRIES_CONF):
+        with open(_REGISTRIES_CONF, "w") as f:
             f.write("unqualified-search-registries = ['docker.io']\n")
 
     _write_storage_conf(os.path.join(v, "podman", "storage"))
@@ -153,9 +169,7 @@ except Exception:
 
 
 env_extras = {
-    "CONTAINERS_REGISTRIES_CONF": os.path.join(
-        v, "podman", "conf", "registries.conf"
-    ),
+    "CONTAINERS_REGISTRIES_CONF": _REGISTRIES_CONF,
     "KAITHEM_PODMAN_STORAGE": os.path.join(v, "podman", "storage"),
     "CONTAINERS_STORAGE_CONF": _STORAGE_CONF,
     "CONTAINERS_CONF": _CONTAINERS_CONF,
@@ -166,7 +180,7 @@ for i in env_extras:
     os.environ[i] = env_extras[i]
 
 # Not in global env, only give this to podman itself.
-env_extras["XDG_RUNTIME_DIR"] = "/dev/shm/kaithem-podman-run"
+env_extras["XDG_RUNTIME_DIR"] = PODMAN_RUNTIME_DIR
 
 
 def set_storage(path: str) -> None:
@@ -429,6 +443,7 @@ def run_container(
     args: list[str] | None = None,
     detach: bool = False,
     publish: list[tuple[int, int]] | None = None,
+    network: str | None = None,
     track: bool = False,
     remove_on_exit: bool = True,
     entrypoint: str | None = None,
@@ -438,6 +453,8 @@ def run_container(
 
     bindings: dict of host_path -> container_path
     publish: list of (host_port, container_port) pairs
+    network: podman network mode, for example ``"host"``.  When omitted
+        podman's default private network is used.
     detach: run in the background and return None
     track: remember a detached container so ``stop_container`` can stop it.
         Attached containers are always tracked.
@@ -489,6 +506,8 @@ def run_container(
         ]
     if entrypoint is not None:
         cmd += ["--entrypoint", entrypoint]
+    if network is not None:
+        cmd += ["--network", network]
     if remove_on_exit:
         cmd.append("--rm")
     for host, ctr in (bindings or {}).items():
