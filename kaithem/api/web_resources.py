@@ -167,7 +167,7 @@ def _derive_name_from_url(url: str) -> str:
         stem, extension = os.path.splitext(filename)
         filename = f"{stem}-{digest}{extension}"
 
-    return str(PurePosixPath("web_resources", host, *parts, filename))
+    return str(PurePosixPath(host, *parts, filename))
 
 
 def _resolve_target(

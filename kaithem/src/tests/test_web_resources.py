@@ -88,7 +88,7 @@ async def test_get_web_resource_derives_name_from_url():
 
     assert os.path.isfile(path)
     assert os.path.abspath(path).startswith(
-        os.path.join(os.path.abspath(directories.vardir), "web-resources")
+        os.path.join(os.path.abspath(directories.vardir), ".cache/web-resources")
     )
     assert path.endswith("mdtemplate/help.md")
 

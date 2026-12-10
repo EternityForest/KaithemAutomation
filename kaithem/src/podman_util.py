@@ -85,11 +85,11 @@ _STORAGE_CONF = os.path.join(CONF_DIR, "storage.conf")
 _CONTAINERS_CONF = os.path.join(CONF_DIR, "containers.conf")
 _REGISTRIES_CONF = os.path.join(CONF_DIR, "registries.conf")
 
-# Podman's runtime dir.  ``/dev/shm`` works in containers where
-# ``/run/user/<uid>`` is missing; a test or host runner can point it
-# somewhere else if its ``/dev/shm`` mount confuses podman.
+# Podman's runtime dir.  ``/tmp`` is available in containers where
+# ``/run/user/<uid>`` is missing, and avoids the podman resolution bug seen
+# with ``/dev/shm`` on some hosts.  A test or host runner can override it.
 PODMAN_RUNTIME_DIR = os.environ.get(
-    "KAITHEM_PODMAN_RUNTIME_DIR", "/dev/shm/kaithem-podman-run"
+    "KAITHEM_PODMAN_RUNTIME_DIR", "/tmp/kaithem-podman-run"
 )
 
 os.makedirs(PODMAN_RUNTIME_DIR, exist_ok=True)
@@ -110,7 +110,7 @@ STORAGE_CONF_CONTENT = """
 [storage]
 rootless_storage_path = "{storage_path}"
 driver = "overlay"
-runroot = "/dev/shm/kaithem-podman-run"
+runroot = "{runroot}"
 
 [storage.options.overlay]
 ignore_chown_errors = "true"
@@ -141,7 +141,10 @@ def _write_storage_conf(storage_path: str) -> None:
     this file every time the storage location changes.
     """
     ensure_content(
-        _STORAGE_CONF, STORAGE_CONF_CONTENT.format(storage_path=storage_path)
+        _STORAGE_CONF,
+        STORAGE_CONF_CONTENT.format(
+            storage_path=storage_path, runroot=PODMAN_RUNTIME_DIR
+        ),
     )
     # ``image_copy_tmp_dir`` is where podman unpacks OCI archives on
     # ``load``/``oci-archive:`` pull.  Its default (``/var/tmp``) may not
