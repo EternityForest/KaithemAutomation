@@ -45,7 +45,9 @@ old_open = open
 
 # Persistent, gitignored podman storage shared between runs so heavy
 # container tests don't refetch images every time.  Lives in the repo dir
-# (not the ephemeral var dir) so it survives across test runs.
+# (not the ephemeral var dir) so it survives across test runs.  Set
+# KAITHEM_TEST_PODMAN_STORAGE to put it somewhere the host's podman can
+# reach from its re-exec mount namespace.
 PODMAN_STORAGE_DIR = os.environ.get(
     "KAITHEM_TEST_PODMAN_STORAGE"
 ) or os.path.join(

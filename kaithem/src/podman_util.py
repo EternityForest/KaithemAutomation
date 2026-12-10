@@ -67,8 +67,9 @@ v = os.path.normpath(v)
 
 # Podman subprocesses run from "/" so a rootless re-exec can always chdir
 # back.  That means the small config files must live somewhere reachable
-# from "/" too.  The storage itself can stay in the repo for tests, but the
-# conf files go on tmpfs so podman can stat them after re-exec.
+# from "/" too.  The storage root itself can stay in the repo for tests, or
+# be moved with KAITHEM_TEST_PODMAN_STORAGE when a host's podman cannot
+# reach the repo path.
 if os.environ.get("KAITHEM_IS_TESTING") == "y":
     CONF_DIR = "/dev/shm/kaithem-podman-conf"
 else:
