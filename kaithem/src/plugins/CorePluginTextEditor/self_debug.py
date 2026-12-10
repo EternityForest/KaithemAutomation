@@ -20,9 +20,9 @@ the proxy asks for ``pydevdSystemInfo`` on connect.  The browser editor,
 meanwhile, speaks raw JSON DAP over a websocket (no framing); the proxy
 bridges the two and:
 
-* rewrites the client's ``pause`` into a pause of a single non-main
-  thread, because a plain pause suspends *every* thread including the
-  event loop, which would wedge the server;
+* refuses the client's ``pause`` with an error: pydevd can only pause
+  *all* threads, and suspending the event loop would freeze the server,
+  so there is no safe way to implement it;
 * turns the client's ``launch`` into an ``attach`` with
   ``stopAllThreadsOnSuspend`` false, so a breakpoint suspends only the
   thread that hit it;
@@ -136,6 +136,19 @@ def _synthetic_response(
         "success": True,
         "command": request.get("command"),
         "body": body or {},
+    }
+
+
+def _error_response(request: dict[str, Any], message: str) -> dict[str, Any]:
+    """Build a DAP error response for a request the proxy refuses."""
+    return {
+        "seq": 0,
+        "type": "response",
+        "request_seq": request.get("seq"),
+        "success": False,
+        "command": request.get("command"),
+        "message": message,
+        "body": {"error": {"id": 0, "format": message}},
     }
 
 
@@ -556,11 +569,19 @@ class SelfDebugProxy:
         command = msg.get("command")
 
         if command == "pause":
-            # A pause the adapter carries out suspends *every* thread,
-            # including the event loop, so it must never be forwarded as-is.
-            # Acknowledge the client and pause a worker thread instead.
-            self._to_browser(json.dumps(_synthetic_response(msg)))
-            self._request_pause()
+            # pydevd cannot pause only *some* threads: a pause suspends every
+            # thread, including the event loop, which would freeze the whole
+            # server.  There is no way to exclude the main thread, so refuse
+            # the request rather than wedge Kaithem.
+            self._to_browser(
+                json.dumps(
+                    _error_response(
+                        msg,
+                        "Pause is not supported: it would suspend the event "
+                        "loop and freeze Kaithem. Set a breakpoint instead.",
+                    )
+                )
+            )
             return
 
         if command == "launch":
@@ -594,48 +615,6 @@ class SelfDebugProxy:
             return
 
         self._write(msg)
-
-    def _request_pause(self) -> None:
-        """Pause the program on a worker thread, never the event loop.
-
-        pydevd has no "pause only this thread" request: a pause with a
-        ``"*"`` thread id (which is what a plain pause becomes) suspends
-        every thread, and suspending the main thread would re-enable its
-        tracing and wedge the server.  So we ask for the thread list and
-        pause the first thread that is not the main thread.
-        """
-        with self._lock:
-            self._internal_seq += 1
-            seq = self._internal_seq
-            self._internal_handlers[seq] = self._on_threads_for_pause
-        self._write(
-            {
-                "seq": seq,
-                "type": "request",
-                "command": "threads",
-                "arguments": {},
-            }
-        )
-
-    def _on_threads_for_pause(self, msg: dict[str, Any]) -> None:
-        """Pause a non-main thread once we know the thread list."""
-        threads = (msg.get("body") or {}).get("threads") or []
-        main_name = threading.main_thread().name
-        for thread in threads:
-            if thread.get("name") != main_name:
-                with self._lock:
-                    self._internal_seq += 1
-                    seq = self._internal_seq
-                self._write(
-                    {
-                        "seq": seq,
-                        "type": "request",
-                        "command": "pause",
-                        "arguments": {"threadId": thread.get("id")},
-                    }
-                )
-                return
-        logger.warning("self-debug: no non-main thread available to pause")
 
     # -- teardown --
 

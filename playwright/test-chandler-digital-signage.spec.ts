@@ -2,7 +2,7 @@ import { test, expect } from "@playwright/test";
 import { login, logout, makeModule, deleteModule, sleep, waitForTasks } from "./util";
 
 test("test", async ({ page }) => {
-  test.setTimeout(2_400_000);
+  test.setTimeout(120_000);
 
   await login(page);
 

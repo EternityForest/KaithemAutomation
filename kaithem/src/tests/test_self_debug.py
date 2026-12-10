@@ -10,6 +10,7 @@ drives without touching debugpy.
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 
@@ -150,3 +151,24 @@ async def test_proxy_newer_browser_takes_over_and_stale_ops_ignored():
     # The live session's release does clear it.
     proxy.release_browser(g2)
     assert proxy._browser_queue is None
+
+
+async def test_proxy_refuses_pause_with_an_error():
+    # Pausing suspends every thread, including the event loop, which would
+    # freeze the server.  The proxy must refuse it instead of forwarding it.
+    proxy = self_debug.SelfDebugProxy()
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue = asyncio.Queue()
+    gen = proxy.acquire_browser(loop, queue)
+
+    proxy.from_browser(
+        json.dumps({"seq": 7, "type": "request", "command": "pause"}), gen
+    )
+    await asyncio.sleep(0)
+
+    response = json.loads(queue.get_nowait())
+    assert response["type"] == "response"
+    assert response["request_seq"] == 7
+    assert response["command"] == "pause"
+    assert response["success"] is False
+    assert "Pause is not supported" in response["message"]

@@ -1090,9 +1090,9 @@ class TextEditorPage extends LitElement {
     }
   }
 
-  // Pause the running program.  The proxy never lets a thread id through
-  // that could stop the event loop, so no arguments are needed (and none
-  // would be trusted).
+  // Pause the running program.  Whether this is supported depends on the
+  // adapter: the self-debugger refuses it (pausing would suspend the event
+  // loop and freeze Kaithem), and the refusal is shown in the console.
   private async _dapPause() {
     if (!this._dap || !this._dapInitialized) return;
     try {
