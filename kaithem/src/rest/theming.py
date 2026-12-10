@@ -11,7 +11,6 @@ import quart
 
 from kaithem.src import settings_overrides, theming
 from kaithem.src.config import config
-from kaithem.src.cors import allow_request_subdomains
 from kaithem.src.quart_app import app
 
 # Stylesheets loaded before the theme, so the theme can override them.
@@ -50,7 +49,6 @@ def install_css() -> str:
 
 
 @app.route(DYNAMIC_STYLESHEET, methods=["GET"])
-@allow_request_subdomains()
 async def theming_install_css():
     """Server-wide stylesheet imported by ``style.css``."""
     response = await app.make_response(install_css())
