@@ -862,7 +862,44 @@ def test_template_has_expected_files():
 
 
 class _FakePopen:
-    """Stand-in for the ``podman`` client started by ``exec_container``."""
+    """Stand-in for a ``podman`` client process.
+
+    Must offer the ``Popen`` surface production code touches
+    (``terminate``/``wait``/``kill``/``poll``/``communicate``), because
+    objects returned from ``run_container`` are tracked in
+    ``podman_util._running`` and ``stop_container`` may be called on
+    them long after the monkeypatching that created them is undone.
+    """
+
+    returncode = 0
+
+    def terminate(self):
+        pass
+
+    def kill(self):
+        pass
+
+    def wait(self, timeout=None):
+        return 0
+
+    def poll(self):
+        return 0
+
+    def communicate(self, input=None, timeout=None):
+        return (b"", b"")
+
+
+def _forget_container(name: str) -> None:
+    """Drop a test-only tracked container from ``podman_util``.
+
+    ``run_container`` records tracked containers in module-global dicts
+    that monkeypatching ``Popen`` does not undo; without this the fake
+    entry survives to session shutdown, which then tries to remove a
+    container that never existed.
+    """
+    with podman_util._running_lock:
+        podman_util._running.pop(name, None)
+        podman_util._running_names.discard(name)
 
 
 def _exec_command(monkeypatch, **kwargs) -> list[str]:
@@ -941,6 +978,7 @@ def test_run_container_pulls_only_when_missing(monkeypatch):
     monkeypatch.setattr(podman_util, "_podman", lambda *a: ["podman", *a])
     monkeypatch.setattr(podman_util.subprocess, "Popen", fake_popen)
     podman_util.run_container("alpine", "demo", detach=True, track=True)
+    _forget_container("demo")
     assert "--pull=missing" in captured["cmd"]
 
 
@@ -955,8 +993,144 @@ def test_run_container_can_join_host_network(monkeypatch):
     monkeypatch.setattr(podman_util, "_podman", lambda *a: ["podman", *a])
     monkeypatch.setattr(podman_util.subprocess, "Popen", fake_popen)
     podman_util.run_container("alpine", "demo", network="host")
+    _forget_container("demo")
     index = captured["cmd"].index("--network")
     assert captured["cmd"][index + 1] == "host"
+
+
+# -- Shutdown ------------------------------------------------------------
+
+
+class _BrokenTerminatePopen(_FakePopen):
+    """Handle whose ``terminate`` fails, as a raced/fake client can."""
+
+    def __init__(self):
+        self.waited = False
+        self.killed = False
+
+    def terminate(self):
+        raise AttributeError("'_FakePopen' object has no attribute 'terminate'")
+
+    def wait(self, timeout=None):
+        self.waited = True
+        return 0
+
+    def kill(self):
+        self.killed = True
+
+
+def test_stop_container_survives_failed_rm_and_broken_terminate(monkeypatch):
+    """A failed ``podman rm`` plus a broken client must not raise.
+
+    Regression: ``stop_container`` called ``p.terminate()`` unguarded,
+    so a handle without ``terminate`` (a leaked test fake) crashed
+    session shutdown with ``AttributeError``.
+    """
+    handle = _BrokenTerminatePopen()
+    with podman_util._running_lock:
+        podman_util._running["demo"] = handle
+        podman_util._running_names.add("demo")
+
+    def failing_rm(*_args):
+        raise RuntimeError(
+            "Failed to obtain podman configuration: "
+            "stat /app-home/.local/share/kaithem-containers/"
+            "podman/conf/storage.conf: no such file or directory"
+        )
+
+    monkeypatch.setattr(podman_util, "_podman_quick_run", failing_rm)
+    try:
+        podman_util.stop_container("demo")  # must not raise
+    finally:
+        _forget_container("demo")
+    assert handle.waited
+    assert "demo" not in podman_util._running
+
+
+def test_shutdown_continues_past_a_failing_container(monkeypatch):
+    """One bad container must not strand the rest at shutdown."""
+    stopped: list[str] = []
+
+    def fake_stop(name):
+        stopped.append(name)
+        if name == "bad":
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(podman_util, "stop_container", fake_stop)
+    with podman_util._running_lock:
+        podman_util._running_names.update({"bad", "good"})
+    try:
+        podman_util._shutdown()  # must not raise
+    finally:
+        _forget_container("bad")
+        _forget_container("good")
+    assert set(stopped) == {"bad", "good"}
+
+
+def test_podman_env_recreates_missing_storage_conf(monkeypatch):
+    """``_podman_env`` recreates conf files cleared after import."""
+    os.makedirs("/dev/shm/kaithem_tests", exist_ok=True)
+    conf_root = Path(tempfile.mkdtemp(dir="/dev/shm/kaithem_tests"))
+    conf_dir = conf_root / "conf"
+    storage = conf_root / "storage"
+    try:
+        monkeypatch.setattr(podman_util, "CONF_DIR", str(conf_dir))
+        monkeypatch.setattr(
+            podman_util, "_STORAGE_CONF", str(conf_dir / "storage.conf")
+        )
+        monkeypatch.setattr(
+            podman_util, "_CONTAINERS_CONF", str(conf_dir / "containers.conf")
+        )
+        monkeypatch.setattr(
+            podman_util, "_REGISTRIES_CONF", str(conf_dir / "registries.conf")
+        )
+        monkeypatch.setattr(
+            podman_util, "IMAGE_TMP_DIR", str(conf_root / "tmp")
+        )
+        monkeypatch.setattr(
+            podman_util, "XDG_CONFIG_HOME", str(conf_root / "xdg-config")
+        )
+        monkeypatch.setitem(
+            podman_util.env_extras, "KAITHEM_PODMAN_STORAGE", str(storage)
+        )
+
+        podman_util._podman_env()
+
+        assert (conf_dir / "storage.conf").is_file()
+        assert str(storage) in (conf_dir / "storage.conf").read_text()
+        assert (conf_dir / "registries.conf").is_file()
+    finally:
+        shutil.rmtree(conf_root, ignore_errors=True)
+
+
+def test_podman_refuses_to_run_as_root(monkeypatch):
+    """Rootful podman against rootless storage must fail before spawning."""
+    spawned: list[list[str]] = []
+
+    class RecordingPopen(_FakePopen):
+        # A class (not a function) so ``Popen[bytes]`` in ``_podman_run``
+        # stays subscriptable; the guard must fire before instantiation.
+        @classmethod
+        def __class_getitem__(cls, _item):
+            return cls
+
+        def __init__(self, *args, **_kwargs):
+            spawned.append(list(args[0]) if args else [])
+
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(podman_util, "_podman", lambda *a: ["podman", *a])
+    monkeypatch.setattr(podman_util.subprocess, "Popen", RecordingPopen)
+    with pytest.raises(RuntimeError, match="Refusing to run podman as root"):
+        podman_util._podman_quick_run("images")
+    assert spawned == []
+
+
+def test_podman_refuses_root_owned_storage(monkeypatch):
+    """A root-owned storage dir fails loud instead of corrupting state."""
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(podman_util, "_dir_uid", lambda path: 0)
+    with pytest.raises(RuntimeError, match="owned by root"):
+        podman_util._podman_env()
 
 
 # -- DAP debug entry points ---------------------------------------------

@@ -17,7 +17,9 @@ this module handles image pulling, failure alerts, and container cleanup.
   kaithem.api lifespan hook.
 - Helpers for listing, tagging, pulling, removing, pruning, exporting, and
   loading images back these tasks in the podman manager UI.
-- Only rootless podman is supported (running as a normal user).
+- Only rootless podman is supported (running as a normal user).  Spawning
+  podman as root, or against a root-owned storage/conf dir, raises instead
+  of silently corrupting the rootless storage.
 """
 
 import json
@@ -168,7 +170,14 @@ def _write_storage_conf(storage_path: str) -> None:
     )
 
 
-try:
+def _ensure_podman_conf(storage_path: str) -> None:
+    """Make sure podman's config files exist and are current.
+
+    Called at import and again before every podman subprocess (via
+    ``_podman_env``): the conf dir can be cleared under a running
+    server (e.g. a tmpfs ``$HOME``), and podman aborts every call if a
+    config file it is pointed at does not exist.
+    """
     os.makedirs(CONF_DIR, exist_ok=True)
     os.makedirs(IMAGE_TMP_DIR, exist_ok=True)
 
@@ -176,7 +185,11 @@ try:
         with open(_REGISTRIES_CONF, "w") as f:
             f.write("unqualified-search-registries = ['docker.io']\n")
 
-    _write_storage_conf(os.path.join(v, "podman", "storage"))
+    _write_storage_conf(storage_path)
+
+
+try:
+    _ensure_podman_conf(os.path.join(v, "podman", "storage"))
 
 except Exception:
     logger.exception("Failed to create dir for podman_util")
@@ -249,14 +262,52 @@ def _podman(*args: str) -> list[str]:
     return [podman, *args]
 
 
+def _dir_uid(path: str) -> int | None:
+    """Owning uid of ``path``, or None if it does not exist (yet)."""
+    try:
+        return os.stat(path).st_uid
+    except OSError:
+        return None
+
+
+def _refuse_root_podman() -> None:
+    """Refuse rootful podman and root-owned storage before spawning.
+
+    This module is rootless-only: running as root would make every podman
+    subprocess rootful against the same storage/conf paths, leaving
+    root-owned files that break later rootless runs.  Likewise a storage
+    or conf dir left root-owned by a one-off manual root command must fail
+    loud here rather than corrupt state obscurely inside podman.
+    """
+    if os.geteuid() == 0:
+        raise RuntimeError(
+            "Refusing to run podman as root: podman_util is rootless-only "
+            "and a rootful run against the same storage would corrupt it. "
+            "Re-run Kaithem as a normal user."
+        )
+    for path in (env_extras["KAITHEM_PODMAN_STORAGE"], CONF_DIR):
+        if _dir_uid(path) == 0:
+            raise RuntimeError(
+                f"Refusing to use podman path {path}: it is owned by root "
+                f"but Kaithem is running as uid {os.getuid()}. Remove the "
+                "directory (podman will recreate it) or chown it to the "
+                "current user, then restart."
+            )
+
+
 def _podman_env(env: dict[str, str] | None = None) -> dict[str, str]:
     """Environment for a podman subprocess, pinned to an accessible cwd."""
+    _refuse_root_podman()
     try:
         # ``/dev/shm`` (test conf dir) can be cleared under a running
         # server; podman fails if its config home does not exist.
         os.makedirs(XDG_CONFIG_HOME, exist_ok=True)
+        # Same for the storage/container/registry conf files: a cleared
+        # conf dir (or a failed import-time write) must not make every
+        # podman call fail for the life of the process.
+        _ensure_podman_conf(env_extras["KAITHEM_PODMAN_STORAGE"])
     except Exception:
-        logger.debug("Could not create podman XDG_CONFIG_HOME", exc_info=True)
+        logger.debug("Could not create podman config", exc_info=True)
     return {
         **os.environ,
         **env_extras,
@@ -722,7 +773,17 @@ def stop_container(name: str) -> None:
     except Exception:
         if p is not None:
             logger.exception("Failed to remove container %s", name)
-            p.terminate()
+            # Fall back to signalling the client.  Never let this raise:
+            # a dead/raced client (or a handle without ``terminate``)
+            # must not abort shutdown of the remaining containers.
+            try:
+                p.terminate()
+            except Exception:
+                logger.debug(
+                    "Could not terminate client for container %s",
+                    name,
+                    exc_info=True,
+                )
 
     if p is not None:
         try:
@@ -787,9 +848,18 @@ threading.Thread(
 ).start()
 
 
-@at_shutdown
 def _shutdown() -> None:
     with _running_lock:
         names = set(_running) | set(_running_names)
     for name in names:
-        stop_container(name)
+        # Stop every container we can; one failure (e.g. podman itself
+        # is broken) must not strand the rest or fail the shutdown hook.
+        try:
+            stop_container(name)
+        except Exception:
+            logger.exception("Failed to stop container %s at shutdown", name)
+
+
+# Explicit registration (rather than ``@at_shutdown``) so ``_shutdown``
+# stays callable under its own name, e.g. from tests.
+at_shutdown(_shutdown)

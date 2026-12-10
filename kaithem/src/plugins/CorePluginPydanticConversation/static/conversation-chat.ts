@@ -34,6 +34,11 @@ function uuidFromLocation(): string {
   return (params.get('uuid') ?? '').trim();
 }
 
+/** Most recently active thread first. */
+function sortThreads(threads: ThreadInfo[]): ThreadInfo[] {
+  return [...threads].sort((a, b) => b.updated - a.updated);
+}
+
 export class ConversationChat extends LitElement {
   private conversationId = '';
   private api: ConversationApi | null = null;
@@ -236,12 +241,13 @@ export class ConversationChat extends LitElement {
   }
 
   private applySnapshot(snapshot: ConversationSnapshot): void {
-    this.snapshot = snapshot;
-    const slugs = snapshot.threads.map((thread) => thread.slug);
+    const threads = sortThreads(snapshot.threads);
+    this.snapshot = { ...snapshot, threads };
+    const slugs = threads.map((thread) => thread.slug);
     if (!this.activeThread || !slugs.includes(this.activeThread)) {
       this.activeThread = slugs[0] ?? '';
     }
-    if (snapshot.threads.length === 0) {
+    if (threads.length === 0) {
       void this.ensureDefaultThread();
       return;
     }
@@ -260,10 +266,11 @@ export class ConversationChat extends LitElement {
   }
 
   private applyThreads(threads: ThreadInfo[]): void {
+    const ordered = sortThreads(threads);
     if (this.snapshot) {
-      this.snapshot = { ...this.snapshot, threads };
+      this.snapshot = { ...this.snapshot, threads: ordered };
     }
-    const slugs = threads.map((thread) => thread.slug);
+    const slugs = ordered.map((thread) => thread.slug);
     if (!this.activeThread || !slugs.includes(this.activeThread)) {
       const first = slugs[0];
       if (first) {
@@ -320,14 +327,16 @@ export class ConversationChat extends LitElement {
     const added = entry.type === 'message' ? 1 : 0;
     this.snapshot = {
       ...this.snapshot,
-      threads: this.snapshot.threads.map((info) =>
-        info.slug === thread
-          ? {
-              ...info,
-              message_count: info.message_count + added,
-              updated: entry.timestamp,
-            }
-          : info
+      threads: sortThreads(
+        this.snapshot.threads.map((info) =>
+          info.slug === thread
+            ? {
+                ...info,
+                message_count: info.message_count + added,
+                updated: entry.timestamp,
+              }
+            : info
+        )
       ),
     };
   }

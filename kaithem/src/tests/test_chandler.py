@@ -536,9 +536,12 @@ def test_midi():
             midiout.send_message(note_on)
             core.wait_frame()
             core.wait_frame()
+            time.sleep(0.2)
 
             assert grp.cue.name == "cue2"
             midiout.send_message(note_off)
+            time.sleep(0.2)
+
             core.wait_frame()
             core.wait_frame()
             assert grp.cue.name == "default"
