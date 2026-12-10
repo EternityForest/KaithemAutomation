@@ -338,6 +338,10 @@ class TextEditorPage extends LitElement {
   // The debug adapter connection, plus the console's input history.
   private _dap: DebuggerClient | null = null;
   private _dapInitialized = false;
+  // Resolves once ``initialize`` completes for the current connection;
+  // toolbar actions await it instead of silently dropping clicks that
+  // land between the socket opening and the adapter answering.
+  private _dapReady: Promise<boolean> | null = null;
   // Bumped every time a new connection is opened so late events and status
   // changes from a torn-down client are ignored.
   private _dapGeneration = 0;
@@ -972,20 +976,30 @@ class TextEditorPage extends LitElement {
       },
     });
     this._dap = client;
-    client
+    this._dapReady = client
       .initialize()
       .then(() => {
-        if (this._dapGeneration !== generation) return;
+        if (this._dapGeneration !== generation) return false;
         this._dapInitialized = true;
         this._syncBreakpoints();
+        return true;
       })
       .catch((error: Error) => {
-        if (this._dapGeneration !== generation) return;
+        if (this._dapGeneration !== generation) return false;
         this._appendConsole(
           'error',
           'Debugger failed to start: ' + error.message
         );
+        return false;
       });
+  }
+
+  /** Wait for the current connection's ``initialize`` to finish. */
+  private async _awaitDapReady(): Promise<boolean> {
+    if (!this._dap) return false;
+    if (this._dapInitialized) return true;
+    if (!this._dapReady) return false;
+    return await this._dapReady;
   }
 
   private _onDapStatus(status: DapStatus) {
@@ -1064,7 +1078,7 @@ class TextEditorPage extends LitElement {
   }
 
   private async _dapRun() {
-    if (!this._dap || !this._dapInitialized) return;
+    if (!(await this._awaitDapReady()) || !this._dap) return;
     this._syncBreakpoints();
     try {
       if (this.debugThreads.length > 0) {
@@ -1080,7 +1094,7 @@ class TextEditorPage extends LitElement {
   }
 
   private async _dapStep(kind: 'next' | 'stepIn' | 'stepOut') {
-    if (!this._dap || !this._dapInitialized) return;
+    if (!(await this._awaitDapReady()) || !this._dap) return;
     const thread = this.debugThreads[0];
     if (!thread) return;
     try {
@@ -1094,7 +1108,7 @@ class TextEditorPage extends LitElement {
   // adapter: the self-debugger refuses it (pausing would suspend the event
   // loop and freeze Kaithem), and the refusal is shown in the console.
   private async _dapPause() {
-    if (!this._dap || !this._dapInitialized) return;
+    if (!(await this._awaitDapReady()) || !this._dap) return;
     try {
       await this._dap.send('pause', {});
     } catch (error) {

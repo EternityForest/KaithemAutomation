@@ -35,6 +35,7 @@ logger = structlog.get_logger(__name__)
 #: Longest we wait for the adapter to acknowledge a DAP ``disconnect``.
 _DISCONNECT_WAIT_S = 0.5
 
+
 def _read_dap_message(f) -> bytes | None:
     """Read one Content-Length framed DAP message body from ``f``.
 
@@ -135,7 +136,7 @@ class DapBridge:
                 workdir=self.workdir,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 tty=False,
             )
             self._proc = proc
@@ -145,6 +146,17 @@ class DapBridge:
                 daemon=True,
             )
             self._reader.start()
+            threading.Thread(
+                target=self._drain_stderr,
+                args=(proc,),
+                name="capp-dap-stderr",
+                daemon=True,
+            ).start()
+            logger.info(
+                "DAP adapter started: %s (workdir=%s)",
+                self.command,
+                self.workdir,
+            )
 
     def stop(self) -> None:
         """Send ``disconnect`` and kill the adapter subprocess."""
@@ -196,6 +208,18 @@ class DapBridge:
         with self._lock:
             return self._proc is not None
 
+    def _drain_stderr(self, proc: subprocess.Popen[bytes]) -> None:
+        """Log the adapter's stderr instead of discarding it."""
+        if proc.stderr is None:
+            return
+        try:
+            for raw in proc.stderr:
+                line = raw.decode("utf-8", "replace").rstrip()
+                if line:
+                    logger.warning("DAP adapter stderr: %s", line)
+        except Exception:
+            pass
+
     # -- adapter side --
 
     def _read_loop(self) -> None:
@@ -214,6 +238,7 @@ class DapBridge:
                 msg = json.loads(body)
             except ValueError:
                 continue
+            logger.debug("DAP adapter -> browser: %s", msg)
             self._to_browser(json.dumps(msg))
         try:
             proc.wait(timeout=1.0)
@@ -261,6 +286,7 @@ class DapBridge:
         if not isinstance(msg, dict) or msg.get("type") != "request":
             return
         command = msg.get("command")
+        logger.debug("DAP browser -> adapter: %s", msg)
 
         if command == "initialize":
             if self._initialized:
@@ -314,6 +340,7 @@ class DapBridge:
                 merged.setdefault("cwd", self.workdir)
                 arguments = merged
             forwarded["arguments"] = arguments
+            logger.info("DAP launch forwarded: %s", forwarded)
             self._write(forwarded)
             pending = self._pending_configuration_done
             if pending is not None:

@@ -9,6 +9,24 @@
   margin: 0;
 }
 
+@font-face {
+    font-family: "AtkinsonHyperlegible";
+    src: url("../AtkinsonHyperlegible/AtkinsonHyperlegibleNext-VariableFont_wght.woff2")
+}
+
+@font-face {
+    font-family: "AtkinsonHyperlegible";
+    src: url("../AtkinsonHyperlegible/AtkinsonHyperlegibleNext-VariableFont_wght.woff2");
+    font-weight: bold
+}
+
+@font-face {
+    font-family: "AtkinsonHyperlegible";
+    src: url("../AtkinsonHyperlegible/AtkinsonHyperlegibleNext-Italic-VariableFont_wght.woff2");
+    font-style: italic;
+}
+
+
 body,
 [popover] {
   -webkit-font-smoothing: antialiased;
@@ -88,8 +106,7 @@ dd {
 
   /*typography*/
 
-  --sans-font:
-    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto',
+  --sans-font: AtkinsonHyperlegible, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto',
     'Oxygen', 'Ubuntu', 'Cantarell', 'Fira Sans', 'Droid Sans',
     'Helvetica Neue', sans-serif;
 

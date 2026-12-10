@@ -51,6 +51,7 @@ RUN mkdir -p /app-home ; \
     chown -R 1000:1000 /app-home ; 
 
 ENV HOME=/app-home
+ENV JACK_NO_START_SERVER=1
 
 # gi lives in the system packages, so expose it inside the venv.
 RUN ln -s /usr/lib/python3/dist-packages/gi /opt/kaithem-venv/lib/python3.13/site-packages/gi
