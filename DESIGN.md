@@ -98,8 +98,7 @@ These are always there. They load like plugins, but may access private internal 
 ### Container apps
 
 A container app's scripts are lists of command steps that run in series.
-Each step runs with `podman exec` in a reusable "keepalive" container, and
-steps that use the same image share that container.
+Each step runs with `podman exec` in a reusable "keepalive" container, and steps that use the same image share that container.
 
 A container name is `capp-` plus the first 12 hex digits of
 `sha256(owner_id + "\n" + resolved_image)`, where `resolved_image` is
@@ -107,13 +106,23 @@ A container name is `capp-` plus the first 12 hex digits of
 `app:<module>:<resource>` for an app's dev runtime and
 `instance:<module>:<resource>` for an instance. Within one app every
 command using the same image lands in one container, while a different
-image gets its own. Containers are only stopped and started, never
-recreated, so the writable layer survives a stop/start cycle but is never
-shared between different apps or instances.
+image gets its own.
+
+Containers are only stopped and started, never
+recreated, so the writable layer survives a stop/start cycle but is never shared between different apps or instances.
 
 
 
 ## Dev Info
+
+* Plugins in kaithem/src/plugins get discovered and imported
+* We use a Quart based web UI
+* pages.require("permission_name") is used to secure those endpoints
+* New dynamic UI pages compile with Vite as a multi page app
+* Very simple UI pages can use server side Jinja2, but Mako is deprecated legacy work
+* Vite sources are scattered everywhere but output to /static/vite
+* /static/vite URLs map to /kaithem/data/static/vite
+* Both Vue and Lit JS are used. Lit components do not use shadow DOM, they must work with the global barrel.css theme unless there's a specicic reason to isolate them.
 
 ### Running directly in uv
 
@@ -128,25 +137,10 @@ See https://github.com/EternityForest/KaithemAutomation/blob/master/kaithem/data
 Docker is normally used here for almost everything.  Development requires having a local docker
 registry on port 5000, and being user 1000 on AMD64 linux, which you probably are.
 
-To install the local registry:
-
-`docker run -d -p 5000:5000 --restart always --name registry registry:3`
-
-You will also need skopeo to upload images to the registry.
-
-The docker build command will:
-
-* build the production and dev images as OCI files
-* Put them in the local registry
-* pull them from the registry to the daemon
-
-When in the daemon, they get prefixed with localhost:5000, which is what
-we run.
-
-## Dockerignore
+### Dockerignore
 
 Put something like this in the folder with your Kaithem and Dashbeard clones,
-or else building may tke way too long.
+or else building may take way too long.
 
 ```
 node_modules
@@ -190,12 +184,16 @@ This a tiny python script living in the kaithem-scripts repo that installs with 
 * kaithem-dev: extends build; dev and build only run on the host (amd64).
 * kiosk: Chromium configured for kiosk use.
 
-### Build for production
+### Build all containers
 
 * Install docker compose with buildx support.
 * Set up a local docker registry on port 5000
 
+
+Local registry: `docker start d -p 5000:5000 --restart no --name local-registry registry:2`
+
 Create the builder: `make dev-create-producton-buildx-context`
+
 Run the build command: `make dev-build-docker-production`
 
 Run the unit tests: `make dev-run-all-tests`
