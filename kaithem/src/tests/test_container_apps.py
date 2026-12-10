@@ -32,6 +32,8 @@ from kaithem.src.plugins.CorePluginContainerApps import (
     runtime,
 )
 
+from .helpers import assert_websocket_closed
+
 APP_TYPE = "container_app"
 INSTANCE_TYPE = "container_app_instance"
 
@@ -1296,9 +1298,9 @@ async def test_dap_websocket_rejects_unknown_bridge(monkeypatch):
     monkeypatch.setattr(api, "_authorized_ws", lambda: True)
     client = quart_app.test_client()
 
-    with pytest.raises(Exception):
-        async with client.websocket("/containerapps/dap/missing") as ws:
-            await ws.receive()
+    await assert_websocket_closed(
+        client.websocket("/containerapps/dap/missing"), code=4004
+    )
 
 
 # -- Provisioning -------------------------------------------------------

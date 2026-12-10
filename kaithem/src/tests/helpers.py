@@ -1,3 +1,4 @@
+import asyncio
 import queue
 
 from kaithem.src import quart_app
@@ -16,6 +17,37 @@ async def make_client():
 
     assert x.status_code == 200
     return client
+
+
+async def assert_websocket_closed(connection, *, code=None, timeout=5.0):
+    """Assert the server closed ``connection`` without awaiting ``receive()``.
+
+    Quart >= 0.23 no longer surfaces a server-initiated close as an
+    exception from ``receive()``: the client's receive queue stays empty,
+    so awaiting it hangs forever.  Instead record the ASGI messages the
+    app sends and wait for the ``websocket.close`` frame.  Returns that
+    close message.
+    """
+    messages = []
+    closed = asyncio.Event()
+    original_send = connection._asgi_send
+
+    async def record_send(message):
+        messages.append(message)
+        if message.get("type") == "websocket.close":
+            closed.set()
+        await original_send(message)
+
+    connection._asgi_send = record_send
+    async with connection:
+        await asyncio.wait_for(closed.wait(), timeout=timeout)
+
+    assert connection.accepted is True
+    closes = [m for m in messages if m.get("type") == "websocket.close"]
+    assert closes, "server never sent a websocket.close frame"
+    if code is not None:
+        assert closes[0].get("code") == code, closes[0]
+    return closes[0]
 
 
 class JackMidiSender:
