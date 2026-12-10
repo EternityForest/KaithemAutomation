@@ -75,6 +75,16 @@ if os.environ.get("KAITHEM_IS_TESTING") == "y":
 else:
     CONF_DIR = os.path.join(v, "podman", "conf")
 
+# Podman also stats ``$XDG_CONFIG_HOME`` (default ``$HOME/.config``) when
+# loading its config, and does so again after its rootless re-exec.  That
+# path may not exist yet on a fresh home (e.g. the dev container's
+# tmpfs ``/app-home``), and may be unreachable in the re-exec mount
+# namespace even when it does exist, aborting every podman call with
+# ``stat <home>/.config: no such file or directory``.  Point podman at an
+# existing directory next to the other conf files, which are already
+# chosen to be reachable from ``/``.
+XDG_CONFIG_HOME = os.path.join(CONF_DIR, "xdg-config")
+
 # Scratch space for image archives.  Deliberately on disk (not the vardir,
 # which may be tmpfs) because exported images can be large.
 IMAGE_TMP_DIR = os.path.join(v, "tmp")
@@ -171,6 +181,25 @@ try:
 except Exception:
     logger.exception("Failed to create dir for podman_util")
 
+try:
+    os.makedirs(XDG_CONFIG_HOME, exist_ok=True)
+    # Keep the user's real config dir (and registry auth in it) working:
+    # create ``$HOME/.config`` on a fresh home, and link any existing
+    # ``containers/auth.json`` into the managed config home podman sees.
+    real_config_home = os.path.abspath(
+        os.environ.get("XDG_CONFIG_HOME")
+        or os.path.join(os.path.expanduser("~"), ".config")
+    )
+    os.makedirs(real_config_home, exist_ok=True)
+    if real_config_home != os.path.abspath(XDG_CONFIG_HOME):
+        auth = os.path.join(real_config_home, "containers", "auth.json")
+        link = os.path.join(XDG_CONFIG_HOME, "containers", "auth.json")
+        if os.path.exists(auth) and not os.path.lexists(link):
+            os.makedirs(os.path.dirname(link), exist_ok=True)
+            os.symlink(auth, link)
+except Exception:
+    logger.exception("Failed to create XDG_CONFIG_HOME for podman_util")
+
 
 env_extras = {
     "CONTAINERS_REGISTRIES_CONF": _REGISTRIES_CONF,
@@ -185,6 +214,7 @@ for i in env_extras:
 
 # Not in global env, only give this to podman itself.
 env_extras["XDG_RUNTIME_DIR"] = PODMAN_RUNTIME_DIR
+env_extras["XDG_CONFIG_HOME"] = XDG_CONFIG_HOME
 
 
 def set_storage(path: str) -> None:
@@ -221,6 +251,12 @@ def _podman(*args: str) -> list[str]:
 
 def _podman_env(env: dict[str, str] | None = None) -> dict[str, str]:
     """Environment for a podman subprocess, pinned to an accessible cwd."""
+    try:
+        # ``/dev/shm`` (test conf dir) can be cleared under a running
+        # server; podman fails if its config home does not exist.
+        os.makedirs(XDG_CONFIG_HOME, exist_ok=True)
+    except Exception:
+        logger.debug("Could not create podman XDG_CONFIG_HOME", exc_info=True)
     return {
         **os.environ,
         **env_extras,
