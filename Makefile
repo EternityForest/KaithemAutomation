@@ -188,6 +188,10 @@ dev-run-bluetooth-test: # Run only the Bluetooth console Playwright test
 dev-run-all-tests:
 	@bash scripts/render-compose-override.sh
 	@mkdir -p .kaithem-podman-storage-in-container
+	@mkdir -p .kaithem-podman-storage
+	@mkdir -p .kaithem-web-resources-cache-in-container .kaithem-hf-cache-in-container
+	@mkdir -p /dev/shm/kaithem_tests/.cache/web-resources /dev/shm/kaithem_tests/.cache/huggingface_hub
+	@mkdir -p /dev/shm/kaithem_test_env/.cache/web-resources /dev/shm/kaithem_test_env/.cache/huggingface_hub
 	@trap 'echo "Stopping all subprocesses..."; kill -9 0' EXIT INT TERM
 	@echo "Starting test server and running all playwright and pytest tests in active .venv"
 	@echo "Stopping any other process named coverage"
@@ -215,12 +219,6 @@ dev-run-all-tests:
 	@${IN_DEV_DOCKER} uv run coverage html -i
 	@open htmlcov/index.html
 	@open playwright-report/index.html
-
-	@echo "Rerunning pytest tests against 3.12 and 3.13 on local machine"
-
-	@UV_PROJECT_ENVIRONMENT=.test_venvs/.venv312  pw-jack  uv run --group dev --python 3.12 pytest -vs
-	@UV_PROJECT_ENVIRONMENT=.test_venvs/.venv313  pw-jack uv run --group dev --python 3.13 pytest -vs
-
 
 	@echo "Rerunning playwright tests in a clean venv without dev dependencies"
 

@@ -36,6 +36,10 @@ Replacing it is the brand new debugger, a true DAP debugger that can debug the k
 * [sparkles] New JSONLines devices for talking to anything that uses JSON lines over UDP or serial ports.
 
 * [coffin] User pages and python events deprecated.
+* [coffin] Python events code checks removed.
+* [sparkles] New resource type: Voice Agent, trigger shortcuts or talk to AI agents with Cactus Compute STT
+
+
 
 
 

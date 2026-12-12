@@ -1583,27 +1583,8 @@ def updateOneEvent(module: str, resource: str, o=None):
             d = makeDummyEvent(module, resource)
             d.handle_exception(e)
 
-        from kaithem.src import codechecks
-
         data = toPyFile(data)
-        errs = codechecks.check(data, resource + ".py")
         data = data.splitlines()
-        if errs:
-            for i in errs.splitlines():
-                line = re.search(r":(\d*):", i)
-                if line:
-                    line = line.group(1)
-                else:
-                    line = "Line number could not be decoded"
-
-                try:
-                    line = data[int(line) - 1]
-                except Exception:
-                    line = "Context not found"
-
-                x.pymodule.__dict__["print"](
-                    f"{i}\r\n{line}", title="Pyflakes warning"
-                )
 
 
 # makes a dummy event for when there is an error loading and puts it in the right place

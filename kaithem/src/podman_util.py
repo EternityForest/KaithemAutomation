@@ -57,7 +57,7 @@ PRUNE_MAX_AGE = "168h"
 PODMAN_CWD = "/"
 
 if os.environ.get("KAITHEM_IS_TESTING") == "y":
-    v = os.environ.get("KAITHEM_TEST_PODMAN_STORAGE") or os.path.join(
+    v = os.path.join(
         os.path.dirname(os.path.abspath(__file__)),
         "../..",
         ".kaithem-podman-storage",
@@ -69,9 +69,7 @@ v = os.path.normpath(v)
 
 # Podman subprocesses run from "/" so a rootless re-exec can always chdir
 # back.  That means the small config files must live somewhere reachable
-# from "/" too.  The storage root itself can stay in the repo for tests, or
-# be moved with KAITHEM_TEST_PODMAN_STORAGE when a host's podman cannot
-# reach the repo path.
+# from "/" too.  The storage root itself can stay in the repo for tests
 if os.environ.get("KAITHEM_IS_TESTING") == "y":
     CONF_DIR = "/dev/shm/kaithem-podman-conf"
 else:
@@ -135,6 +133,14 @@ enable_partial_images="true"
 """
 
 
+def assert_integrity():
+    uid = os.geteuid()
+    if os.path.exists(v):
+        assert os.stat(v).st_uid == uid, (
+            f"Storage dir {v} is not owned by current user"
+        )
+
+
 def ensure_content(path: str, content: str):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     if os.path.exists(path):
@@ -169,6 +175,8 @@ def _write_storage_conf(storage_path: str) -> None:
         CONTAINER_CONF_CONTENT.format(image_copy_tmp_dir=IMAGE_TMP_DIR),
     )
 
+    assert_integrity()
+
 
 def _ensure_podman_conf(storage_path: str) -> None:
     """Make sure podman's config files exist and are current.
@@ -186,6 +194,8 @@ def _ensure_podman_conf(storage_path: str) -> None:
             f.write("unqualified-search-registries = ['docker.io']\n")
 
     _write_storage_conf(storage_path)
+
+    assert_integrity()
 
 
 try:
@@ -675,6 +685,7 @@ def start_container(name: str, track: bool = True) -> None:
     if track:
         with _running_lock:
             _running_names.add(name)
+    assert_integrity()
 
 
 def stop_keep(name: str) -> None:
@@ -689,6 +700,7 @@ def stop_keep(name: str) -> None:
         logger.debug("Container %s was not running", name)
     with _running_lock:
         _running.pop(name, None)
+    assert_integrity()
 
 
 def exec_container(
@@ -723,6 +735,7 @@ def exec_container(
     for k, v in (env or {}).items():
         cmd += ["--env", f"{k}={v}"]
     cmd += [_container_name(name), *args]
+    assert_integrity()
     return subprocess.Popen(
         cmd,
         env=_podman_env(),
@@ -738,6 +751,7 @@ def container_logs(name: str, follow: bool = False) -> subprocess.Popen[bytes]:
     cmd = _podman("logs", _container_name(name))
     if follow:
         cmd.append("--follow")
+    assert_integrity()
     return subprocess.Popen(
         cmd,
         env=_podman_env(),
@@ -757,6 +771,7 @@ def remove_container(name: str) -> None:
     with _running_lock:
         _running.pop(name, None)
         _running_names.discard(name)
+    assert_integrity()
 
 
 def stop_container(name: str) -> None:

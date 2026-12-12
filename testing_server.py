@@ -10,6 +10,7 @@ import shutil
 import tracemalloc
 
 import kaithem
+from kaithem.src.fsutil import clear_dir_keep_mounts
 
 tracemalloc.start()
 
@@ -17,9 +18,9 @@ tracemalloc.start()
 if os.path.exists("/dev/shm/test_ext_module_location"):
     shutil.rmtree("/dev/shm/test_ext_module_location")
 
-# Clean up the test environment.
-if os.path.exists("/dev/shm/kaithem_test_env/"):
-    shutil.rmtree("/dev/shm/kaithem_test_env/")
+# Clean up the test environment, but keep bind mounted caches such as the
+# web resource cache so they persist between test runs.
+clear_dir_keep_mounts("/dev/shm/kaithem_test_env")
 
 
 # Only load this here, not in the pytest unit tests,
@@ -45,12 +46,10 @@ old_open = open
 
 # Persistent, gitignored podman storage shared between runs so heavy
 # container tests don't refetch images every time.  Lives in the repo dir
-# (not the ephemeral var dir) so it survives across test runs.  Set
-# KAITHEM_TEST_PODMAN_STORAGE to put it somewhere the host's podman can
-# reach from its re-exec mount namespace.
-PODMAN_STORAGE_DIR = os.environ.get(
-    "KAITHEM_TEST_PODMAN_STORAGE"
-) or os.path.join(
+# (not the ephemeral var dir) so it survives across test runs.
+
+
+PODMAN_STORAGE_DIR = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), ".kaithem-podman-storage"
 )
 

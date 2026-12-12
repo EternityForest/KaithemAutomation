@@ -22,6 +22,7 @@ test("test", async ({ page }) => {
 
   await page.getByTestId("add-file").click();
   await page.locator("#upload").setInputFiles("badges/linux.png");
+  await page.getByTestId('filename').fill("linux.png")
   await page.getByRole("button", { name: "Upload" }).click();
 
   await page.getByRole("link", { name: "test_digital_signage" }).click();

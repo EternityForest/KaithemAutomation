@@ -141,6 +141,12 @@ services:
       - /app-home/Videos
       - /app-home/Pictures
       - ./../../KaithemAutomation/.kaithem-podman-storage-in-container/:/workspace/KaithemAutomation/.kaithem-podman-storage/
+      # Persistent, gitignored caches shared between test runs, so downloaded
+      # web resources and HF models are only fetched once.
+      - ./../../KaithemAutomation/.kaithem-web-resources-cache-in-container/:/dev/shm/kaithem_tests/.cache/web-resources/
+      - ./../../KaithemAutomation/.kaithem-web-resources-cache-in-container/:/dev/shm/kaithem_test_env/.cache/web-resources/
+      - ./../../KaithemAutomation/.kaithem-hf-cache-in-container/:/dev/shm/kaithem_tests/.cache/huggingface_hub/
+      - ./../../KaithemAutomation/.kaithem-hf-cache-in-container/:/dev/shm/kaithem_test_env/.cache/huggingface_hub/
 
   kaithem-kiosk:
     restart: "no"

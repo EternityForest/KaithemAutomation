@@ -8,6 +8,7 @@ the live app to exercise the whole download, cache, and unpack path.
 from __future__ import annotations
 
 import os
+import shutil
 import time
 import zipfile
 
@@ -24,6 +25,22 @@ def _new_module() -> str:
     name = "webres" + str(time.time()).replace(".", "_")
     modules.newModule(name)
     return name
+
+
+def _clear_global(name: str) -> None:
+    """Drop one entry from the global cache so the next fetch re-downloads.
+
+    The global web resource cache is bind mounted and persists between test
+    runs, so tests that download from our own test server have to start from
+    a clean slate for that single entry.
+    """
+    from kaithem.api import web_resources
+
+    target = web_resources._resolve_target(name, None, None, None)[0]
+    if os.path.isdir(target):
+        shutil.rmtree(target)
+    elif os.path.exists(target):
+        os.unlink(target)
 
 
 async def test_get_web_resource_e2e_main_page():
@@ -69,6 +86,7 @@ async def test_get_web_resource_global_target():
     from kaithem.api import web_resources
     from kaithem.src import directories
 
+    _clear_global("global-page/index.html")
     path = await web_resources.get_web_resource(
         SERVER + "/", name="global-page/index.html"
     )
@@ -82,9 +100,9 @@ async def test_get_web_resource_derives_name_from_url():
     from kaithem.api import web_resources
     from kaithem.src import directories
 
-    path = await web_resources.get_web_resource(
-        SERVER + "/docs/mdtemplate/help.md"
-    )
+    url = SERVER + "/docs/mdtemplate/help.md"
+    _clear_global(web_resources._derive_name_from_url(url))
+    path = await web_resources.get_web_resource(url)
 
     assert os.path.isfile(path)
     assert os.path.abspath(path).startswith(

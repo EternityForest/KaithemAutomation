@@ -14,7 +14,8 @@ import socket
 
 from .config import config
 
-# Normally we run from one folder. If it's been installed, we change the paths a bit.
+# Normally we run from one folder.
+# If it's been installed, we change the paths a bit.
 dn = os.path.dirname(os.path.realpath(__file__))
 
 srcdir = dn
@@ -28,6 +29,15 @@ if "site_data_dir" in config:
 else:
     vardir = "/dev/shm/kaithem-default-temp-vardir"
     os.makedirs(vardir, exist_ok=True)
+
+# Keep the Hugging Face hub cache with the rest of the per-vardir state so
+# that it can be persisted or bind mounted alongside it.
+huggingfacecachedir = os.path.join(vardir, ".cache", "huggingface_hub")
+os.makedirs(huggingfacecachedir, exist_ok=True)
+# HF_HUB_CACHE is the current variable name, the older one is still read
+# by huggingface_hub for compatibility.
+os.environ.setdefault("HF_HUB_CACHE", huggingfacecachedir)
+os.environ.setdefault("HUGGINGFACE_HUB_CACHE", huggingfacecachedir)
 
 datadir = os.path.normpath(os.path.join(dn, "../data"))
 logdir = os.path.join(
@@ -57,11 +67,3 @@ else:
 def chownIf(f, usr):
     if not pwd.getpwuid(os.stat(f).st_uid).pw_name == usr:
         shutil.chown(f, usr, usr)
-
-
-def rchown(d, usr):
-    chownIf(d, usr)
-    for root, dirs, files in os.walk():
-        chownIf(root, usr)
-        for file in files:
-            chownIf(os.path.join(root, file), usr)

@@ -58,13 +58,14 @@ def cleanup(request):
 if "--collect-only" not in sys.argv:  # pragma: no cover
     import builtins
     import os
-    import shutil
 
     import kaithem
     import kaithem.src.config
+    from kaithem.src.fsutil import clear_dir_keep_mounts
 
-    if os.path.exists("/dev/shm/kaithem_tests"):
-        shutil.rmtree("/dev/shm/kaithem_tests")
+    # Clear the vardir but keep bind mounted caches such as the web
+    # resource cache, so they persist between test runs.
+    clear_dir_keep_mounts("/dev/shm/kaithem_tests")
 
     os.makedirs("/dev/shm/kaithem_tests/plugins/Test")
 
