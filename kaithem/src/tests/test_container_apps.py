@@ -1103,6 +1103,26 @@ def test_podman_env_recreates_missing_storage_conf(monkeypatch):
         shutil.rmtree(conf_root, ignore_errors=True)
 
 
+def test_per_process_conf_dirs_are_unique_and_pid_guarded():
+    """Each process gets its own conf dir, removed only by its owner."""
+    first = podman_util._per_process_conf_dir()
+    second = podman_util._per_process_conf_dir()
+    try:
+        assert first != second
+        assert os.path.basename(first).startswith("kaithem-podman-conf-")
+        assert os.path.isdir(first)
+        assert os.path.isdir(second)
+
+        # A forked child (different pid) must not remove the parent's dir.
+        podman_util._remove_per_process_conf_dir(first, os.getpid() + 1)
+        assert os.path.isdir(first)
+        podman_util._remove_per_process_conf_dir(first, os.getpid())
+        assert not os.path.exists(first)
+    finally:
+        shutil.rmtree(first, ignore_errors=True)
+        shutil.rmtree(second, ignore_errors=True)
+
+
 def test_podman_refuses_to_run_as_root(monkeypatch):
     """Rootful podman against rootless storage must fail before spawning."""
     spawned: list[list[str]] = []

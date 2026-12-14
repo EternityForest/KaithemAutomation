@@ -17,25 +17,39 @@ this module handles image pulling, failure alerts, and container cleanup.
   kaithem.api lifespan hook.
 - Helpers for listing, tagging, pulling, removing, pruning, exporting, and
   loading images back these tasks in the podman manager UI.
+- A portable OCI archive cache lives in ``<vardir>/.cache/oci`` alongside
+  (not inside) podman storage.  Pulls and uploads export to it in the
+  background; operations needing a missing image reinstall from the cache
+  first, falling back to the network.  Deleting an image also deletes its
+  cache entries.
+- On first podman use, the OS/podman version fingerprint beside the
+  storage is checked.  If it changed, ``podman system migrate`` runs
+  under a warning alert; if migration fails the storage dir is wiped and
+  rebuilt (images then reinstall from the cache).  All podman operations
+  block/queue until this setup check finishes.
 - Only rootless podman is supported (running as a normal user).  Spawning
   podman as root, or against a root-owned storage/conf dir, raises instead
   of silently corrupting the rootless storage.
 """
 
+import atexit
 import json
 import os
+import platform
+import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import traceback
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, cast
 
 import structlog
 from scullery import messagebus
 
 from kaithem.api.lifespan import at_shutdown
-from kaithem.src import alerts
+from kaithem.src import alerts, directories
 
 logger = structlog.get_logger(__name__)
 
@@ -56,6 +70,11 @@ PRUNE_MAX_AGE = "168h"
 # does not otherwise matter.
 PODMAN_CWD = "/"
 
+# The real Popen class, saved at import so ``_podman_run`` can cast to
+# ``Popen[bytes]`` even when a test double substitutes a plain callable
+# for ``subprocess.Popen`` (subscripting that callable would fail).
+_REAL_POPEN = subprocess.Popen
+
 if os.environ.get("KAITHEM_IS_TESTING") == "y":
     v = os.path.join(
         os.path.dirname(os.path.abspath(__file__)),
@@ -67,11 +86,37 @@ else:
 
 v = os.path.normpath(v)
 
+
 # Podman subprocesses run from "/" so a rootless re-exec can always chdir
 # back.  That means the small config files must live somewhere reachable
-# from "/" too.  The storage root itself can stay in the repo for tests
+# from "/" too.  The storage root itself can stay in the repo for tests.
+#
+# In test mode the conf dir must also be per-process: a fixed path under
+# /dev/shm is the *same* directory on the host and inside the dev
+# container (which bind-mounts the host /dev), yet the absolute storage
+# paths baked into the confs differ between the two sides
+# (~/.../.kaithem-podman-storage vs /workspace/...), so whichever side
+# rewrote the conf last silently won.  A unique mkdtemp dir per process
+# keeps the two sides apart while staying on the reachable tmpfs.  The
+# files are tiny and regenerated before every podman call, and the dir
+# is removed at exit.
+def _per_process_conf_dir() -> str:
+    try:
+        return tempfile.mkdtemp(prefix="kaithem-podman-conf-", dir="/dev/shm")
+    except OSError:
+        return tempfile.mkdtemp(prefix="kaithem-podman-conf-")
+
+
+def _remove_per_process_conf_dir(path: str, pid: int) -> None:
+    # Forked children inherit the atexit hook; only the process that
+    # created the dir may remove it.
+    if os.getpid() == pid:
+        shutil.rmtree(path, ignore_errors=True)
+
+
 if os.environ.get("KAITHEM_IS_TESTING") == "y":
-    CONF_DIR = "/dev/shm/kaithem-podman-conf"
+    CONF_DIR = _per_process_conf_dir()
+    atexit.register(_remove_per_process_conf_dir, CONF_DIR, os.getpid())
 else:
     CONF_DIR = os.path.join(v, "podman", "conf")
 
@@ -88,6 +133,12 @@ XDG_CONFIG_HOME = os.path.join(CONF_DIR, "xdg-config")
 # Scratch space for image archives.  Deliberately on disk (not the vardir,
 # which may be tmpfs) because exported images can be large.
 IMAGE_TMP_DIR = os.path.join(v, "tmp")
+
+# Portable OCI archive cache: one zstd:chunked tar per image reference and
+# architecture, under ``<vardir>/.cache/oci``.  Unlike podman storage this
+# is meant to move with the vardir to another machine/OS/podman version,
+# so the architecture is part of every cache path (see ``oci_cache_path``).
+OCI_CACHE_DIR = os.path.join(directories.vardir, ".cache", "oci")
 
 # Paths of the config files we hand to podman.  ``set_storage`` rewrites
 # storage.conf whenever the storage location changes without relying on
@@ -265,6 +316,119 @@ def resolve_image_name(image: str):
     return image
 
 
+# --- Portable OCI cache naming ------------------------------------------------
+#
+# The cache mirrors the registry path so it stays intelligible when the
+# vardir moves between machines:
+#
+#     hello-world        -> docker.io/library/hello-world/latest/amd64.tar
+#     alpine:3.19        -> docker.io/library/alpine/3.19/amd64.tar
+#     myhost:5000/a/b:v1 -> myhost-5000/a/b/v1/arm64.tar
+#
+# The leaf file is the architecture, so the same vardir can hold (and
+# serve) tars for several architectures without collisions.
+
+
+def oci_cache_dir() -> str:
+    """Root of the portable OCI archive cache."""
+    return OCI_CACHE_DIR
+
+
+_ARCH_ALIASES = {
+    "x86_64": "amd64",
+    "amd64": "amd64",
+    "aarch64": "arm64",
+    "arm64": "arm64",
+    "i386": "386",
+    "i686": "386",
+}
+
+
+def host_architecture() -> str:
+    """OCI architecture name (``amd64``, ``arm64``…) for this host."""
+    machine = platform.machine().lower()
+    return _ARCH_ALIASES.get(machine, machine or "unknown")
+
+
+def normalize_image_name(image: str) -> str:
+    """Fully qualify an image reference the way podman resolves it.
+
+    ``hello-world`` becomes ``docker.io/library/hello-world:latest`` and
+    ``myuser/app`` becomes ``docker.io/myuser/app:latest``; references
+    that already carry a registry (a ``.``/``:`` in the first component,
+    or ``localhost``) are kept.  A missing tag means ``:latest``; a
+    digest reference keeps its digest.
+    """
+    if not image:
+        raise ValueError("Image must be provided")
+    ref = image.strip()
+    digest = ""
+    if "@" in ref:
+        ref, digest = ref.split("@", 1)
+    tag = "latest"
+    slash = ref.rfind("/")
+    colon = ref.rfind(":")
+    if colon > slash:
+        tag = ref[colon + 1 :]
+        ref = ref[:colon]
+    parts = [p for p in ref.split("/") if p not in ("", ".")]
+    if not parts:
+        raise ValueError("Image must be provided")
+    if len(parts) == 1:
+        parts = ["docker.io", "library", parts[0]]
+    elif (
+        "." not in parts[0] and ":" not in parts[0] and parts[0] != "localhost"
+    ):
+        parts = ["docker.io", *parts]
+    repo = "/".join(parts)
+    return f"{repo}@{digest}" if digest else f"{repo}:{tag}"
+
+
+_UNSAFE_CACHE_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _cache_component(component: str) -> str:
+    """Make one path component filesystem-safe (and never ``.``/``..``)."""
+    cleaned = _UNSAFE_CACHE_CHARS.sub("-", component).strip("-")
+    if cleaned in ("", ".", ".."):
+        return "_"
+    return cleaned
+
+
+def oci_cache_path(image: str, arch: str | None = None) -> str:
+    """Cache tar path for ``image`` (defaults to this host's architecture)."""
+    normalized = normalize_image_name(image)
+    if "@" in normalized:
+        repo, tag = normalized.split("@", 1)
+    else:
+        repo, tag = normalized.rsplit(":", 1)
+    parts = [_cache_component(p) for p in repo.split("/")]
+    leaf = f"{_cache_component(arch or host_architecture())}.tar"
+    return os.path.join(oci_cache_dir(), *parts, _cache_component(tag), leaf)
+
+
+def _delete_cache_for_image(image: str) -> None:
+    """Delete every cached arch tar for one image reference (and tag).
+
+    Other tags of the same repository, and cache entries for other
+    images, are left alone.  Empty parent directories up to the cache
+    root are pruned so the cache does not accumulate husks.
+    """
+    try:
+        tag_dir = os.path.dirname(oci_cache_path(image))
+    except ValueError:
+        return
+    shutil.rmtree(tag_dir, ignore_errors=True)
+    root = os.path.abspath(oci_cache_dir())
+    parent = os.path.abspath(os.path.dirname(tag_dir))
+    while parent != root and parent.startswith(root + os.sep):
+        try:
+            os.rmdir(parent)
+        except OSError:
+            break
+        parent = os.path.dirname(parent)
+
+
 def _podman(*args: str) -> list[str]:
     podman = shutil.which("podman")
     if not podman:
@@ -307,6 +471,11 @@ def _refuse_root_podman() -> None:
 
 def _podman_env(env: dict[str, str] | None = None) -> dict[str, str]:
     """Environment for a podman subprocess, pinned to an accessible cwd."""
+    # Every podman subprocess funnels through here, so this is the gate:
+    # callers block/queue until the storage setup check (migration or
+    # wipe-and-rebuild) has finished.  The setup thread itself bypasses
+    # via a thread-local flag (see ``_wait_ready``).
+    _wait_ready()
     _refuse_root_podman()
     try:
         # ``/dev/shm`` (test conf dir) can be cleared under a running
@@ -330,14 +499,19 @@ def _podman_env(env: dict[str, str] | None = None) -> dict[str, str]:
 def _podman_run(
     *args: str, env: dict[str, str] | None = None, **kwargs: Any
 ) -> subprocess.Popen[bytes]:
-    return subprocess.Popen[bytes](
-        _podman(*args),
-        env=_podman_env(env),
-        cwd=PODMAN_CWD,
-        stdout=subprocess.PIPE,
-        stdin=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        **kwargs,
+    # Not ``subprocess.Popen[bytes](...)``: the runtime subscript breaks
+    # callers/test doubles that substitute a plain callable for Popen.
+    return cast(
+        _REAL_POPEN[bytes],
+        subprocess.Popen(
+            _podman(*args),
+            env=_podman_env(env),
+            cwd=PODMAN_CWD,
+            stdout=subprocess.PIPE,
+            stdin=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            **kwargs,
+        ),
     )
 
 
@@ -359,6 +533,245 @@ def _alert(name: str, priority: str, description: str) -> None:
         )
     except Exception:
         logger.exception("Failed to raise alert")
+
+
+# --- Storage fingerprint, migration, and the setup gate ----------------------
+#
+# Podman storage is only guaranteed compatible with the OS/podman version
+# that created it.  A fingerprint of that version is kept beside the
+# storage (host-local state, deliberately *not* in the portable vardir
+# cache).  The first podman operation of a process checks it: matching
+# fingerprints proceed immediately; a changed fingerprint runs
+# ``podman system migrate`` under a warning alert while every other
+# podman caller blocks on ``_setup_lock``.  If migration fails, the whole
+# storage dir is wiped and rebuilt — images reinstall from the OCI cache
+# (or the web) on demand.
+
+_setup_lock = threading.Lock()
+_setup_done = threading.Event()
+_setup_tls = threading.local()
+
+
+def _fingerprint_path() -> str:
+    """Where the storage fingerprint lives for the current storage path."""
+    storage = os.path.abspath(env_extras["KAITHEM_PODMAN_STORAGE"])
+    return os.path.join(os.path.dirname(storage), ".storage-fingerprint.json")
+
+
+def _podman_version() -> str:
+    """Version string of the local podman binary (raises if unavailable)."""
+    out = _podman_quick_run("version", "--format", "{{.Client.Version}}")
+    version = out.strip().splitlines()[0].strip() if out.strip() else ""
+    if not version:
+        raise RuntimeError("Could not determine podman version")
+    return version
+
+
+def _os_fingerprint() -> str:
+    """``id:version`` of the host OS, e.g. ``ubuntu:24.04``."""
+    try:
+        release = platform.freedesktop_os_release()
+    except (AttributeError, OSError, ValueError):
+        release = {}
+    os_id = release.get("ID") or platform.system().lower()
+    version = release.get("VERSION_ID") or platform.release()
+    return f"{os_id}:{version}"
+
+
+def _current_fingerprint() -> dict[str, str]:
+    return {
+        "podman": _podman_version(),
+        "os": _os_fingerprint(),
+        "arch": host_architecture(),
+    }
+
+
+def _read_fingerprint() -> dict[str, str] | None:
+    try:
+        with open(_fingerprint_path()) as handle:
+            data = json.load(handle)
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _write_fingerprint(fingerprint: dict[str, str]) -> None:
+    # Best-effort: sandboxed/test environments may forbid the write; the
+    # next process simply re-records (or re-checks) then.
+    path = _fingerprint_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as handle:
+            json.dump(fingerprint, handle, sort_keys=True)
+    except Exception:
+        logger.debug("Could not write podman fingerprint", exc_info=True)
+
+
+def _run_system_migrate() -> str:
+    """Run podman's own storage/container migration for this version."""
+    return _podman_quick_run("system", "migrate")
+
+
+def _wipe_storage() -> None:
+    """Remove the entire podman storage dir and recreate it empty.
+
+    ``podman system reset`` goes first: it stops/removes containers and
+    deletes images/volumes through podman itself, which matters because
+    rootless overlay trees contain directories owned by mapped
+    subordinate UIDs that this process cannot chmod or unlink (a plain
+    ``shutil.rmtree`` from here fails on them).  Anything reset leaves
+    behind is removed with ``podman unshare rm`` for the same reason.
+    This process's tracked-container registry is cleared (those
+    containers no longer exist), config files are regenerated, and the
+    portable OCI cache in the vardir is untouched, so images reinstall
+    from there afterwards.
+    """
+    storage = os.path.abspath(env_extras["KAITHEM_PODMAN_STORAGE"])
+    if storage in (
+        os.path.abspath("/"),
+        os.path.abspath(os.path.expanduser("~")),
+    ):
+        raise RuntimeError(
+            f"Refusing to wipe unsafe podman storage path {storage}"
+        )
+
+    try:
+        _podman_quick_run("system", "reset", "--force")
+    except Exception:
+        logger.debug(
+            "podman system reset failed before storage wipe", exc_info=True
+        )
+
+    shutil.rmtree(storage, ignore_errors=True)
+    if os.path.exists(storage):
+        # Leftover overlay files owned by mapped UIDs: delete them from
+        # inside a podman user namespace, where we hold the mapped root.
+        try:
+            subprocess.run(
+                _podman("unshare", "rm", "-rf", storage),
+                env=_podman_env(),
+                cwd=PODMAN_CWD,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=120,
+                check=False,
+            )
+        except Exception:
+            logger.debug("podman unshare cleanup failed", exc_info=True)
+        shutil.rmtree(storage, ignore_errors=True)
+    if os.path.exists(storage):
+        raise RuntimeError(f"Could not wipe podman storage dir {storage}")
+    os.makedirs(storage, exist_ok=True)
+
+    with _running_lock:
+        _running.clear()
+        _running_names.clear()
+
+    _ensure_podman_conf(storage)
+
+
+def _run_setup_check() -> bool:
+    """Check the fingerprint; migrate (or wipe) if OS/podman changed.
+
+    Returns True if a migration or wipe was performed.  Unknown-current
+    (podman missing/unusable) fails open: log and let later operations
+    surface the real error, rather than wiping storage blind.
+    """
+    try:
+        current = _current_fingerprint()
+    except Exception:
+        logger.debug(
+            "Skipping podman storage check: cannot determine current version",
+            exc_info=True,
+        )
+        return False
+
+    saved = _read_fingerprint()
+    if saved == current:
+        return False
+    if saved is None:
+        # First run (or a pre-cache install): nothing trustworthy to
+        # migrate from, so just record the fingerprint.
+        _write_fingerprint(current)
+        return False
+
+    logger.info(
+        "Podman/OS version changed (%s -> %s); migrating storage",
+        saved,
+        current,
+    )
+    alert = alerts.Alert(
+        "podman_storage_migration",
+        priority="warning",
+        description=(
+            "Podman or OS version changed. Migrating container storage; "
+            "container operations are paused until it finishes."
+        ),
+    )
+    alert.trip()
+    try:
+        try:
+            _run_system_migrate()
+        except Exception:
+            logger.exception(
+                "Podman storage migration failed; wiping storage and "
+                "reinstalling images from cache"
+            )
+            _alert(
+                "podman_storage_migration",
+                "error",
+                "Podman storage migration failed; storage was wiped and "
+                "images will be reinstalled from the local cache.",
+            )
+            _wipe_storage()
+        _write_fingerprint(current)
+        return True
+    finally:
+        alert.clear()
+
+
+def _wait_ready() -> None:
+    """Block until the storage setup check has run exactly once.
+
+    The first caller runs the check itself (the podman calls it makes
+    bypass this gate via a thread-local flag); concurrent callers queue
+    on the lock behind it.
+    """
+    if _setup_done.is_set() or getattr(_setup_tls, "active", False):
+        return
+    with _setup_lock:
+        if _setup_done.is_set():
+            return
+        _setup_tls.active = True
+        try:
+            _run_setup_check()
+        except Exception:
+            logger.exception("Podman storage setup check failed")
+        finally:
+            _setup_tls.active = False
+            _setup_done.set()
+
+
+def run_migration_check(force: bool = False) -> bool:
+    """Run the storage fingerprint/migration check now, blocking.
+
+    Normally a no-op once the first podman operation has run the check.
+    With ``force=True`` the check re-runs immediately (e.g. a test that
+    tampered with the fingerprint).  Returns True if a migration or
+    storage wipe was performed.
+    """
+    if getattr(_setup_tls, "active", False):
+        return _run_setup_check()
+    with _setup_lock:
+        if _setup_done.is_set() and not force:
+            return False
+        _setup_tls.active = True
+        try:
+            migrated = _run_setup_check()
+        finally:
+            _setup_tls.active = False
+            _setup_done.set()
+        return migrated
 
 
 def _image_exists(image: str) -> bool:
@@ -387,6 +800,139 @@ def _pull_image(image: str) -> None:
         raise RuntimeError(f"Failed to pull image {image}")
     else:
         alert.clear()
+        # Refresh the portable cache copy in the background; a failure
+        # there must not fail this pull.
+        _schedule_cache_export(image)
+
+
+def _load_archive(path: str) -> str:
+    """Load an OCI archive into local storage, returning podman output."""
+    return _podman_quick_run("load", "-i", path)
+
+
+_image_locks: dict[str, threading.Lock] = {}
+_image_locks_lock = threading.Lock()
+
+
+def _image_lock_for(key: str) -> threading.Lock:
+    with _image_locks_lock:
+        return _image_locks.setdefault(key, threading.Lock())
+
+
+def ensure_image(image: str) -> str:
+    """Make ``image`` available locally, reinstalling it if missing.
+
+    Preference order: already local, then the portable OCI cache in the
+    vardir, then the network (which also schedules a background cache
+    export).  A cache tar that fails to load is discarded and the
+    network is used.  Returns the normalized image reference.
+    """
+    if not image:
+        raise ValueError("Image must be provided")
+    resolved = resolve_image_name(image)
+    normalized = normalize_image_name(image)
+    # Serialize concurrent reinstalls of the same image (e.g. several
+    # container apps starting at once after a storage wipe).
+    with _image_lock_for(normalized):
+        if _image_exists(resolved):
+            return normalized
+
+        cache_path = oci_cache_path(normalized)
+        if os.path.isfile(cache_path):
+            try:
+                _load_archive(cache_path)
+            except Exception:
+                logger.exception(
+                    "Cached image %s failed to load; discarding it", normalized
+                )
+                _alert(
+                    f"podman_cache_{normalized}",
+                    "error",
+                    f"Cached image {normalized} could not be loaded; "
+                    "it was discarded and will be pulled again.",
+                )
+                try:
+                    os.remove(cache_path)
+                except OSError:
+                    pass
+            else:
+                return normalized
+
+        _pull_image(normalized)
+        return normalized
+
+
+# --- Background OCI cache exports ---------------------------------------------
+
+_cache_export_pending: set[str] = set()
+_cache_export_lock = threading.Lock()
+_cache_export_event = threading.Event()
+_cache_worker_started = False
+
+
+def _schedule_cache_export(image: str) -> None:
+    """Export ``image`` to the OCI cache in the background (coalesced)."""
+    global _cache_worker_started
+    try:
+        normalized = normalize_image_name(image)
+    except ValueError:
+        return
+    with _cache_export_lock:
+        _cache_export_pending.add(normalized)
+        start_worker = not _cache_worker_started
+        _cache_worker_started = True
+    _cache_export_event.set()
+    if start_worker:
+        threading.Thread(
+            target=_cache_export_loop, daemon=True, name="podman_cache_export"
+        ).start()
+
+
+def _cache_export_loop() -> None:
+    while True:
+        _cache_export_event.wait()
+        _cache_export_event.clear()
+        # Coalesce bursts of pulls/uploads into one export pass.
+        time.sleep(1.0)
+        with _cache_export_lock:
+            batch = sorted(_cache_export_pending)
+            _cache_export_pending.clear()
+        for image in batch:
+            _export_image_to_cache(image)
+
+
+def _export_image_to_cache(image: str) -> None:
+    """Write ``image`` to its cache path atomically; never raises."""
+    arch = host_architecture()
+    try:
+        arch = image_architecture(image) or arch
+    except Exception:
+        logger.debug(
+            "Could not inspect cached image %s arch", image, exc_info=True
+        )
+    destination = oci_cache_path(image, arch)
+    os.makedirs(os.path.dirname(destination), exist_ok=True)
+    # Write beside the destination and rename, so a crash mid-export
+    # never leaves a partial tar that looks like a valid cache entry.
+    temporary = f"{destination}.part-{os.getpid()}-{threading.get_ident()}"
+    try:
+        try:
+            os.remove(temporary)
+        except OSError:
+            pass
+        _export_image_file(normalize_image_name(image), temporary)
+        os.replace(temporary, destination)
+    except Exception:
+        logger.exception("Failed to export image %s to OCI cache", image)
+        _alert(
+            f"podman_cache_export_{image}",
+            "error",
+            f"Could not export image {image} to the local OCI cache.",
+        )
+        try:
+            os.remove(temporary)
+        except OSError:
+            pass
 
 
 def list_images() -> list[dict[str, Any]]:
@@ -424,9 +970,14 @@ def list_images() -> list[dict[str, Any]]:
 
 
 def image_architecture(image: str) -> str:
-    """Return the architecture (e.g. ``amd64``) of a local image."""
+    """Return the architecture (e.g. ``amd64``) of an image.
+
+    A missing image is installed first (cache before web), so this only
+    fails if the image cannot be obtained at all.
+    """
     if not image:
         raise ValueError("Image must be provided")
+    ensure_image(image)
     out = _podman_quick_run(
         "image", "inspect", "--format", "{{.Architecture}}", image
     )
@@ -444,8 +995,7 @@ def get_image_arch(image: str) -> str:
     if not image:
         raise ValueError("Image must be provided")
     resolved = resolve_image_name(image)
-    if not _image_exists(resolved):
-        _pull_image(resolved)
+    ensure_image(resolved)
     return image_architecture(resolved)
 
 
@@ -455,23 +1005,43 @@ def add_image_tag(image: str, new_tag: str) -> None:
         raise ValueError("Image must be provided")
     if not new_tag:
         raise ValueError("New tag must be provided")
+    ensure_image(image)
     _podman_quick_run("tag", image, new_tag)
+    # The new name needs its own cache entry so later reinstalls by that
+    # name hit the cache too.
+    _schedule_cache_export(normalize_image_name(new_tag))
 
 
 def pull_image(image: str) -> None:
-    """Pull the latest version of an image by tag, showing a progress alert."""
+    """Pull the latest version of an image by tag, showing a progress alert.
+
+    This is an explicit user request for a fresh copy, so it always
+    goes to the network (unlike auto-pulls, which prefer the OCI cache)
+    and refreshes the cache entry in the background afterwards.
+    """
     if not image:
         raise ValueError("Image must be provided")
     _pull_image(image)
+
+
+def _local_image_names() -> set[str]:
+    """All names currently present in local storage (empty on error)."""
+    try:
+        return {name for entry in list_images() for name in entry["names"]}
+    except Exception:
+        logger.debug("Could not list local images", exc_info=True)
+        return set()
 
 
 def prune(max_age: str = PRUNE_MAX_AGE) -> dict[str, str]:
     """Remove stopped containers and unused images older than ``max_age``.
 
     ``max_age`` is a podman duration such as ``"168h"`` (one week).  Running
-    containers are never pruned.  Returns the podman output for each step.
+    containers are never pruned.  Cache entries for images this removes
+    are deleted too.  Returns the podman output for each step.
     """
-    return {
+    names_before = _local_image_names()
+    results = {
         "containers": _podman_quick_run(
             "container", "prune", "--force", "--filter", f"until={max_age}"
         ),
@@ -479,18 +1049,13 @@ def prune(max_age: str = PRUNE_MAX_AGE) -> dict[str, str]:
             "image", "prune", "--all", "--force", "--filter", f"until={max_age}"
         ),
     }
+    for name in names_before - _local_image_names():
+        _delete_cache_for_image(name)
+    return results
 
 
-def export_image(image: str, path: str) -> None:
-    """Write ``image`` to ``path`` as an OCI archive with zstd:chunked layers.
-
-    The image's reference is preserved inside the archive so ``load_image``
-    can restore the tag.
-    """
-    if not image:
-        raise ValueError("Image must be provided")
-    if not path:
-        raise ValueError("Destination path must be provided")
+def _export_image_file(image: str, path: str) -> None:
+    """Export ``image`` to ``path``; the podman call shared by all exports."""
     _podman_quick_run(
         "push",
         "--compression-format",
@@ -500,11 +1065,53 @@ def export_image(image: str, path: str) -> None:
     )
 
 
+def export_image(image: str, path: str) -> None:
+    """Write ``image`` to ``path`` as an OCI archive with zstd:chunked layers.
+
+    The image's reference is preserved inside the archive so ``load_image``
+    can restore the tag.  A missing image is installed first (cache
+    before web).
+    """
+    if not image:
+        raise ValueError("Image must be provided")
+    if not path:
+        raise ValueError("Destination path must be provided")
+    ensure_image(image)
+    _export_image_file(image, path)
+
+
 def load_image(path: str) -> str:
-    """Load an image from an archive produced by :func:`export_image`."""
+    """Load an image from an archive produced by :func:`export_image`.
+
+    Images the archive introduces (or renames) are exported to the
+    portable OCI cache in the background, so an uploaded image can be
+    reinstalled later without re-uploading it.
+    """
     if not path:
         raise ValueError("Archive path must be provided")
-    return _podman_quick_run("load", "-i", path)
+
+    def snapshot() -> dict[str, set[str]]:
+        try:
+            return {entry["id"]: set(entry["names"]) for entry in list_images()}
+        except Exception:
+            logger.debug("Could not snapshot images around load", exc_info=True)
+            return {}
+
+    before = snapshot()
+    output = _load_archive(path)
+    to_schedule: set[str] = set()
+    for image_id, names in snapshot().items():
+        for name in names - before.get(image_id, set()):
+            to_schedule.add(name)
+        # An archive replacing an existing image under the same name
+        # introduces no new names; still (re)populate a missing cache
+        # entry for it.
+        for name in names:
+            if not os.path.isfile(oci_cache_path(name)):
+                to_schedule.add(name)
+    for name in sorted(to_schedule):
+        _schedule_cache_export(name)
+    return output
 
 
 def remove_image(image: str) -> str:
@@ -513,10 +1120,34 @@ def remove_image(image: str) -> str:
     If the image still has other tags, only the given reference is removed
     and the underlying image is kept; it is deleted once its last tag goes
     away.  Podman refuses to remove an image in use by a container.
+    Cache entries for names that are gone afterwards are deleted too;
+    a name that still exists locally keeps its cache entry.
     """
     if not image:
         raise ValueError("Image must be provided")
-    return _podman_quick_run("rmi", image)
+
+    candidate_names: list[str] = []
+    try:
+        for entry in list_images():
+            if image in entry["names"] or entry["id"] == image:
+                candidate_names = list(entry["names"])
+                break
+    except Exception:
+        logger.debug(
+            "Could not resolve names for image %s", image, exc_info=True
+        )
+    if not candidate_names:
+        candidate_names = [image]
+
+    output = _podman_quick_run("rmi", image)
+    for name in candidate_names:
+        try:
+            still_present = _image_exists(name)
+        except Exception:
+            still_present = False
+        if not still_present:
+            _delete_cache_for_image(name)
+    return output
 
 
 def _container_name(name: str) -> str:
@@ -583,6 +1214,11 @@ def run_container(
                     f"Binding path {host} does not exist",
                 )
                 raise RuntimeError(f"Binding path {host} does not exist")
+
+    # Install the image before spawning: from the OCI cache if we have
+    # it, else from the network.  ``--pull=missing`` below remains as a
+    # backstop, but normally finds the image already local.
+    ensure_image(image)
 
     cmd = _podman(
         "run",

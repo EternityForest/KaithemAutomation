@@ -2,21 +2,15 @@
 # SPDX-License-Identifier: GPL-3.0-only
 
 import datetime
-import re
+import functools
 import time
+from zoneinfo import ZoneInfo
 
 import pytz
 from scullery.units import *  # noqa
 from scullery.units import convert, unit_types  # noqa
 
 from . import auth, pages
-
-try:
-    from zoneinfo import ZoneInfo
-except Exception:
-    ZoneInfo = None
-
-import functools
 
 time_as_seconds = {
     "year": 60 * 60 * 24 * 365,
@@ -52,22 +46,6 @@ time_as_seconds_abbr = {
     "ps": 0.000000000001,
     "fs": 0.000000000000001,
 }
-
-
-def time_interval_from_string(s):
-    """Take a string like '10 hours' or 'five minutes 32 milliseconds'
-    or '1 year and 1 day' to a number of seconds"""
-    regex = (
-        r"([0-9]*)\D*?(year|month|week|day|hour|minute|second|millisecond)s?"
-    )
-    r = re.compile(regex)
-    m = r.finditer(s)
-    total = 0
-    for i in m:
-        multiplier = time_as_seconds[i.group(2).strip()]
-        number = float(i.group(1))
-        total += number * multiplier
-    return total
 
 
 def format_time_interval_abbr(t, max_units, clock=False):
@@ -117,28 +95,6 @@ def format_time_interval_abbr(t, max_units, clock=False):
 
 
 format_time_interval = format_time_interval_abbr
-
-
-def str_to_int_si_multipliers(s):
-    """Take a string of the form number[k|m|g] or just number and convert to an actual number
-    '0'-> 0, '5k'->5000 etc. Does not do division!!!! m is mega not milli!!!"""
-    s = s.lower()
-    # This piece of code interprets a string like 89m or 50k as a number like 89 millon or 50,000
-    if s.endswith("k"):
-        return int(s[:-1]) * 1000
-    elif s.endswith("m"):
-        return int(s[:-1]) * 1000_000
-    elif s.endswith("g"):
-        return int(s[:-1]) * 1000_000_000
-    else:
-        return int(s[:-1])
-
-
-def iround(number, digits):
-    if (number - int(number) == 0) or (digits == 0):
-        return int(number)
-    else:
-        return round(number, digits)
 
 
 # Thanks OP and fdemmer

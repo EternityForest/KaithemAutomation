@@ -1,0 +1,784 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Tests for podman_util's OCI cache, migration gate, and image lifecycle.
+
+Unit tests mock the podman subprocess seams.  The hello-world test at
+the bottom is a real integration test (skipped without a podman
+binary): it pulls from the web once, verifies the background cache
+export, forces a failing migration, verifies the storage wipe, and
+verifies reinstall from cache and then from the web again.
+"""
+
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from kaithem.src import podman_util
+
+# Captured before any fixture monkeypatching replaces it.
+_REAL_SCHEDULE_CACHE_EXPORT = podman_util._schedule_cache_export
+
+
+class _FakeAlert:
+    instances: list["_FakeAlert"] = []
+
+    def __init__(self, name, **kwargs):
+        self.name = name
+        self.kwargs = kwargs
+        self.tripped = False
+        self.cleared = False
+        _FakeAlert.instances.append(self)
+
+    def trip(self):
+        self.tripped = True
+
+    def clear(self):
+        self.cleared = True
+
+
+@pytest.fixture
+def sandbox(monkeypatch):
+    """Isolated storage + OCI cache under /dev/shm, exports recorded."""
+    os.makedirs("/dev/shm/kaithem_tests", exist_ok=True)
+    root = Path(tempfile.mkdtemp(dir="/dev/shm/kaithem_tests"))
+    scheduled: list[str] = []
+    was_setup_done = podman_util._setup_done.is_set()
+    podman_util._setup_done.set()
+    monkeypatch.setattr(
+        podman_util, "OCI_CACHE_DIR", str(root / ".cache" / "oci")
+    )
+    monkeypatch.setitem(
+        podman_util.env_extras,
+        "KAITHEM_PODMAN_STORAGE",
+        str(root / "podman" / "storage"),
+    )
+    monkeypatch.setattr(podman_util, "_schedule_cache_export", scheduled.append)
+    try:
+        yield root, scheduled
+    finally:
+        if was_setup_done:
+            podman_util._setup_done.set()
+        else:
+            podman_util._setup_done.clear()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def _touch(path: Path, content: bytes = b"tar") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    return path
+
+
+# -- Cache naming -------------------------------------------------------
+
+
+def test_normalize_image_name_expands_shorthand():
+    assert (
+        podman_util.normalize_image_name("hello-world")
+        == "docker.io/library/hello-world:latest"
+    )
+    assert (
+        podman_util.normalize_image_name("alpine:3.19")
+        == "docker.io/library/alpine:3.19"
+    )
+    assert (
+        podman_util.normalize_image_name("myuser/app:v1")
+        == "docker.io/myuser/app:v1"
+    )
+    assert (
+        podman_util.normalize_image_name("docker.io/library/python:3-slim")
+        == "docker.io/library/python:3-slim"
+    )
+    assert (
+        podman_util.normalize_image_name("localhost:5000/foo/bar")
+        == "localhost:5000/foo/bar:latest"
+    )
+
+
+def test_oci_cache_path_mirrors_registry_with_arch_leaf(sandbox):
+    root, _scheduled = sandbox
+    base = root / ".cache" / "oci"
+    assert podman_util.oci_cache_path("hello-world", "amd64") == str(
+        base / "docker.io/library/hello-world/latest/amd64.tar"
+    )
+    assert podman_util.oci_cache_path("alpine:3.19", "arm64") == str(
+        base / "docker.io/library/alpine/3.19/arm64.tar"
+    )
+    assert podman_util.oci_cache_path("myhost:5000/foo/bar:v1", "amd64") == str(
+        base / "myhost-5000/foo/bar/v1/amd64.tar"
+    )
+    digest = "sha256:" + "ab" * 32
+    assert podman_util.oci_cache_path(f"python@{digest}", "amd64") == str(
+        base / f"docker.io/library/python/sha256-{'ab' * 32}/amd64.tar"
+    )
+    # Default leaf is this host's architecture.
+    default = podman_util.oci_cache_path("hello-world")
+    assert default.endswith(f"/{podman_util.host_architecture()}.tar")
+
+
+def test_oci_cache_path_cannot_escape_cache_root(sandbox):
+    root, _scheduled = sandbox
+    for nasty in ("../evil:latest", "a/../../evil:v1", "a//b:v1"):
+        path = Path(podman_util.oci_cache_path(nasty))
+        resolved_root = (root / ".cache" / "oci").resolve()
+        assert resolved_root in path.resolve().parents
+        assert ".." not in path.parts
+
+
+def test_delete_cache_for_image_removes_all_arches_of_one_tag(sandbox):
+    root, _scheduled = sandbox
+    latest_amd = _touch(
+        Path(podman_util.oci_cache_path("hello-world:latest", "amd64"))
+    )
+    latest_arm = _touch(
+        Path(podman_util.oci_cache_path("hello-world:latest", "arm64"))
+    )
+    other_tag = _touch(
+        Path(podman_util.oci_cache_path("hello-world:v1", "amd64"))
+    )
+    other_image = _touch(Path(podman_util.oci_cache_path("alpine", "amd64")))
+
+    podman_util._delete_cache_for_image("hello-world:latest")
+
+    assert not latest_amd.exists()
+    assert not latest_arm.exists()
+    assert other_tag.exists()
+    assert other_image.exists()
+
+
+# -- ensure_image: cache first, then web ---------------------------------
+
+
+def test_ensure_image_prefers_cache_over_web(sandbox, monkeypatch):
+    _root, _scheduled = sandbox
+    cache_path = _touch(Path(podman_util.oci_cache_path("hello-world")))
+    loads: list[str] = []
+    pulls: list[str] = []
+    monkeypatch.setattr(podman_util, "_image_exists", lambda image: False)
+    monkeypatch.setattr(
+        podman_util, "_load_archive", lambda path: loads.append(path) or ""
+    )
+    monkeypatch.setattr(
+        podman_util, "_pull_image", lambda image: pulls.append(image)
+    )
+
+    result = podman_util.ensure_image("hello-world")
+
+    assert result == "docker.io/library/hello-world:latest"
+    assert loads == [str(cache_path)]
+    assert pulls == []
+
+
+def test_ensure_image_pulls_from_web_without_cache(sandbox, monkeypatch):
+    _root, _scheduled = sandbox
+    loads: list[str] = []
+    pulls: list[str] = []
+    monkeypatch.setattr(podman_util, "_image_exists", lambda image: False)
+    monkeypatch.setattr(
+        podman_util, "_load_archive", lambda path: loads.append(path) or ""
+    )
+    monkeypatch.setattr(
+        podman_util, "_pull_image", lambda image: pulls.append(image)
+    )
+
+    podman_util.ensure_image("alpine")
+
+    assert loads == []
+    assert pulls == ["docker.io/library/alpine:latest"]
+
+
+def test_ensure_image_discards_corrupt_cache_and_pulls(sandbox, monkeypatch):
+    _root, _scheduled = sandbox
+    cache_path = _touch(Path(podman_util.oci_cache_path("hello-world")))
+    pulls: list[str] = []
+
+    def failing_load(path):
+        raise RuntimeError("corrupt archive")
+
+    monkeypatch.setattr(podman_util, "_image_exists", lambda image: False)
+    monkeypatch.setattr(podman_util, "_load_archive", failing_load)
+    monkeypatch.setattr(
+        podman_util, "_pull_image", lambda image: pulls.append(image)
+    )
+    monkeypatch.setattr(podman_util, "_alert", lambda *args: None)
+
+    podman_util.ensure_image("hello-world")
+
+    assert not cache_path.exists()
+    assert pulls == ["docker.io/library/hello-world:latest"]
+
+
+def test_ensure_image_noop_when_already_local(sandbox, monkeypatch):
+    _root, _scheduled = sandbox
+    pulls: list[str] = []
+    monkeypatch.setattr(podman_util, "_image_exists", lambda image: True)
+    monkeypatch.setattr(
+        podman_util, "_pull_image", lambda image: pulls.append(image)
+    )
+
+    assert (
+        podman_util.ensure_image("alpine") == "docker.io/library/alpine:latest"
+    )
+    assert pulls == []
+
+
+# -- Background cache export triggers ------------------------------------
+
+
+def test_pull_image_schedules_cache_export(sandbox, monkeypatch):
+    _root, scheduled = sandbox
+    _FakeAlert.instances.clear()
+    monkeypatch.setattr(podman_util.alerts, "Alert", _FakeAlert)
+    monkeypatch.setattr(podman_util, "_podman_quick_run", lambda *args: "")
+
+    podman_util.pull_image("docker.io/library/alpine:latest")
+
+    assert scheduled == ["docker.io/library/alpine:latest"]
+
+
+def test_add_image_tag_schedules_export_for_new_tag(sandbox, monkeypatch):
+    _root, scheduled = sandbox
+    ensured: list[str] = []
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(
+        podman_util, "ensure_image", lambda image: ensured.append(image)
+    )
+    monkeypatch.setattr(
+        podman_util,
+        "_podman_quick_run",
+        lambda *args: calls.append(args) or "",
+    )
+
+    podman_util.add_image_tag("alpine:3.19", "alpine:mytag")
+
+    assert ensured == ["alpine:3.19"]
+    assert calls == [("tag", "alpine:3.19", "alpine:mytag")]
+    assert scheduled == ["docker.io/library/alpine:mytag"]
+
+
+def test_load_image_schedules_exports_for_loaded_images(sandbox, monkeypatch):
+    _root, scheduled = sandbox
+    _touch(Path(podman_util.oci_cache_path("alpine")))
+    before = [{"id": "1", "names": ["docker.io/library/alpine:latest"]}]
+    after = before + [
+        {"id": "2", "names": ["docker.io/library/hello-world:latest"]}
+    ]
+    snapshots = iter([before, after])
+    monkeypatch.setattr(podman_util, "list_images", lambda: next(snapshots))
+    monkeypatch.setattr(podman_util, "_load_archive", lambda path: "loaded")
+
+    assert podman_util.load_image("/some/archive.tar") == "loaded"
+    assert scheduled == ["docker.io/library/hello-world:latest"]
+
+
+def test_export_image_to_cache_writes_atomically(sandbox, monkeypatch):
+    _root, _scheduled = sandbox
+    monkeypatch.setattr(
+        podman_util, "image_architecture", lambda image: "arm64"
+    )
+
+    def fake_export(image, path):
+        Path(path).write_bytes(b"archive-bytes")
+
+    monkeypatch.setattr(podman_util, "_export_image_file", fake_export)
+    monkeypatch.setattr(podman_util, "_alert", lambda *args: None)
+
+    podman_util._export_image_to_cache("hello-world")
+
+    destination = Path(podman_util.oci_cache_path("hello-world", "arm64"))
+    assert destination.read_bytes() == b"archive-bytes"
+    assert not list(destination.parent.glob("*.part-*"))
+
+
+def test_export_image_to_cache_failure_leaves_no_partial(sandbox, monkeypatch):
+    _root, _scheduled = sandbox
+    monkeypatch.setattr(
+        podman_util, "image_architecture", lambda image: "amd64"
+    )
+
+    def failing_export(image, path):
+        Path(path).write_bytes(b"partial")
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(podman_util, "_export_image_file", failing_export)
+    monkeypatch.setattr(podman_util, "_alert", lambda *args: None)
+
+    podman_util._export_image_to_cache("hello-world")  # must not raise
+
+    destination = Path(podman_util.oci_cache_path("hello-world", "amd64"))
+    assert not destination.exists()
+    assert not list(destination.parent.glob("*.part-*"))
+
+
+def test_schedule_cache_export_dedupes_pending(sandbox, monkeypatch):
+    _root, _scheduled = sandbox
+    # The fixture replaced the scheduler with a recorder; restore the
+    # real one but keep the worker from starting.
+    real_schedule = _REAL_SCHEDULE_CACHE_EXPORT
+    monkeypatch.setattr(podman_util, "_schedule_cache_export", real_schedule)
+    monkeypatch.setattr(podman_util, "_cache_worker_started", True)
+    podman_util._cache_export_pending.clear()
+    podman_util._cache_export_event.clear()
+    try:
+        real_schedule("alpine")
+        real_schedule("docker.io/library/alpine:latest")
+        assert podman_util._cache_export_pending == {
+            "docker.io/library/alpine:latest"
+        }
+    finally:
+        podman_util._cache_export_pending.clear()
+        podman_util._cache_export_event.clear()
+
+
+# -- Deletion removes cache -----------------------------------------------
+
+
+def test_remove_image_deletes_cache_for_removed_name(sandbox, monkeypatch):
+    _root, _scheduled = sandbox
+    removed_cache = _touch(
+        Path(podman_util.oci_cache_path("hello-world:latest", "amd64"))
+    )
+    other_tag = _touch(
+        Path(podman_util.oci_cache_path("hello-world:v1", "amd64"))
+    )
+    monkeypatch.setattr(
+        podman_util,
+        "list_images",
+        lambda: [
+            {
+                "id": "abc123",
+                "names": ["docker.io/library/hello-world:latest"],
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        podman_util, "_podman_quick_run", lambda *args: "removed"
+    )
+    monkeypatch.setattr(podman_util, "_image_exists", lambda image: False)
+
+    output = podman_util.remove_image("docker.io/library/hello-world:latest")
+
+    assert output == "removed"
+    assert not removed_cache.exists()
+    assert other_tag.exists()
+
+
+def test_remove_image_keeps_cache_while_other_tag_remains(sandbox, monkeypatch):
+    _root, _scheduled = sandbox
+    latest_cache = _touch(
+        Path(podman_util.oci_cache_path("hello-world:latest", "amd64"))
+    )
+    v1_cache = _touch(
+        Path(podman_util.oci_cache_path("hello-world:v1", "amd64"))
+    )
+    monkeypatch.setattr(
+        podman_util,
+        "list_images",
+        lambda: [
+            {
+                "id": "abc123",
+                "names": [
+                    "docker.io/library/hello-world:latest",
+                    "docker.io/library/hello-world:v1",
+                ],
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        podman_util, "_podman_quick_run", lambda *args: "removed"
+    )
+    monkeypatch.setattr(
+        podman_util,
+        "_image_exists",
+        lambda image: image.endswith(":v1"),
+    )
+
+    podman_util.remove_image("docker.io/library/hello-world:latest")
+
+    assert not latest_cache.exists()
+    assert v1_cache.exists()
+
+
+def test_prune_deletes_cache_for_pruned_images(sandbox, monkeypatch):
+    _root, _scheduled = sandbox
+    hello_cache = _touch(Path(podman_util.oci_cache_path("hello-world")))
+    alpine_cache = _touch(Path(podman_util.oci_cache_path("alpine")))
+    snapshots = iter(
+        [
+            [
+                {"id": "1", "names": ["docker.io/library/hello-world:latest"]},
+                {"id": "2", "names": ["docker.io/library/alpine:latest"]},
+            ],
+            [{"id": "2", "names": ["docker.io/library/alpine:latest"]}],
+        ]
+    )
+    monkeypatch.setattr(podman_util, "list_images", lambda: next(snapshots))
+    monkeypatch.setattr(podman_util, "_podman_quick_run", lambda *args: "ok")
+
+    result = podman_util.prune()
+
+    assert result == {"containers": "ok", "images": "ok"}
+    assert not hello_cache.exists()
+    assert alpine_cache.exists()
+
+
+# -- Fingerprint / migration ----------------------------------------------
+
+
+_OLD_FINGERPRINT = {"podman": "4.0.0", "os": "ubuntu:22.04", "arch": "amd64"}
+_NEW_FINGERPRINT = {"podman": "4.9.3", "os": "ubuntu:24.04", "arch": "amd64"}
+
+
+def _use_fingerprints(monkeypatch, current):
+    _FakeAlert.instances.clear()
+    monkeypatch.setattr(podman_util.alerts, "Alert", _FakeAlert)
+    monkeypatch.setattr(
+        podman_util, "_current_fingerprint", lambda: dict(current)
+    )
+    monkeypatch.setattr(podman_util, "_alert", lambda *args: None)
+
+
+def test_first_run_records_fingerprint_without_migration(sandbox, monkeypatch):
+    _root, _scheduled = sandbox
+    _use_fingerprints(monkeypatch, _NEW_FINGERPRINT)
+    calls: list[str] = []
+    monkeypatch.setattr(
+        podman_util,
+        "_run_system_migrate",
+        lambda: calls.append("migrate") or "",
+    )
+    monkeypatch.setattr(
+        podman_util, "_wipe_storage", lambda: calls.append("wipe")
+    )
+
+    assert podman_util._run_setup_check() is False
+    assert calls == []
+    assert podman_util._read_fingerprint() == _NEW_FINGERPRINT
+
+
+def test_matching_fingerprint_skips_migration(sandbox, monkeypatch):
+    _root, _scheduled = sandbox
+    _use_fingerprints(monkeypatch, _NEW_FINGERPRINT)
+    podman_util._write_fingerprint(_NEW_FINGERPRINT)
+    calls: list[str] = []
+    monkeypatch.setattr(
+        podman_util,
+        "_run_system_migrate",
+        lambda: calls.append("migrate") or "",
+    )
+    monkeypatch.setattr(
+        podman_util, "_wipe_storage", lambda: calls.append("wipe")
+    )
+
+    assert podman_util._run_setup_check() is False
+    assert calls == []
+
+
+def test_changed_fingerprint_migrates_and_updates(sandbox, monkeypatch):
+    _root, _scheduled = sandbox
+    _use_fingerprints(monkeypatch, _NEW_FINGERPRINT)
+    podman_util._write_fingerprint(_OLD_FINGERPRINT)
+    calls: list[str] = []
+    monkeypatch.setattr(
+        podman_util,
+        "_run_system_migrate",
+        lambda: calls.append("migrate") or "",
+    )
+    monkeypatch.setattr(
+        podman_util, "_wipe_storage", lambda: calls.append("wipe")
+    )
+
+    assert podman_util.run_migration_check(force=True) is True
+    assert calls == ["migrate"]
+    assert podman_util._read_fingerprint() == _NEW_FINGERPRINT
+    assert _FakeAlert.instances[0].tripped
+    assert _FakeAlert.instances[0].cleared
+
+
+def test_failed_migration_wipes_storage(sandbox, monkeypatch):
+    _root, _scheduled = sandbox
+    _use_fingerprints(monkeypatch, _NEW_FINGERPRINT)
+    podman_util._write_fingerprint(_OLD_FINGERPRINT)
+    calls: list[str] = []
+
+    def failing_migrate():
+        calls.append("migrate")
+        raise RuntimeError("migration broke")
+
+    monkeypatch.setattr(podman_util, "_run_system_migrate", failing_migrate)
+    monkeypatch.setattr(
+        podman_util, "_wipe_storage", lambda: calls.append("wipe")
+    )
+
+    assert podman_util.run_migration_check(force=True) is True
+    assert calls == ["migrate", "wipe"]
+    assert podman_util._read_fingerprint() == _NEW_FINGERPRINT
+
+
+def test_setup_check_fails_open_without_podman_version(sandbox, monkeypatch):
+    _root, _scheduled = sandbox
+    _use_fingerprints(monkeypatch, _NEW_FINGERPRINT)
+    podman_util._write_fingerprint(_OLD_FINGERPRINT)
+
+    def no_version():
+        raise RuntimeError("podman not found")
+
+    monkeypatch.setattr(podman_util, "_current_fingerprint", no_version)
+    calls: list[str] = []
+    monkeypatch.setattr(
+        podman_util, "_wipe_storage", lambda: calls.append("wipe")
+    )
+
+    assert podman_util._run_setup_check() is False
+    assert calls == []
+    # Saved fingerprint untouched: a later process can still compare.
+    assert podman_util._read_fingerprint() == _OLD_FINGERPRINT
+
+
+# -- Gate -------------------------------------------------------------------
+
+
+def test_gate_blocks_caller_until_setup_completes(sandbox, monkeypatch):
+    _root, _scheduled = sandbox
+    entered = threading.Event()
+    release = threading.Event()
+    outcome: dict[str, bool] = {}
+
+    def fake_check():
+        entered.set()
+        release.wait(timeout=10)
+        return False
+
+    monkeypatch.setattr(podman_util, "_run_setup_check", fake_check)
+    podman_util._setup_done.clear()
+
+    def caller():
+        podman_util._wait_ready()
+        outcome["done"] = True
+
+    thread = threading.Thread(target=caller, daemon=True)
+    thread.start()
+    try:
+        assert entered.wait(timeout=5)
+        thread.join(timeout=0.3)
+        assert thread.is_alive()
+        assert "done" not in outcome
+    finally:
+        release.set()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert outcome["done"]
+    assert podman_util._setup_done.is_set()
+
+
+def test_setup_thread_bypasses_its_own_gate(sandbox, monkeypatch):
+    _root, _scheduled = sandbox
+
+    def fake_check():
+        # The check's own podman calls re-enter _wait_ready via
+        # _podman_env; that must return instead of deadlocking.
+        podman_util._wait_ready()
+        return False
+
+    monkeypatch.setattr(podman_util, "_run_setup_check", fake_check)
+    podman_util._setup_done.clear()
+
+    outcome: dict[str, bool] = {}
+
+    def run():
+        podman_util._wait_ready()
+        outcome["done"] = True
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert outcome["done"]
+
+
+# -- run_container wiring ------------------------------------------------------
+
+
+def test_run_container_ensures_image_before_spawn(sandbox, monkeypatch):
+    _root, _scheduled = sandbox
+    ensured: list[str] = []
+    captured: dict[str, list[str]] = {}
+
+    class _FakePopen:
+        returncode = 0
+
+        def poll(self):
+            return 0
+
+        def communicate(self, input=None, timeout=None):
+            return (b"", b"")
+
+    def fake_popen(cmd, **_kwargs):
+        captured["cmd"] = list(cmd)
+        return _FakePopen()
+
+    monkeypatch.setattr(
+        podman_util, "ensure_image", lambda image: ensured.append(image)
+    )
+    monkeypatch.setattr(podman_util.subprocess, "Popen", fake_popen)
+
+    podman_util.run_container("alpine", "demo-ensure", detach=True)
+
+    assert ensured == ["alpine:latest"]
+    assert captured["cmd"][-1] == "alpine:latest"
+
+
+# -- Integration: migration, wipe, reinstall -----------------------------------
+
+
+@pytest.mark.skipif(
+    shutil.which("podman") is None, reason="podman binary not installed"
+)
+def test_podman_migration_wipe_and_reinstall_hello_world(monkeypatch):
+    """Real podman: web pull -> cache export -> forced wipe -> reinstall.
+
+    The cached hello-world tar is deleted up front (along with any local
+    image) so the first pull provably comes from the web; the migration
+    is forced to fail so the wipe path runs, then reinstall must come
+    from the surviving cache, and finally from the web again after an
+    explicit removal deletes the cache entry.
+    """
+    os.makedirs("/dev/shm/kaithem_tests", exist_ok=True)
+    root = Path(tempfile.mkdtemp(dir="/dev/shm/kaithem_tests"))
+    storage = root / "storage"
+    cache_root = root / ".cache" / "oci"
+    old_storage = podman_util.env_extras["KAITHEM_PODMAN_STORAGE"]
+
+    conf_dir = root / "conf"
+    monkeypatch.setattr(podman_util, "OCI_CACHE_DIR", str(cache_root))
+    monkeypatch.setattr(podman_util, "CONF_DIR", str(conf_dir))
+    monkeypatch.setattr(
+        podman_util, "_STORAGE_CONF", str(conf_dir / "storage.conf")
+    )
+    monkeypatch.setattr(
+        podman_util, "_CONTAINERS_CONF", str(conf_dir / "containers.conf")
+    )
+    monkeypatch.setattr(
+        podman_util, "_REGISTRIES_CONF", str(conf_dir / "registries.conf")
+    )
+    monkeypatch.setattr(podman_util, "IMAGE_TMP_DIR", str(root / "tmp"))
+    monkeypatch.setattr(
+        podman_util, "XDG_CONFIG_HOME", str(conf_dir / "xdg-config")
+    )
+    env_extras = podman_util.env_extras
+    for key, leaf in (
+        ("CONTAINERS_STORAGE_CONF", "storage.conf"),
+        ("CONTAINERS_CONF", "containers.conf"),
+        ("CONTAINERS_REGISTRIES_CONF", "registries.conf"),
+    ):
+        monkeypatch.setitem(env_extras, key, str(conf_dir / leaf))
+    monkeypatch.setitem(
+        env_extras, "XDG_CONFIG_HOME", str(conf_dir / "xdg-config")
+    )
+    monkeypatch.setattr(podman_util.alerts, "Alert", _FakeAlert)
+    was_setup_done = podman_util._setup_done.is_set()
+    podman_util._setup_done.set()
+
+    def run_hello() -> str:
+        proc = podman_util.run_container(
+            "hello-world",
+            "podman-it-hello",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        with podman_util._running_lock:
+            podman_util._running.pop("podman-it-hello", None)
+            podman_util._running_names.discard("podman-it-hello")
+        assert proc is not None
+        out, _err = proc.communicate(timeout=120)
+        return out.decode("utf-8", errors="ignore")
+
+    def wait_for_cache(timeout: float = 60.0) -> Path:
+        cache_path = Path(podman_util.oci_cache_path("hello-world"))
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if cache_path.is_file() and cache_path.stat().st_size > 0:
+                return cache_path
+            time.sleep(0.25)
+        raise AssertionError(f"cache tar never appeared at {cache_path}")
+
+    try:
+        podman_util.set_storage(str(storage))
+
+        # Clean slate: no local image and no cached hello-world.
+        if podman_util._image_exists("docker.io/library/hello-world:latest"):
+            podman_util.remove_image("docker.io/library/hello-world:latest")
+        podman_util._delete_cache_for_image("hello-world")
+        assert not podman_util._image_exists(
+            "docker.io/library/hello-world:latest"
+        )
+        assert not Path(podman_util.oci_cache_path("hello-world")).exists()
+
+        # 1. Pull from the web; the background export populates the cache.
+        podman_util.ensure_image("hello-world")
+        assert "Hello from Docker!" in run_hello()
+        cache_path = wait_for_cache()
+
+        # 2. Simulate an OS/podman change with a failing migration:
+        #    storage is wiped, the portable cache survives.
+        podman_util._write_fingerprint(
+            {"podman": "0.0.0-old", "os": "oldos:0", "arch": "none"}
+        )
+
+        def failing_migrate():
+            raise RuntimeError("simulated migration failure")
+
+        monkeypatch.setattr(podman_util, "_run_system_migrate", failing_migrate)
+        monkeypatch.setattr(podman_util, "_alert", lambda *args: None)
+        assert podman_util.run_migration_check(force=True) is True
+
+        assert not podman_util._image_exists(
+            "docker.io/library/hello-world:latest"
+        )
+        assert cache_path.is_file()
+        assert podman_util._read_fingerprint() == (
+            podman_util._current_fingerprint()
+        )
+
+        # 3. Reinstall must come from the cache, not the web.
+        with monkeypatch.context() as isolated:
+            isolated.setattr(
+                podman_util,
+                "_pull_image",
+                lambda image: (_ for _ in ()).throw(
+                    AssertionError("web pull used despite cache hit")
+                ),
+            )
+            podman_util.ensure_image("hello-world")
+        assert "Hello from Docker!" in run_hello()
+
+        # 4. Removing the image deletes the cache entry; the next
+        #    ensure pulls from the web and re-populates the cache.
+        podman_util.remove_image("docker.io/library/hello-world:latest")
+        assert not cache_path.exists()
+        podman_util.ensure_image("hello-world")
+        assert "Hello from Docker!" in run_hello()
+        wait_for_cache()
+    finally:
+        if was_setup_done:
+            podman_util._setup_done.set()
+        else:
+            podman_util._setup_done.clear()
+        podman_util.set_storage(old_storage)
+        # Overlay dirs are owned by mapped UIDs; a plain rmtree from
+        # this process cannot remove them (and leftovers would break
+        # the next run's conftest cleanup), so delete via podman unshare.
+        storage_root = root / "storage"
+        if storage_root.exists():
+            subprocess.run(
+                ["podman", "unshare", "rm", "-rf", str(storage_root)],
+                check=False,
+                capture_output=True,
+                timeout=120,
+            )
+        shutil.rmtree(root, ignore_errors=True)

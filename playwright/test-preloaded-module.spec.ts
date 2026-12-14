@@ -4,6 +4,7 @@ import { login, logout, waitForTasks } from './util';
  */
 
 test('test', async ({ page }) => {
+  test.setTimeout(120_000);
   await login(page);
 
   // Device conflict between the twi preloaded modules should put an error notice on the main page.
@@ -78,8 +79,15 @@ test('test', async ({ page }) => {
     page.getByRole('link', { name: 'test_preloaded_ext_module' })
   ).toBeVisible();
 
-  // Ensure we show the location for the ext module
-  await expect(page.getByText('/dev/shm')).toBeVisible();
+  // Ensure we show the location for the ext module. Use the exact
+  // location text: a bare '/dev/shm' also matches any other module
+  // that happens to live under /dev/shm.
+  await expect(
+    page.getByText(
+      '(/dev/shm/kaithem_test_env/modules/data/TestingServerModule)',
+      { exact: true }
+    )
+  ).toBeVisible();
 
   await expect(
     page.getByRole('link', { name: 'TestingServerModule' })

@@ -1,6 +1,5 @@
 import { test, expect, Page } from "@playwright/test";
 import { login, logout, makeModule, deleteModule, makeTagPoint } from "./util";
-import { aw } from "../kaithem/data/static/vite/assets/_plugin-vue_export-helper-DqOvxstC.js";
 
 /* Test suite for Projection Mapper Editor
  * Tests data-testid attributes, source properties, and real-time sync
@@ -10,9 +9,28 @@ function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function waitForTasks(page: Page) {
+async function waitForTasks(_page: Page) {
   await sleep(10);
    
+}
+
+/**
+ * Click save and wait for the editor to reload itself.
+ *
+ * Saving posts refresh_page to every connected client, including this
+ * one, so the editor page reloads on its own. Calling page.reload()
+ * after a fixed sleep races that navigation and fails with
+ * "Not attached to an active page".
+ */
+async function saveAndWaitForRefresh(page: Page) {
+  await Promise.all([
+    page
+      .waitForNavigation({ waitUntil: "load", timeout: 15_000 })
+      .catch(() => {}),
+    page.getByTestId("save-btn").click(),
+  ]);
+  await sleep(300);
+  await waitForTasks(page);
 }
 
 /**
@@ -126,15 +144,8 @@ async function testCommonSourceProperties(page: Page, sourceName: string) {
   await sleep(150);
 
   
-  // Save
-  await page.getByTestId("save-btn").click();
-  await sleep(750);
-  await waitForTasks(page);
-
-  // Refresh and verify persistence
-  await page.reload();
-  await sleep(500);
-  await waitForTasks(page);
+  // Save and verify persistence (saving reloads the editor itself)
+  await saveAndWaitForRefresh(page);
 
   // Verify after refresh
   await page.getByTestId(`source-item-${sourceName}`).click();
@@ -337,14 +348,8 @@ test.describe("Projection Mapper Editor", () => {
     await expect(page.getByTestId("iframe-crop-x")).toHaveValue("320");
     await expect(page.getByTestId("iframe-crop-y")).toHaveValue("180");
 
-    // Save and refresh
-    await page.getByTestId("save-btn").click();
-    await sleep(500);
-    await waitForTasks(page);
-
-    await page.reload();
-    await sleep(500);
-    await waitForTasks(page);
+    // Save and refresh (saving reloads the editor itself)
+    await saveAndWaitForRefresh(page);
 
     // Verify after refresh
     await page.getByTestId("source-item-IframeTestSource").click();
@@ -383,14 +388,8 @@ test.describe("Projection Mapper Editor", () => {
     await expect(page.getByTestId("clock-format")).toHaveValue("%H:%M");
     await expect(page.getByTestId("text-size")).toHaveValue("120");
 
-    // Save and refresh
-    await page.getByTestId("save-btn").click();
-    await sleep(500);
-    await waitForTasks(page);
-
-    await page.reload();
-    await sleep(500);
-    await waitForTasks(page);
+    // Save and refresh (saving reloads the editor itself)
+    await saveAndWaitForRefresh(page);
 
     // Verify after refresh
     await page.getByTestId("source-item-ClockTestSource").click();
@@ -432,14 +431,8 @@ test.describe("Projection Mapper Editor", () => {
     await expect(page.getByTestId("tag-name")).toHaveValue("/test_value");
     await expect(page.getByTestId("tag-format-string")).toHaveValue("%.2f");
 
-    // Save and refresh
-    await page.getByTestId("save-btn").click();
-    await sleep(500);
-    await waitForTasks(page);
-
-    await page.reload();
-    await sleep(500);
-    await waitForTasks(page);
+    // Save and refresh (saving reloads the editor itself)
+    await saveAndWaitForRefresh(page);
 
     // Verify after refresh
     await page.getByTestId("source-item-TagTestSource").click();
@@ -553,15 +546,10 @@ test.describe("Projection Mapper Editor", () => {
     await waitForTasks(page);
     await expect(page.getByTestId("clock-format")).toBeVisible();
 
-    // Save
-    await page.getByTestId("save-btn").click();
-    await sleep(500);
-    await waitForTasks(page);
+    // Save (saving reloads the editor itself)
+    await saveAndWaitForRefresh(page);
 
     // Verify both saved
-    await page.reload();
-    await sleep(500);
-    await waitForTasks(page);
 
     await expect(page.getByTestId("source-item-MultiSource1")).toBeVisible();
     await expect(page.getByTestId("source-item-MultiSource2")).toBeVisible();
