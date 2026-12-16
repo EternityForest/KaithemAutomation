@@ -12,21 +12,46 @@ def clear_dir_keep_mounts(path: str) -> None:
     ``shutil.rmtree`` would wipe the mounted contents and then fail to
     remove the mount point, so mount points are skipped and a failure to
     remove ``path`` itself is ignored.
+
+    Anything that cannot be removed even after making its parent
+    writable is left in place rather than raising: this runs at test
+    import, so one stale unremovable tree (for example a podman overlay
+    layer whose directories were left read-only) must not abort the whole
+    test session.
     """
     if not os.path.exists(path):
         return
 
-    for entry in os.listdir(path):
+    try:
+        entries = os.listdir(path)
+    except OSError:
+        try:
+            os.chmod(path, 0o700)
+            entries = os.listdir(path)
+        except OSError:
+            return
+
+    for entry in entries:
         child = os.path.join(path, entry)
         if os.path.ismount(child):
             continue
         if os.path.isdir(child) and not os.path.islink(child):
             clear_dir_keep_mounts(child)
         else:
-            os.unlink(child)
+            try:
+                os.unlink(child)
+            except OSError:
+                # Unlinking needs write access to the *parent* dir, which
+                # podman's overlay layers leave read-only.
+                try:
+                    os.chmod(path, 0o700)
+                    os.unlink(child)
+                except OSError:
+                    pass
 
     try:
         os.rmdir(path)
     except OSError:
-        # Not empty because it still contains a mount point.
+        # Not empty because it still contains a mount point or something
+        # unremovable.
         pass

@@ -612,19 +612,69 @@ def _run_system_migrate() -> str:
     return _podman_quick_run("system", "migrate")
 
 
+def force_rmtree(path: str) -> bool:
+    """Delete a directory tree, fixing up permissions as needed.
+
+    Rootless podman's overlay layers contain read-only directories (and
+    files owned by mapped subordinate UIDs), so a plain ``shutil.rmtree``
+    raises ``PermissionError`` and leaves them behind — which then breaks
+    later cleanup that assumes it can unlink them.  Read-only dirs are
+    chmod'ed writable and retried; anything still left (foreign owners)
+    is deleted from inside a podman user namespace, where this user holds
+    the mapped root.  Returns True if ``path`` no longer exists.
+    """
+    if not os.path.lexists(path):
+        return True
+
+    def retry_after_chmod(func, failed_path: str, exc: BaseException):
+        for target in (os.path.dirname(failed_path), failed_path):
+            try:
+                os.chmod(target, 0o700)
+            except OSError:
+                pass
+        try:
+            func(failed_path)
+        except OSError:
+            logger.debug(
+                "Could not remove %s even after chmod",
+                failed_path,
+                exc_info=True,
+            )
+
+    try:
+        shutil.rmtree(path, onexc=retry_after_chmod)
+    except OSError:
+        logger.debug("rmtree of %s failed", path, exc_info=True)
+    if not os.path.lexists(path):
+        return True
+
+    try:
+        subprocess.run(
+            _podman("unshare", "rm", "-rf", path),
+            env=_podman_env(),
+            cwd=PODMAN_CWD,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=120,
+            check=False,
+        )
+    except Exception:
+        logger.debug("podman unshare cleanup of %s failed", path, exc_info=True)
+    return not os.path.lexists(path)
+
+
 def _wipe_storage() -> None:
     """Remove the entire podman storage dir and recreate it empty.
 
     ``podman system reset`` goes first: it stops/removes containers and
-    deletes images/volumes through podman itself, which matters because
-    rootless overlay trees contain directories owned by mapped
-    subordinate UIDs that this process cannot chmod or unlink (a plain
-    ``shutil.rmtree`` from here fails on them).  Anything reset leaves
-    behind is removed with ``podman unshare rm`` for the same reason.
-    This process's tracked-container registry is cleared (those
-    containers no longer exist), config files are regenerated, and the
-    portable OCI cache in the vardir is untouched, so images reinstall
-    from there afterwards.
+    deletes images/volumes through podman itself, which is the only
+    correct way to knock down the storage podman is managing.  Whatever
+    reset leaves behind is cleared with :func:`force_rmtree` (read-only
+    dirs chmod'ed, foreign-owned files removed inside a podman user
+    namespace).  This process's tracked-container registry is cleared
+    (those containers no longer exist), config files are regenerated, and
+    the portable OCI cache in the vardir is untouched, so images
+    reinstall from there afterwards.
     """
     storage = os.path.abspath(env_extras["KAITHEM_PODMAN_STORAGE"])
     if storage in (
@@ -642,24 +692,7 @@ def _wipe_storage() -> None:
             "podman system reset failed before storage wipe", exc_info=True
         )
 
-    shutil.rmtree(storage, ignore_errors=True)
-    if os.path.exists(storage):
-        # Leftover overlay files owned by mapped UIDs: delete them from
-        # inside a podman user namespace, where we hold the mapped root.
-        try:
-            subprocess.run(
-                _podman("unshare", "rm", "-rf", storage),
-                env=_podman_env(),
-                cwd=PODMAN_CWD,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=120,
-                check=False,
-            )
-        except Exception:
-            logger.debug("podman unshare cleanup failed", exc_info=True)
-        shutil.rmtree(storage, ignore_errors=True)
-    if os.path.exists(storage):
+    if not force_rmtree(storage):
         raise RuntimeError(f"Could not wipe podman storage dir {storage}")
     os.makedirs(storage, exist_ok=True)
 

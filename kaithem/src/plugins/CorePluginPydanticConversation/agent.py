@@ -24,10 +24,10 @@ import time
 import uuid
 from collections.abc import AsyncIterable, Callable, Sequence
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal, cast
 
 from openai import AsyncOpenAI
-from pydantic_ai import Agent, Tool
+from pydantic_ai import Agent, ModelSettings, Tool
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.messages import (
     FunctionToolCallEvent,
@@ -93,6 +93,7 @@ def build_agent(
     skills: Sequence[str] | None = None,
     extras: Sequence[Any] = (),
     output_type: Any = None,
+    service_tier: str | None = None,
 ) -> Agent[Any, Any]:
     """Build one pydantic-ai agent for a single run of a conversation.
 
@@ -107,7 +108,9 @@ def build_agent(
 
     ``output_type`` is passed straight through to pydantic-ai, so any
     output spec its ``Agent`` accepts works; ``None`` keeps the default
-    of plain text.
+    of plain text.  ``service_tier`` is the OpenRouter ``service_tier``
+    request flag (``auto``, ``default``, ``flex``, ``priority``), or
+    ``None`` to leave it unset.
     """
     if not api_key:
         raise MissingApiKeyError(
@@ -116,7 +119,14 @@ def build_agent(
     provider = OpenRouterProvider(
         openai_client=AsyncOpenAI(base_url=api_base, api_key=api_key)
     )
-    model = OpenRouterModel(model_id, provider=provider)
+    settings: ModelSettings | None = None
+    if service_tier:
+        settings = ModelSettings(
+            service_tier=cast(
+                Literal["auto", "default", "flex", "priority"], service_tier
+            )
+        )
+    model = OpenRouterModel(model_id, provider=provider, settings=settings)
     tools: list[Any] = []
     capabilities: list[Any] = []
     if workspace:

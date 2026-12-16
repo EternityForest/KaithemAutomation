@@ -17,8 +17,6 @@ See dev-build-docs in the Makefile for how to generate these.
 * [kaithem.api.lifespan](lifespan/index.md)
 * [kaithem.api.midi](midi/index.md)
 * [kaithem.api.modules](modules/index.md)
-* [kaithem.api.plugin_interfaces](plugin_interfaces/index.md)
-* [kaithem.api.plugins](plugins/index.md)
 * [kaithem.api.resource_types](resource_types/index.md)
 * [kaithem.api.settings](settings/index.md)
 * [kaithem.api.tags](tags/index.md)

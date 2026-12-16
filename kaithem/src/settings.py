@@ -438,6 +438,11 @@ def ai(**kwargs):
             "description": ai_settings.DESCRIPTIONS.get(key, ""),
             "value": ai_settings.get_value(key),
             "secret": key.endswith("api_key"),
+            "choices": (
+                ai_settings.SERVICE_TIERS
+                if key == "core/ai/openrouter_service_tier"
+                else None
+            ),
         }
         for key in ai_settings.DEFAULTS
     ]

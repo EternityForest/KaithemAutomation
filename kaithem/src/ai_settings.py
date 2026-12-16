@@ -43,7 +43,12 @@ DEFAULTS: dict[str, str] = {
     "core/ai/model_sound_effects": "bytedance-seed/seed-audio-1-0",
     "core/ai/conversations_dir": "~/.local/kaithem/conversations",
     "core/ai/unload_conversations_when_idle": "true",
+    "core/ai/openrouter_service_tier": "flex",
 }
+
+#: Valid values for the OpenRouter service tier flag, offered as a selector
+#: on the settings page.  Sent as the ``service_tier`` request field.
+SERVICE_TIERS: tuple[str, ...] = ("auto", "default", "flex", "priority")
 
 #: Short labels for the settings page.
 LABELS: dict[str, str] = {
@@ -56,6 +61,7 @@ LABELS: dict[str, str] = {
     "core/ai/model_sound_effects": 'Default "sound_effects" model',
     "core/ai/conversations_dir": "Conversation storage folder",
     "core/ai/unload_conversations_when_idle": "Unload idle conversations",
+    "core/ai/openrouter_service_tier": "OpenRouter Service Tier",
 }
 
 #: Help text for the settings page.
@@ -90,6 +96,11 @@ DESCRIPTIONS: dict[str, str] = {
     "core/ai/unload_conversations_when_idle": (
         "Drop conversations from memory once the last client disconnects and "
         "any background work has finished.  History is never deleted."
+    ),
+    "core/ai/openrouter_service_tier": (
+        "The ``service_tier`` flag sent with every OpenRouter request.  "
+        "``flex`` trades latency for lower cost; ``priority`` is the "
+        "opposite; ``auto`` and ``default`` let the provider decide."
     ),
 }
 
@@ -179,6 +190,18 @@ def get_api_base() -> str:
 
 def get_conversations_dir() -> str:
     return os.path.expanduser(get_value("core/ai/conversations_dir"))
+
+
+def get_service_tier() -> str:
+    """The configured OpenRouter service tier, falling back to the default.
+
+    An invalid or empty value falls back to the default rather than being
+    sent to the provider, which would reject the request.
+    """
+    value = get_value("core/ai/openrouter_service_tier").strip().lower()
+    if value in SERVICE_TIERS:
+        return value
+    return DEFAULTS["core/ai/openrouter_service_tier"]
 
 
 def unload_when_idle() -> bool:

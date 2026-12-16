@@ -433,7 +433,7 @@ export class VoiceAgent extends LitElement {
     return html`
       <div class="va-shell flex-col">
         ${this.renderHeader()}
-        <main class="va-main flex-col scroll">
+        <main class="va-main flex-col">
           ${this.error
             ? html`<div class="va-banner va-error">${this.error}</div>`
             : nothing}
@@ -485,7 +485,7 @@ export class VoiceAgent extends LitElement {
 
   private renderRecognition(): TemplateResult {
     return html`
-      <section class="card va-section">
+      <section class="va-section">
         <h2>Recognition</h2>
         <div class="va-field">
           <label for="va-device">Audio input</label>
@@ -562,7 +562,7 @@ export class VoiceAgent extends LitElement {
 
   private renderKeywords(): TemplateResult {
     return html`
-      <section class="card va-section">
+      <section class="va-section">
         <h2>Keyword triggers</h2>
         <p class="va-hint">
           A spoken phrase fires its Chandler shortcut while a session is open.
@@ -653,7 +653,7 @@ export class VoiceAgent extends LitElement {
 
   private renderAgent(): TemplateResult {
     return html`
-      <section class="card va-section">
+      <section class="va-section">
         <h2>AI agent</h2>
         <p class="va-hint">
           Utterances that are not keyword triggers go here while a session
@@ -664,7 +664,6 @@ export class VoiceAgent extends LitElement {
           <input
             id="va-agent"
             class="w-full"
-            placeholder="module:resource"
             .value="${this.form.agent_id}"
             @input="${(e: Event) =>
               this.editForm({
@@ -696,7 +695,7 @@ export class VoiceAgent extends LitElement {
     const current = this.form.tts_model;
     const known = models.some((model) => model.name === current);
     return html`
-      <section class="card va-section">
+      <section class="va-section">
         <h2>Speech output</h2>
         <p class="va-hint">
           Agent responses are spoken through the TTS plugin when a model is
@@ -754,7 +753,7 @@ export class VoiceAgent extends LitElement {
   private renderFeed(): TemplateResult {
     const muted = this.state?.muted ?? false;
     return html`
-      <section class="card va-section flex-col">
+      <section class="va-section flex-col">
         <div class="flex-row va-feed-head">
           <h2 class="grow">Live feed</h2>
           <label class="va-switch">

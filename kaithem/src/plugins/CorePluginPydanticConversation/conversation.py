@@ -298,6 +298,7 @@ class Conversation:
             workspace=workspace,
             skills=self.config.skills,
             extras=extras,
+            service_tier=ai.get_service_tier(),
         )
 
     def _emit_delta(self, user: str, slug: str, kind: str, text: str) -> None:

@@ -14,13 +14,9 @@ import icemedia.sound_player
 from scullery import messagebus
 
 from kaithem.api import modules, settings
-from kaithem.api.plugin_interfaces import TTSAPI
-from kaithem.api.plugins import register_provider
 from kaithem.api.web import dialogs
 from kaithem.src import module_actions, modules_state
 from kaithem.src import quart_app as _quart_app
-
-plugin_metadata = {"provides": {"kaithem.core.tts": 0}}
 
 #: Base URL for the sherpa-onnx TTS model release archives.
 _TTS_MODEL_BASE_URL = (
@@ -605,23 +601,3 @@ def get_model(model: str = "", timeout: float = 5, module: str = ""):
                 lock.release()
     else:
         return None
-
-
-class _TTSProvider(TTSAPI):
-    """Exposes the sherpa-onnx engines through the plugin interface."""
-
-    priority = 0
-    service = "kaithem.core.tts"
-
-    @override
-    def get_model(
-        self, model: str = "", timeout: float = 5, module: str = ""
-    ) -> Any:
-        return get_model(model, timeout, module)
-
-    @override
-    def list_available_models(self) -> list[dict[str, Any]]:
-        return list_available_models()
-
-
-register_provider("kaithem.core.tts", _TTSProvider())

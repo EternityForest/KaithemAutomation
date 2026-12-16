@@ -44,7 +44,6 @@ from kaithem.api import resource_types, web
 from kaithem.api.lifespan import at_shutdown
 from kaithem.api.web import dialogs, quart_app
 from kaithem.src import modules_state
-from kaithem.src import quart_app as quart_app_module
 
 logger = structlog.get_logger(__name__)
 
@@ -400,14 +399,11 @@ def list_portaudio_output_devices() -> list[dict[str, str]]:
 
 
 def list_tts_models() -> list[dict[str, Any]]:
-    """TTS models offered by the installed TTS plugin, if any."""
+    """TTS models offered by the core TTS plugin, if installed."""
     try:
-        from kaithem.api.plugin_interfaces import TTSAPI
+        from kaithem.src.plugins.CorePluginTTS import list_available_models
 
-        providers = TTSAPI.get_providers()
-        if not providers:
-            return []
-        return list(providers[0].list_available_models())
+        return list(list_available_models())
     except Exception:
         logger.exception("Could not list TTS models")
         return []
@@ -465,22 +461,16 @@ def _ensure_silero_model() -> str:
         from kaithem.api import web_resources
 
         try:
-            # Run the async download via run_coroutine_threadsafe on the
-            # server's event loop so we can call this from a thread.
-            loop = getattr(quart_app_module, "main_web_loop", None)
-            if loop is None or not loop.is_running():
-                raise RuntimeError(
-                    "Server event loop not available; cannot download VAD model"
-                )
-            future = asyncio.run_coroutine_threadsafe(
+            # Run the download on a private loop in this thread.  The web
+            # resource cache holds no loop-bound state, so this works even
+            # at boot, before the server's event loop exists.
+            _silero_model_path = asyncio.run(
                 web_resources.get_web_resource(
                     _SILERO_VAD_MODEL_URL,
                     name="sherpa-onnx/silero_vad.onnx",
                     module="CorePluginVoiceAgent",
-                ),
-                loop,
+                )
             )
-            _silero_model_path = future.result(timeout=120)
         except Exception:
             logger.exception("Failed to download Silero VAD model")
             raise
@@ -845,6 +835,8 @@ class VoiceAgentRuntime(resource_types.ResourceTypeRuntimeObject):
         self._agent_session: Any = None
         self._agent_queue: queue.Queue[Any] = queue.Queue()
         self._tts_engine: Any = None
+        self._tts_warm_model: str | None = None
+        self._tts_lock = threading.Lock()
 
         self._router = UtteranceRouter(
             get_config=lambda: self.config,
@@ -862,6 +854,7 @@ class VoiceAgentRuntime(resource_types.ResourceTypeRuntimeObject):
             target=self._agent_loop, name="voice-agent-ai", daemon=True
         )
         self._agent_thread.start()
+        self._prewarm_tts(self.config.tts_model)
 
     # -- listeners --------------------------------------------------------
 
@@ -898,6 +891,8 @@ class VoiceAgentRuntime(resource_types.ResourceTypeRuntimeObject):
                 self._restart_stt()
             else:
                 self._stt.update_config(new)
+        if old.tts_model != new.tts_model:
+            self._prewarm_tts(new.tts_model)
         self._emit({"type": "config", "state": self.snapshot()})
 
     def _start_stt(self) -> None:
@@ -998,23 +993,52 @@ class VoiceAgentRuntime(resource_types.ResourceTypeRuntimeObject):
 
     # -- text to speech ---------------------------------------------------
 
-    def _get_tts_engine(self, model: str) -> Any:
-        """The cached TTS engine for ``model``, or None while it downloads.
+    def _prewarm_tts(self, model: str) -> None:
+        """Load ``model`` from the core TTS plugin in the background.
 
-        The engine is fetched through the ``kaithem.core.tts`` plugin
-        interface, storing its model data in this resource's module.
+        The engine is held on the runtime so the TTS plugin's weak model
+        cache keeps it alive; :meth:`_get_tts_engine` then finds it
+        instantly.  A model already loading is not started twice.
         """
-        if self._tts_engine is not None and self._tts_engine.name == model:
-            return self._tts_engine
-        from kaithem.api.plugin_interfaces import TTSAPI
+        if not model or self._closed:
+            return
+        with self._tts_lock:
+            if self._tts_warm_model == model:
+                return
+            if self._tts_engine is not None and self._tts_engine.name == model:
+                return
+            self._tts_warm_model = model
 
-        providers = TTSAPI.get_providers()
-        if not providers:
-            return None
-        engine = providers[0].get_model(model, module=self.module)
-        if engine is not None:
-            self._tts_engine = engine
-        return engine
+        def worker() -> None:
+            from kaithem.src.plugins.CorePluginTTS import get_model
+
+            try:
+                engine = get_model(model, timeout=600)
+            except Exception:
+                logger.exception("Failed to prewarm TTS model %s", model)
+                engine = None
+            with self._tts_lock:
+                self._tts_warm_model = None
+                if engine is not None and not self._closed:
+                    self._tts_engine = engine
+
+        threading.Thread(
+            target=worker, daemon=True, name="voice-agent-tts-prewarm"
+        ).start()
+
+    def _get_tts_engine(self, model: str) -> Any:
+        """The loaded TTS engine for ``model``, or None if not ready yet.
+
+        The engine comes from the core TTS plugin's global model cache.  A
+        missing engine starts a background prewarm so a later response can
+        speak.
+        """
+        with self._tts_lock:
+            engine = self._tts_engine
+        if engine is not None and engine.name == model:
+            return engine
+        self._prewarm_tts(model)
+        return None
 
     def _speak(self, text: str) -> None:
         """Speak an agent response through the configured TTS engine."""

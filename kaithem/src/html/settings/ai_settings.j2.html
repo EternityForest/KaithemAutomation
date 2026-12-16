@@ -18,7 +18,13 @@
 <tr>
     <td>{{ field.label|escape }}</td>
     <td>
-    {% if field.secret %}
+    {% if field.choices %}
+        <select name="{{ field.key|escape }}">
+        {% for choice in field.choices %}
+            <option value="{{ choice|escape }}"{% if choice == field.value %} selected{% endif %}>{{ choice|escape }}</option>
+        {% endfor %}
+        </select>
+    {% elif field.secret %}
         <input type="password" name="{{ field.key|escape }}"
                value="{{ field.value|escape }}" autocomplete="off" size="48">
     {% else %}

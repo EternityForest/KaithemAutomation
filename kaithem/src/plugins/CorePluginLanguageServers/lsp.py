@@ -35,7 +35,7 @@ logger = structlog.get_logger(__name__)
 
 # Language -> lspcontainers image name
 LANGUAGE_IMAGES: dict[str, str] = {
-    "python": "lspcontainers/pyright-langserver:1.1.377",
+    "python": "ghcr.io/astral-sh/ty:1.3.0",
     "typescript": "lspcontainers/typescript-language-server:4.3.4",  # noqa: E501
     "javascript": "lspcontainers/typescript-language-server:4.3.4",  # noqa: E501
     "html": "lspcontainers/html-language-server:1.4.0",

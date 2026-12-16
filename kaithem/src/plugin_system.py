@@ -14,35 +14,13 @@ import structlog
 
 from kaithem.src.print_thread_tracebacks import watchdog
 
-from . import directories, messagebus, pathsetup, schemas
+from . import directories, messagebus, pathsetup
 
 logger = structlog.get_logger(__name__)
 logger.setLevel(logging.INFO)
 
 plugins = {}
 evs: list[threading.Event] = []
-
-
-class BasePluginInterface:
-    priority: int = 0
-    service: str = ""
-
-
-providers: dict[str, list[tuple[float, BasePluginInterface]]] = {}
-
-plugin_metadata_schema = schemas.get_validator("plugin_metadata")
-
-
-interfaces: dict[str, type[BasePluginInterface]] = {}
-
-
-def get_providers(
-    service: str,
-) -> list[BasePluginInterface]:
-    """Returns a list of modules that provide the named service"""
-    if service in providers:
-        return list([i[1] for i in providers[service]])
-    return []
 
 
 def import_in_thread(m: str | importlib.machinery.ModuleSpec):

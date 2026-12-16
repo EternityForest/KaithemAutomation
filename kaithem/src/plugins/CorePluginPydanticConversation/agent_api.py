@@ -89,6 +89,7 @@ def _build_ephemeral(
         skills=config.skills,
         extras=extras,
         output_type=output_type,
+        service_tier=ai.get_service_tier(),
     )
     return agent, model_id
 

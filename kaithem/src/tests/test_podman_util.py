@@ -227,6 +227,29 @@ def test_ensure_image_noop_when_already_local(sandbox, monkeypatch):
     assert pulls == []
 
 
+# -- Resilient removal ---------------------------------------------------
+
+
+def test_force_rmtree_removes_read_only_overlay_dirs(sandbox):
+    """Podman overlay layers leave dirs read-only; plain rmtree fails."""
+    root, _scheduled = sandbox
+    diff = root / "storage" / "overlay" / "abc123" / "diff"
+    diff.mkdir(parents=True)
+    (diff / "hello").write_bytes(b"binary")
+    diff.chmod(0o555)
+
+    assert podman_util.force_rmtree(str(root / "storage"))
+    assert not (root / "storage").exists()
+
+
+def test_force_rmtree_is_idempotent(sandbox):
+    root, _scheduled = sandbox
+    assert podman_util.force_rmtree(str(root / "missing"))
+    _touch(root / "plain" / "file")
+    assert podman_util.force_rmtree(str(root / "plain"))
+    assert not (root / "plain").exists()
+
+
 # -- Background cache export triggers ------------------------------------
 
 
@@ -769,16 +792,14 @@ def test_podman_migration_wipe_and_reinstall_hello_world(monkeypatch):
             podman_util._setup_done.set()
         else:
             podman_util._setup_done.clear()
+        # Let podman tear down its own storage while the sandbox conf and
+        # storage paths are still active (handles containers/images and
+        # overlay dirs we cannot unlink ourselves), then clear whatever
+        # remains.  Leftovers would otherwise break the next test run's
+        # vardir cleanup with a PermissionError.
+        try:
+            podman_util._podman_quick_run("system", "reset", "--force")
+        except Exception:
+            pass
         podman_util.set_storage(old_storage)
-        # Overlay dirs are owned by mapped UIDs; a plain rmtree from
-        # this process cannot remove them (and leftovers would break
-        # the next run's conftest cleanup), so delete via podman unshare.
-        storage_root = root / "storage"
-        if storage_root.exists():
-            subprocess.run(
-                ["podman", "unshare", "rm", "-rf", str(storage_root)],
-                check=False,
-                capture_output=True,
-                timeout=120,
-            )
-        shutil.rmtree(root, ignore_errors=True)
+        podman_util.force_rmtree(str(root))
