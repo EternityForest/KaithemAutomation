@@ -143,7 +143,6 @@ def initialize(config: dict[str, Any] | None = None):
         # gis,  # noqa: F401
         logviewer,  # noqa: F401
         messagelogging,  # noqa: F401
-        module_object_inspector,  # noqa: F401
         modules,  # noqa: F401
         notifications,  # noqa: F401
         plugin_system,  # noqa: F401

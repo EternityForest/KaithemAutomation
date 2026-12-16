@@ -39,6 +39,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import stat
 import tarfile
@@ -49,7 +50,7 @@ import uuid
 import zipfile
 from dataclasses import dataclass
 from pathlib import PurePosixPath
-from typing import Any, Literal
+from typing import Any, Literal, override
 from urllib.parse import unquote, urlparse
 
 import httpx
@@ -104,6 +105,78 @@ class _ArchiveMatch:
     target: str
     root: str
     marker: str
+
+
+@dataclass(frozen=True)
+class FetchedResource:
+    """Result of a URL-type fetch, ready to install."""
+
+    path: str
+    is_tree: bool
+    archive_type: str | None = None
+    content_root: str | None = None
+
+
+class WebResourceUrlType:
+    """Backend for one family of web resource URL schemes."""
+
+    schemes: tuple[str, ...] = ()
+
+    def global_cache_root(self, url: str) -> str:
+        """Absolute root directory of the per-scheme global cache."""
+        raise NotImplementedError
+
+    def global_relative_path(self, url: str) -> str:
+        """Path of the resource relative to the global cache root."""
+        raise NotImplementedError
+
+    def module_relative_path(self, url: str) -> str:
+        """Path of the resource relative to a module's file data root."""
+        raise NotImplementedError
+
+    def cache_folder_name(self, url: str) -> str:
+        """Name of the staging cache folder used for fetches."""
+        return (
+            _safe_part(os.path.basename(self.global_relative_path(url)))
+            or "resource"
+        )
+
+    def is_tree_resource(self, url: str, unzip: bool) -> bool:
+        """Whether this URL yields a directory tree rather than a file."""
+        return unzip
+
+    def result_path(self, installed_root: str, url: str) -> str:
+        """Map the installed tree root to the path returned to the caller."""
+        return installed_root
+
+    async def fetch(
+        self,
+        url: str,
+        cache_folder_name: str,
+        staging_dir: str,
+        unzip: bool = False,
+    ) -> FetchedResource:
+        """Fetch into ``staging_dir/cache_folder_name``."""
+        raise NotImplementedError
+
+    async def needs_refresh(
+        self, path: str, url: str, cache_refresh: float | None
+    ) -> bool:
+        """Return True when an existing cached copy should be replaced."""
+        return False
+
+
+_url_types: dict[str, WebResourceUrlType] = {}
+
+
+def register_url_type(url_type: WebResourceUrlType) -> None:
+    """Register a URL-type backend for all of its schemes."""
+    for scheme in url_type.schemes:
+        _url_types[scheme.lower()] = url_type
+
+
+def _get_url_type(url: str) -> WebResourceUrlType | None:
+    return _url_types.get(urlparse(url).scheme.lower())
 
 
 def _safe_part(text: str) -> str:
@@ -170,14 +243,21 @@ def _derive_name_from_url(url: str) -> str:
     return str(PurePosixPath(host, *parts, filename))
 
 
-def _resolve_target(
+def _resolve_target_list(
     name: str,
     module: str | None,
     global_name: str | None,
     absolute_path: str | None,
-) -> list[str]:
-    """Return ordered, unique paths where the resource should live."""
-    safe_name = _validate_relative_name(name)
+    *,
+    module_relative_name: str | None = None,
+    global_relative_name: str | None = None,
+    global_cache_root: str | None = None,
+) -> tuple[list[str], str]:
+    """Return ordered unique target paths and the global target path."""
+    if module_relative_name is not None:
+        safe_module_name = _validate_relative_name(module_relative_name)
+    else:
+        safe_module_name = _validate_relative_name(name)
     targets: list[str] = []
 
     if module:
@@ -185,17 +265,23 @@ def _resolve_target(
         if not clean_module:
             raise ValueError("Invalid module name")
         targets.append(
-            modules_state.filename_for_file_resource(clean_module, safe_name)
+            modules_state.filename_for_file_resource(
+                clean_module, safe_module_name
+            )
         )
 
-    if global_name:
+    if global_relative_name is not None:
+        safe_global = _validate_relative_name(global_relative_name)
+    elif global_name:
         safe_global = _validate_relative_name(global_name)
     else:
-        safe_global = safe_name
+        safe_global = _validate_relative_name(name)
 
-    targets.append(
-        os.path.join(directories.vardir, ".cache", "web-resources", safe_global)
+    cache_root = global_cache_root or os.path.join(
+        directories.vardir, ".cache", "web-resources"
     )
+    global_target = os.path.abspath(os.path.join(cache_root, safe_global))
+    targets.append(global_target)
 
     if absolute_path:
         targets.append(os.path.abspath(absolute_path))
@@ -207,7 +293,22 @@ def _resolve_target(
         if normalized not in seen:
             seen.add(normalized)
             unique_targets.append(normalized)
-    return unique_targets
+    return unique_targets, global_target
+
+
+def _resolve_target(
+    name: str,
+    module: str | None,
+    global_name: str | None,
+    absolute_path: str | None,
+) -> list[str]:
+    """Return ordered, unique paths where the resource should live."""
+    return _resolve_target_list(
+        name,
+        module,
+        global_name,
+        absolute_path,
+    )[0]
 
 
 def _marker_path(target: str) -> str:
@@ -327,16 +428,28 @@ def _prune_walk_dirs(root: str, dirs: list[str]) -> None:
     ]
 
 
-def _search_all_modules_file(name: str) -> str | None:
+def _search_all_modules_file(
+    name: str,
+    module_name: str | None = None,
+) -> str | None:
     """Search active module file data for a cached resource file."""
     safe_name = _validate_relative_name(name)
+    if module_name is not None:
+        safe_module_name = _validate_relative_name(module_name)
+    else:
+        safe_module_name = safe_name
     basename = os.path.basename(safe_name)
+    allow_basename_search = safe_module_name == safe_name
 
     for module in list(modules_state.ActiveModules):
-        direct = modules_state.filename_for_file_resource(module, safe_name)
+        direct = modules_state.filename_for_file_resource(
+            module, safe_module_name
+        )
         if os.path.isfile(direct):
             return os.path.abspath(direct)
 
+        if not allow_basename_search:
+            continue
         folder = _module_filedata_root(module)
         if not os.path.isdir(folder):
             continue
@@ -698,6 +811,42 @@ def _install_existing_tree_to_first_target(
         return
 
 
+def _install_file_to_targets(source: str, targets: list[str]) -> None:
+    for target in targets:
+        _install_existing_file_to_first_target(source, [target])
+
+
+def _install_tree_to_targets(source_target: str, targets: list[str]) -> None:
+    for target in targets:
+        _install_existing_tree_to_first_target(source_target, [target])
+
+
+def _ensure_file_installed_from(
+    source: str,
+    install_targets: list[str],
+) -> None:
+    for target in install_targets:
+        if os.path.abspath(target) == os.path.abspath(source):
+            continue
+        if os.path.isfile(target):
+            continue
+        _install_existing_file_to_first_target(source, [target])
+
+
+def _ensure_tree_installed_from(
+    source_target: str,
+    install_targets: list[str],
+    expected_url: str | None,
+    name: str,
+) -> None:
+    for target in install_targets:
+        if os.path.abspath(target) == os.path.abspath(source_target):
+            continue
+        if _complete_archive_root(target, expected_url, name) is not None:
+            continue
+        _install_existing_tree_to_first_target(source_target, [target])
+
+
 def _safe_archive_member(name: str) -> PurePosixPath:
     normalized = name.replace(chr(92), "/")
     path = PurePosixPath(normalized)
@@ -840,75 +989,78 @@ def _extract_archive(
     return _find_extraction_root(dest_dir)
 
 
-async def _download_file_to_targets(
-    web_url: str,
-    targets: list[str],
-) -> str:
+def _make_staging_dir(targets: list[str]) -> str:
     parent = os.path.dirname(targets[0]) or "."
     os.makedirs(parent, exist_ok=True)
-    staging_dir = tempfile.mkdtemp(
-        prefix=".web_resource_file_",
-        dir=parent,
-    )
+    return tempfile.mkdtemp(prefix=".web_resource_", dir=parent)
+
+
+async def _fetch_file_to_targets(
+    url_type: WebResourceUrlType,
+    web_url: str,
+    install_targets: list[str],
+) -> str:
+    staging_dir = _make_staging_dir(install_targets)
     try:
-        result = await _download_to_temp(web_url, staging_dir)
-        await asyncio.to_thread(
-            _install_existing_file_to_first_target,
-            result.path,
-            targets,
+        fetched = await url_type.fetch(
+            web_url,
+            url_type.cache_folder_name(web_url),
+            staging_dir,
+            unzip=False,
         )
-        return os.path.abspath(targets[0])
+        if fetched.is_tree:
+            raise RuntimeError("URL type returned a tree for a file resource")
+        await asyncio.to_thread(
+            _install_file_to_targets,
+            fetched.path,
+            install_targets,
+        )
+        return os.path.abspath(install_targets[0])
     finally:
         shutil.rmtree(staging_dir, ignore_errors=True)
 
 
-async def _download_archive_to_targets(
+async def _fetch_tree_to_targets(
+    url_type: WebResourceUrlType,
     web_url: str,
     name: str,
-    targets: list[str],
+    install_targets: list[str],
+    unzip: bool,
 ) -> str:
-    parent = os.path.dirname(targets[0]) or "."
-    os.makedirs(parent, exist_ok=True)
-    staging_dir = tempfile.mkdtemp(
-        prefix=".web_resource_archive_",
-        dir=parent,
-    )
+    staging_dir = _make_staging_dir(install_targets)
     try:
-        result = await _download_to_temp(web_url, staging_dir)
-        if result.archive_type is None:
-            raise ValueError(
-                "unzip=True requires a zip, tar.bz2, or tar.gz URL"
-            )
-
-        tree_dir = os.path.join(staging_dir, "tree")
-        os.makedirs(tree_dir)
-        extracted_root = await asyncio.to_thread(
-            _extract_archive,
-            result.path,
-            tree_dir,
-            result.archive_type,
+        fetched = await url_type.fetch(
+            web_url,
+            url_type.cache_folder_name(web_url),
+            staging_dir,
+            unzip=unzip,
         )
+        if not fetched.is_tree:
+            raise RuntimeError("URL type returned a file for a tree resource")
+        content_root = fetched.content_root or fetched.path
+        manifest_type = fetched.archive_type or "tree"
         await asyncio.to_thread(
             _write_manifest,
-            tree_dir,
+            fetched.path,
             web_url,
             name,
-            extracted_root,
-            result.archive_type,
+            content_root,
+            manifest_type,
         )
-        await asyncio.to_thread(_touch_tree, tree_dir, time.time())
+        await asyncio.to_thread(_touch_tree, fetched.path, time.time())
         await asyncio.to_thread(
-            _install_existing_tree_to_first_target,
-            tree_dir,
-            targets,
+            _install_tree_to_targets,
+            fetched.path,
+            install_targets,
         )
-        installed_root = _complete_archive_root(targets[0], web_url, name)
+        installed_root = _complete_archive_root(
+            install_targets[0], web_url, name
+        )
         if installed_root is None:
-            raise RuntimeError(
-                "Extracted web resource did not install correctly"
-            )
-        logger.info("Extracted %s to %s", web_url, installed_root)
-        return installed_root
+            raise RuntimeError("Web resource tree did not install correctly")
+        result = url_type.result_path(installed_root, web_url)
+        logger.info("Fetched web resource tree %s to %s", web_url, result)
+        return result
     finally:
         shutil.rmtree(staging_dir, ignore_errors=True)
 
@@ -985,31 +1137,33 @@ def _release_slot(slot: _DownloadSlot, success: bool) -> None:
 async def _get_web_file(
     web_url: str | None,
     name: str,
+    module_relative_name: str,
     targets: list[str],
+    install_targets: list[str],
     cache_refresh: float | None,
+    url_type: WebResourceUrlType | None,
 ) -> str:
     needs_refresh = False
     for target in targets:
         if os.path.isfile(target):
             if _is_fresh(target, cache_refresh) or web_url is None:
-                if not target == targets[0]:
-                    await asyncio.to_thread(
-                        _install_existing_file_to_first_target,
-                        target,
-                        targets,
-                    )
+                await asyncio.to_thread(
+                    _ensure_file_installed_from,
+                    target,
+                    install_targets,
+                )
                 return os.path.abspath(targets[0])
             needs_refresh = True
             break
 
     if not needs_refresh:
-        shared = _search_all_modules_file(name)
+        shared = _search_all_modules_file(name, module_relative_name)
         if shared:
             if _is_fresh(shared, cache_refresh) or web_url is None:
                 await asyncio.to_thread(
-                    _install_existing_file_to_first_target,
+                    _ensure_file_installed_from,
                     shared,
-                    targets,
+                    install_targets,
                 )
                 return os.path.abspath(targets[0])
 
@@ -1017,6 +1171,7 @@ async def _get_web_file(
         raise FileNotFoundError(
             f"Resource {name} not found anywhere and no URL provided"
         )
+    assert url_type is not None
 
     slot = await _acquire_slot(web_url)
     success = True
@@ -1026,40 +1181,48 @@ async def _get_web_file(
             if not os.path.isfile(target):
                 continue
             if _is_fresh(target, cache_refresh):
-                if not target == targets[0]:
-                    await asyncio.to_thread(
-                        _install_existing_file_to_first_target,
-                        target,
-                        targets,
-                    )
+                await asyncio.to_thread(
+                    _ensure_file_installed_from,
+                    target,
+                    install_targets,
+                )
                 return os.path.abspath(targets[0])
 
-            if await _needs_full_refresh(target, web_url, cache_refresh):
+            if await url_type.needs_refresh(target, web_url, cache_refresh):
                 needs_download = True
                 break
-            return os.path.abspath(target)
+            await asyncio.to_thread(
+                _ensure_file_installed_from,
+                target,
+                install_targets,
+            )
+            return os.path.abspath(targets[0])
 
         if not needs_download:
-            shared = _search_all_modules_file(name)
+            shared = _search_all_modules_file(name, module_relative_name)
             if shared:
                 if _is_fresh(shared, cache_refresh):
                     await asyncio.to_thread(
-                        _install_existing_file_to_first_target,
+                        _ensure_file_installed_from,
                         shared,
-                        targets,
+                        install_targets,
                     )
                     return os.path.abspath(targets[0])
-                if not await _needs_full_refresh(
+                if not await url_type.needs_refresh(
                     shared, web_url, cache_refresh
                 ):
                     await asyncio.to_thread(
-                        _install_existing_file_to_first_target,
+                        _ensure_file_installed_from,
                         shared,
-                        targets,
+                        install_targets,
                     )
                     return os.path.abspath(targets[0])
 
-        result = await _download_file_to_targets(web_url, targets)
+        result = await _fetch_file_to_targets(
+            url_type,
+            web_url,
+            install_targets,
+        )
     except BaseException:
         success = False
         raise
@@ -1070,25 +1233,41 @@ async def _get_web_file(
         _release_slot(slot, success)
 
 
+def _installed_tree_result(
+    url_type: WebResourceUrlType | None,
+    web_url: str | None,
+    target_root: str,
+    name: str,
+) -> str:
+    installed = _complete_archive_root(target_root, web_url, name)
+    if installed is None:
+        raise RuntimeError("Could not install cached web resource tree")
+    if url_type is not None and web_url is not None:
+        return url_type.result_path(installed, web_url)
+    return installed
+
+
 async def _get_web_archive(
     web_url: str | None,
     name: str,
     targets: list[str],
+    install_targets: list[str],
     cache_refresh: float | None,
+    url_type: WebResourceUrlType | None,
+    unzip: bool,
 ) -> str:
     match = _find_complete_target(targets, web_url, name)
     needs_refresh = False
     if match:
         if _is_fresh(match.marker, cache_refresh) or web_url is None:
             await asyncio.to_thread(
-                _install_existing_tree_to_first_target,
+                _ensure_tree_installed_from,
                 match.target,
-                targets,
+                install_targets,
+                web_url,
+                name,
             )
-            installed = _complete_archive_root(targets[0], web_url, name)
-            if installed is None:
-                raise RuntimeError("Could not install cached web resource tree")
-            return installed
+            return _installed_tree_result(url_type, web_url, targets[0], name)
         needs_refresh = True
 
     shared = None
@@ -1097,21 +1276,21 @@ async def _get_web_archive(
         if shared:
             if _is_fresh(shared.marker, cache_refresh) or web_url is None:
                 await asyncio.to_thread(
-                    _install_existing_tree_to_first_target,
+                    _ensure_tree_installed_from,
                     shared.target,
-                    targets,
+                    install_targets,
+                    web_url,
+                    name,
                 )
-                installed = _complete_archive_root(targets[0], web_url, name)
-                if installed is None:
-                    raise RuntimeError(
-                        "Could not install shared web resource tree"
-                    )
-                return installed
+                return _installed_tree_result(
+                    url_type, web_url, targets[0], name
+                )
 
     if web_url is None:
         raise FileNotFoundError(
             f"Resource {name} not found anywhere and no URL provided"
         )
+    assert url_type is not None
 
     slot = await _acquire_slot(web_url)
     success = True
@@ -1120,17 +1299,29 @@ async def _get_web_archive(
         match = _find_complete_target(targets, web_url, name)
         if match:
             if _is_fresh(match.marker, cache_refresh):
-                return match.root
-            if not await _needs_full_refresh(
+                await asyncio.to_thread(
+                    _ensure_tree_installed_from,
+                    match.target,
+                    install_targets,
+                    web_url,
+                    name,
+                )
+                return _installed_tree_result(
+                    url_type, web_url, targets[0], name
+                )
+            if not await url_type.needs_refresh(
                 match.marker, web_url, cache_refresh
             ):
-                if not match.root == targets[0]:
-                    await asyncio.to_thread(
-                        _install_existing_tree_to_first_target,
-                        match.target,
-                        targets,
-                    )
-                return match.root
+                await asyncio.to_thread(
+                    _ensure_tree_installed_from,
+                    match.target,
+                    install_targets,
+                    web_url,
+                    name,
+                )
+                return _installed_tree_result(
+                    url_type, web_url, targets[0], name
+                )
             needs_download = True
 
         if not needs_download:
@@ -1138,30 +1329,38 @@ async def _get_web_archive(
             if shared:
                 if _is_fresh(shared.marker, cache_refresh):
                     await asyncio.to_thread(
-                        _install_existing_tree_to_first_target,
+                        _ensure_tree_installed_from,
                         shared.target,
-                        targets,
+                        install_targets,
+                        web_url,
+                        name,
                     )
-                    installed = _complete_archive_root(
-                        targets[0], web_url, name
+                    installed = _installed_tree_result(
+                        url_type, web_url, targets[0], name
                     )
-                    if installed is not None:
-                        return installed
-                elif not await _needs_full_refresh(
+                    return installed
+                elif not await url_type.needs_refresh(
                     shared.marker, web_url, cache_refresh
                 ):
                     await asyncio.to_thread(
-                        _install_existing_tree_to_first_target,
+                        _ensure_tree_installed_from,
                         shared.target,
-                        targets,
+                        install_targets,
+                        web_url,
+                        name,
                     )
-                    installed = _complete_archive_root(
-                        targets[0], web_url, name
+                    installed = _installed_tree_result(
+                        url_type, web_url, targets[0], name
                     )
-                    if installed is not None:
-                        return installed
+                    return installed
 
-        result = await _download_archive_to_targets(web_url, name, targets)
+        result = await _fetch_tree_to_targets(
+            url_type,
+            web_url,
+            name,
+            install_targets,
+            unzip,
+        )
     except BaseException:
         success = False
         raise
@@ -1179,13 +1378,17 @@ async def get_web_resource(
     absolute_path: str | None = None,
     cache_refresh: float | None = None,
     unzip: bool = False,
+    ensure_also_at_global: bool = False,
 ) -> str:
     """Fetch and cache an immutable web resource.
 
     Returns the resolved local path. Files are downloaded once and
     installed into all requested targets via hard links with copy
-    fallback. Extracted trees get a completion marker so partial
-    extractions are never reused.
+    fallback. Trees get a completion marker so partial extractions are
+    never reused. URL scheme backends derive global and module cache
+    locations and fetch into a staging tree. When
+    ``ensure_also_at_global`` is true, the scheme's global cache target is
+    installed in addition to the primary in-module target.
     """
     if web_url is not None:
         web_url = web_url.strip() or None
@@ -1196,17 +1399,340 @@ async def get_web_resource(
     if not web_url and not absolute_path:
         raise ValueError("Either web_url or absolute_path must be provided")
 
-    if not name:
-        if web_url:
-            name = _derive_name_from_url(web_url)
+    url_type: WebResourceUrlType | None = None
+    if web_url:
+        url_type = _get_url_type(web_url)
+        if url_type is None:
+            scheme = urlparse(web_url).scheme.lower() or "unknown"
+            raise ValueError(f"Unsupported web resource URL scheme: {scheme}")
+
+    if url_type is not None and web_url is not None:
+        default_global_name = url_type.global_relative_path(web_url)
+        default_module_name = url_type.module_relative_path(web_url)
+        global_cache_root = url_type.global_cache_root(web_url)
+    else:
+        default_global_name = ""
+        default_module_name = ""
+        global_cache_root = None
+
+    explicit_name = name or None
+    if explicit_name is None:
+        if web_url and url_type is not None:
+            name = default_global_name
         elif absolute_path:
             name = (
                 os.path.basename(os.path.normpath(absolute_path)) or "resource"
             )
         else:
             raise ValueError("No name or url")
+    else:
+        name = explicit_name
 
-    targets = _resolve_target(name, module, global_name, absolute_path)
-    if unzip:
-        return await _get_web_archive(web_url, name, targets, cache_refresh)
-    return await _get_web_file(web_url, name, targets, cache_refresh)
+    if explicit_name is not None:
+        module_relative_name = explicit_name
+        global_relative_name = global_name or explicit_name
+    elif web_url and url_type is not None:
+        module_relative_name = default_module_name
+        global_relative_name = global_name or default_global_name
+    else:
+        module_relative_name = name
+        global_relative_name = global_name or name
+
+    targets, global_target = _resolve_target_list(
+        name,
+        module,
+        None,
+        absolute_path,
+        module_relative_name=module_relative_name,
+        global_relative_name=global_relative_name,
+        global_cache_root=global_cache_root,
+    )
+    install_targets = [targets[0]]
+    if ensure_also_at_global and os.path.abspath(
+        global_target
+    ) != os.path.abspath(targets[0]):
+        install_targets.append(global_target)
+
+    is_tree = bool(unzip)
+    if url_type is not None and web_url is not None:
+        is_tree = is_tree or url_type.is_tree_resource(web_url, unzip)
+    if is_tree:
+        return await _get_web_archive(
+            web_url,
+            name,
+            targets,
+            install_targets,
+            cache_refresh,
+            url_type,
+            unzip,
+        )
+    return await _get_web_file(
+        web_url,
+        name,
+        module_relative_name,
+        targets,
+        install_targets,
+        cache_refresh,
+        url_type,
+    )
+
+
+class _HttpUrlType(WebResourceUrlType):
+    schemes = ("http", "https")
+
+    @override
+    def global_cache_root(self, url: str) -> str:
+        return os.path.join(directories.vardir, ".cache", "web-resources")
+
+    @override
+    def global_relative_path(self, url: str) -> str:
+        return _derive_name_from_url(url)
+
+    @override
+    def module_relative_path(self, url: str) -> str:
+        return _derive_name_from_url(url)
+
+    @override
+    def cache_folder_name(self, url: str) -> str:
+        return (
+            _safe_part(os.path.basename(self.global_relative_path(url)))
+            or "resource"
+        )
+
+    @override
+    async def fetch(
+        self,
+        url: str,
+        cache_folder_name: str,
+        staging_dir: str,
+        unzip: bool = False,
+    ) -> FetchedResource:
+        fetch_dir = os.path.join(staging_dir, cache_folder_name)
+        os.makedirs(fetch_dir, exist_ok=True)
+        result = await _download_to_temp(url, fetch_dir)
+        if not unzip:
+            return FetchedResource(
+                path=result.path,
+                is_tree=False,
+                archive_type=result.archive_type,
+            )
+        if result.archive_type is None:
+            raise ValueError(
+                "unzip=True requires a zip, tar.bz2, or tar.gz URL"
+            )
+        tree_dir = os.path.join(fetch_dir, "tree")
+        os.makedirs(tree_dir)
+        extracted_root = await asyncio.to_thread(
+            _extract_archive,
+            result.path,
+            tree_dir,
+            result.archive_type,
+        )
+        return FetchedResource(
+            path=tree_dir,
+            is_tree=True,
+            archive_type=result.archive_type,
+            content_root=extracted_root,
+        )
+
+    @override
+    async def needs_refresh(
+        self, path: str, url: str, cache_refresh: float | None
+    ) -> bool:
+        return await _needs_full_refresh(path, url, cache_refresh)
+
+
+_HF_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_HF_COMPONENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _hf_repo_folder(repo_id: str) -> str:
+    return "models--" + repo_id.replace("/", "--")
+
+
+def _parse_hf_url(url: str) -> tuple[str, str, PurePosixPath | None]:
+    parsed = urlparse(url)
+    if parsed.scheme.lower() != "hf":
+        raise ValueError(f"Not a Hugging Face URL: {url}")
+    if parsed.query or parsed.fragment:
+        raise ValueError("hf:// URLs do not accept a query or fragment")
+    owner = parsed.netloc
+    if not owner or owner in (".", "..") or not _HF_COMPONENT_RE.match(owner):
+        raise ValueError(f"Invalid Hugging Face owner in URL: {url}")
+    raw_parts = parsed.path.split("/")
+    if raw_parts and raw_parts[0] == "":
+        raw_parts = raw_parts[1:]
+    if not raw_parts:
+        raise ValueError(
+            "hf:// URLs must have the form "
+            "hf://<owner>/<repo>@<40-hex-commit>[/<path>]"
+        )
+    repo_part = raw_parts[0]
+    repo, separator, revision = repo_part.partition("@")
+    if not repo or not separator or not revision:
+        raise ValueError(
+            "hf:// URLs must pin a commit revision: "
+            "hf://<owner>/<repo>@<40-hex-commit>[/<path>]"
+        )
+    if repo in (".", "..") or not _HF_COMPONENT_RE.match(repo):
+        raise ValueError(f"Invalid Hugging Face repo in URL: {url}")
+    if not _HF_COMMIT_RE.match(revision):
+        raise ValueError("hf:// revision must be a 40-character commit hash")
+    filename: PurePosixPath | None = None
+    filename_parts = raw_parts[1:]
+    if filename_parts:
+        if any(part in ("", ".", "..") for part in filename_parts):
+            raise ValueError(f"Invalid Hugging Face file path in URL: {url}")
+        filename = _safe_archive_member("/".join(filename_parts))
+        if not filename.parts:
+            raise ValueError(f"Invalid Hugging Face file path in URL: {url}")
+    return f"{owner}/{repo}", revision.lower(), filename
+
+
+def _copy_snapshot_files(source_root: str, dest_root: str) -> None:
+    source_root = os.path.abspath(source_root)
+    dest_root = os.path.abspath(dest_root)
+    if not os.path.isdir(source_root):
+        raise RuntimeError("Hugging Face download did not produce a snapshot")
+    for root, dirs, files in os.walk(source_root):
+        relative = os.path.relpath(root, source_root)
+        target_root = (
+            dest_root if relative == "." else os.path.join(dest_root, relative)
+        )
+        os.makedirs(target_root, exist_ok=True)
+        for dirname in dirs:
+            entry = os.path.join(root, dirname)
+            if os.path.islink(entry):
+                raise RuntimeError(
+                    "Unexpected symlink in Hugging Face snapshot"
+                )
+            os.makedirs(os.path.join(target_root, dirname), exist_ok=True)
+        for filename in files:
+            source = os.path.join(root, filename)
+            if not os.path.isfile(source):
+                raise RuntimeError(
+                    "Unexpected file type in Hugging Face snapshot"
+                )
+            shutil.copyfile(source, os.path.join(target_root, filename))
+
+
+class _HuggingFaceUrlType(WebResourceUrlType):
+    schemes = ("hf",)
+
+    @override
+    def global_cache_root(self, url: str) -> str:
+        cachedir = (
+            os.environ.get("HF_HUB_CACHE")
+            or os.environ.get("HUGGINGFACE_HUB_CACHE")
+            or directories.huggingfacecachedir
+        )
+        return os.path.abspath(os.path.expanduser(cachedir))
+
+    @override
+    def global_relative_path(self, url: str) -> str:
+        repo_id, revision, filename = _parse_hf_url(url)
+        repo_folder = _hf_repo_folder(repo_id)
+        if filename is None:
+            return _validate_relative_name(repo_folder)
+        return _validate_relative_name(
+            f"{repo_folder}/snapshots/{revision}/{filename}"
+        )
+
+    @override
+    def module_relative_path(self, url: str) -> str:
+        return _validate_relative_name(
+            "hf_models/" + self.global_relative_path(url)
+        )
+
+    @override
+    def cache_folder_name(self, url: str) -> str:
+        repo_id, _, _ = _parse_hf_url(url)
+        return _hf_repo_folder(repo_id)
+
+    @override
+    def is_tree_resource(self, url: str, unzip: bool) -> bool:
+        _, _, filename = _parse_hf_url(url)
+        return filename is None
+
+    @override
+    def result_path(self, installed_root: str, url: str) -> str:
+        _, revision, filename = _parse_hf_url(url)
+        snapshot = os.path.join(installed_root, "snapshots", revision)
+        if filename is None:
+            return snapshot
+        base = os.path.abspath(installed_root)
+        result = os.path.abspath(os.path.join(snapshot, *filename.parts))
+        if os.path.commonpath([base, result]) != base:
+            raise RuntimeError("Invalid Hugging Face result path")
+        return result
+
+    @override
+    async def fetch(
+        self,
+        url: str,
+        cache_folder_name: str,
+        staging_dir: str,
+        unzip: bool = False,
+    ) -> FetchedResource:
+        repo_id, revision, filename = _parse_hf_url(url)
+        staging_root = os.path.abspath(staging_dir)
+        cache_tree = os.path.abspath(
+            os.path.join(staging_root, cache_folder_name)
+        )
+        if os.path.commonpath([staging_root, cache_tree]) != staging_root:
+            raise ValueError("Invalid Hugging Face cache folder name")
+        return await asyncio.to_thread(
+            self._fetch_sync,
+            repo_id,
+            revision,
+            filename,
+            staging_dir,
+            cache_tree,
+        )
+
+    @staticmethod
+    def _fetch_sync(
+        repo_id: str,
+        revision: str,
+        filename: PurePosixPath | None,
+        staging_dir: str,
+        cache_tree: str,
+    ) -> FetchedResource:
+        from huggingface_hub import hf_hub_download, snapshot_download
+
+        os.makedirs(cache_tree, exist_ok=True)
+        download_cache = os.path.join(staging_dir, ".hf_download_cache")
+        os.makedirs(download_cache, exist_ok=True)
+        if filename is None:
+            snapshot_dir = os.path.join(cache_tree, "snapshots", revision)
+            os.makedirs(snapshot_dir, exist_ok=True)
+            source_snapshot = snapshot_download(
+                repo_id=repo_id,
+                revision=revision,
+                cache_dir=download_cache,
+            )
+            _copy_snapshot_files(str(source_snapshot), snapshot_dir)
+            return FetchedResource(
+                path=cache_tree,
+                is_tree=True,
+                archive_type="hf",
+            )
+
+        source_file = hf_hub_download(
+            repo_id=repo_id,
+            filename=str(filename),
+            revision=revision,
+            cache_dir=download_cache,
+        )
+        staged_file = os.path.join(cache_tree, *filename.parts)
+        os.makedirs(os.path.dirname(staged_file), exist_ok=True)
+        shutil.copyfile(source_file, staged_file)
+        return FetchedResource(
+            path=staged_file,
+            is_tree=False,
+            archive_type="hf",
+        )
+
+
+register_url_type(_HttpUrlType())
+register_url_type(_HuggingFaceUrlType())

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import queue
 import threading
 import time
@@ -54,6 +55,13 @@ _SILERO_VAD_MODEL_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/"
     "download/asr-models/silero_vad.onnx"
 )
+
+#: Pinned Cactus Whistle model snapshot, cached through the web resource
+#: cache into the module's ``hf_models`` directory.
+_CACTUS_WHISTLE_MODEL_URL = (
+    "hf://Cactus-Compute/whistle@88cb00eeb8928ddbcd410b491584f938ba030b07"
+)
+_CACTUS_WHISTLE_WEIGHTS_NAME = "whistle.cact"
 
 #: Recognition backends offered in the UI.
 BACKENDS: tuple[str, ...] = ("cactus-vad",)
@@ -477,6 +485,45 @@ def _ensure_silero_model() -> str:
         return _silero_model_path
 
 
+# -- Cactus Whistle model download ------------------------------------------
+
+_cactus_model_path: str | None = None
+_cactus_model_lock = threading.Lock()
+
+
+def _ensure_cactus_model() -> str:
+    """Download (once) the pinned Cactus Whistle snapshot into filedata.
+
+    Returns the absolute path to ``whistle.cact``.
+    """
+    global _cactus_model_path
+    with _cactus_model_lock:
+        if _cactus_model_path is not None:
+            return _cactus_model_path
+        from kaithem.api import web_resources
+
+        try:
+            # Fetch on a private loop so this works even at boot, before
+            # the server's event loop exists.
+            snapshot_dir = asyncio.run(
+                web_resources.get_web_resource(
+                    _CACTUS_WHISTLE_MODEL_URL,
+                    module="CorePluginVoiceAgent",
+                    ensure_also_at_global=True,
+                )
+            )
+            weights = os.path.join(snapshot_dir, _CACTUS_WHISTLE_WEIGHTS_NAME)
+            if not os.path.isfile(weights):
+                raise FileNotFoundError(
+                    f"Cactus Whistle weights missing: {weights}"
+                )
+            _cactus_model_path = weights
+        except Exception:
+            logger.exception("Failed to download Cactus Whistle model")
+            raise
+        return _cactus_model_path
+
+
 # -- VAD-based utterance accumulation ---------------------------------------
 
 
@@ -532,8 +579,9 @@ class CactusSTTVAD:
     def _run(self) -> None:
         try:
             vad_model_path = _ensure_silero_model()
+            whistle_weights = _ensure_cactus_model()
             self._setup_sherpa(vad_model_path)
-            self._stream_loop()
+            self._stream_loop(whistle_weights)
         except Exception as exc:
             logger.exception("Cactus VAD speech recognition failed")
             self._on_error(str(exc))
@@ -552,7 +600,7 @@ class CactusSTTVAD:
             vad_cfg, buffer_size_in_seconds=60
         )
 
-    def _stream_loop(self) -> None:
+    def _stream_loop(self, whistle_weights: str) -> None:
         """Open PortAudio, feed VAD, transcribe completed utterances."""
         import cactus
         import numpy as np
@@ -619,6 +667,7 @@ class CactusSTTVAD:
                     result = cactus.transcribe(
                         utterance_samples,
                         keywords=self._config.recognition_keywords(),
+                        weights=whistle_weights,
                     )
                     text = str(result.get("text") or "").strip()
                     if text:
@@ -718,8 +767,11 @@ class CactusSTT:
         try:
             import cactus
 
+            weights = _ensure_cactus_model()
             for result in cactus.stream(
-                self._chunks(), keywords=self._config.recognition_keywords()
+                self._chunks(),
+                keywords=self._config.recognition_keywords(),
+                weights=weights,
             ):
                 text = str(result.get("text") or "").strip()
                 if text:

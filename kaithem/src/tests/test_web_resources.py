@@ -190,3 +190,190 @@ async def test_get_web_resource_uncached_absolute_path():
         await web_resources.get_web_resource(
             name="missing/file.bin", absolute_path=target
         )
+
+
+def test_hf_url_type_paths(monkeypatch):
+    """The hf:// backend derives HF cache paths and honors HF_HUB_CACHE."""
+    from kaithem.api import web_resources
+
+    cache_dir = "/dev/shm/kaithem_tests/hf-unit-cache"
+    monkeypatch.setenv("HF_HUB_CACHE", cache_dir)
+    snapshot_url = (
+        "hf://Cactus-Compute/whistle@88cb00eeb8928ddbcd410b491584f938ba030b07"
+    )
+    url_type = web_resources._get_url_type(snapshot_url)
+    assert url_type is not None
+    assert url_type.global_cache_root(snapshot_url) == os.path.abspath(
+        cache_dir
+    )
+    assert (
+        url_type.global_relative_path(snapshot_url)
+        == "models--Cactus-Compute--whistle"
+    )
+    assert (
+        url_type.module_relative_path(snapshot_url)
+        == "hf_models/models--Cactus-Compute--whistle"
+    )
+    assert (
+        url_type.cache_folder_name(snapshot_url)
+        == "models--Cactus-Compute--whistle"
+    )
+    assert url_type.is_tree_resource(snapshot_url, False) is True
+
+    file_url = snapshot_url + "/whistle.cact"
+    expected_suffix = (
+        "models--Cactus-Compute--whistle/snapshots/"
+        "88cb00eeb8928ddbcd410b491584f938ba030b07/"  # pragma: allowlist secret
+        "whistle.cact"
+    )
+    assert url_type.global_relative_path(file_url) == expected_suffix
+    assert (
+        url_type.module_relative_path(file_url)
+        == "hf_models/" + expected_suffix
+    )
+    assert url_type.is_tree_resource(file_url, False) is False
+
+    with pytest.raises(ValueError):
+        url_type.global_relative_path(
+            "hf://Cactus-Compute/whistle/whistle.cact"
+        )
+
+
+async def test_get_web_resource_hf_installs_module_and_global(monkeypatch):
+    """An hf:// snapshot installs in-module and also to HF_HUB_CACHE."""
+    from kaithem.api import web_resources
+    from kaithem.api.modules import filename_for_file_resource
+
+    module = _new_module()
+    unique = str(time.time_ns())
+    repo = f"kaithem-test/whistle-{unique}"
+    revision = "0123456789abcdef0123456789abcdef01234567"
+    url = f"hf://{repo}@{revision}"
+    cache_root = f"/dev/shm/kaithem_tests/hf-cache-{unique}"
+    monkeypatch.setenv("HF_HUB_CACHE", cache_root)
+
+    calls: list[str] = []
+
+    async def fake_fetch(
+        self, url, cache_folder_name, staging_dir, unzip=False
+    ):
+        calls.append(url)
+        cache_tree = os.path.join(staging_dir, cache_folder_name)
+        snapshot_dir = os.path.join(cache_tree, "snapshots", revision)
+        os.makedirs(snapshot_dir, exist_ok=True)
+        with open(os.path.join(snapshot_dir, "whistle.cact"), "wb") as handle:
+            handle.write(b"fake-weights")
+        with open(os.path.join(snapshot_dir, "config.json"), "wb") as handle:
+            handle.write(b"{}")
+        return web_resources.FetchedResource(
+            path=cache_tree, is_tree=True, archive_type="hf"
+        )
+
+    monkeypatch.setattr(web_resources._HuggingFaceUrlType, "fetch", fake_fetch)
+
+    snapshot_dir = await web_resources.get_web_resource(
+        url,
+        module=module,
+        ensure_also_at_global=True,
+    )
+
+    repo_folder = f"models--{repo.replace('/', '--')}"
+    expected_snapshot = os.path.abspath(
+        filename_for_file_resource(
+            module, f"hf_models/{repo_folder}/snapshots/{revision}"
+        )
+    )
+    assert snapshot_dir == expected_snapshot
+    with open(os.path.join(snapshot_dir, "whistle.cact"), "rb") as handle:
+        assert handle.read() == b"fake-weights"
+
+    global_weights = os.path.join(
+        cache_root, repo_folder, "snapshots", revision, "whistle.cact"
+    )
+    assert os.path.isfile(global_weights)
+    with open(global_weights, "rb") as handle:
+        assert handle.read() == b"fake-weights"
+
+    again = await web_resources.get_web_resource(
+        url, module=module, ensure_also_at_global=True
+    )
+    assert again == snapshot_dir
+    assert calls == [url]
+
+
+async def test_get_web_resource_hf_without_global_flag(monkeypatch):
+    """Without the flag an hf:// snapshot stays in the module only."""
+    from kaithem.api import web_resources
+
+    module = _new_module()
+    unique = str(time.time_ns())
+    repo = f"kaithem-test/whistle-local-{unique}"
+    revision = "0123456789abcdef0123456789abcdef01234567"
+    url = f"hf://{repo}@{revision}"
+    cache_root = f"/dev/shm/kaithem_tests/hf-local-cache-{unique}"
+    monkeypatch.setenv("HF_HUB_CACHE", cache_root)
+
+    async def fake_fetch(
+        self, url, cache_folder_name, staging_dir, unzip=False
+    ):
+        cache_tree = os.path.join(staging_dir, cache_folder_name)
+        snapshot_dir = os.path.join(cache_tree, "snapshots", revision)
+        os.makedirs(snapshot_dir, exist_ok=True)
+        with open(os.path.join(snapshot_dir, "whistle.cact"), "wb") as handle:
+            handle.write(b"local-weights")
+        return web_resources.FetchedResource(
+            path=cache_tree, is_tree=True, archive_type="hf"
+        )
+
+    monkeypatch.setattr(web_resources._HuggingFaceUrlType, "fetch", fake_fetch)
+
+    snapshot_dir = await web_resources.get_web_resource(url, module=module)
+    repo_folder = f"models--{repo.replace('/', '--')}"
+    assert os.path.isdir(snapshot_dir)
+    assert not os.path.exists(os.path.join(cache_root, repo_folder))
+
+
+async def test_get_web_resource_hf_file_url(monkeypatch):
+    """An hf:// file URL installs the file in-module and globally."""
+    from kaithem.api import web_resources
+    from kaithem.api.modules import filename_for_file_resource
+
+    module = _new_module()
+    unique = str(time.time_ns())
+    repo = f"kaithem-test/whistle-file-{unique}"
+    revision = "0123456789abcdef0123456789abcdef01234567"
+    filename = f"files/model-{unique}.bin"
+    url = f"hf://{repo}@{revision}/{filename}"
+    cache_root = f"/dev/shm/kaithem_tests/hf-file-cache-{unique}"
+    monkeypatch.setenv("HF_HUB_CACHE", cache_root)
+
+    async def fake_fetch(
+        self, url, cache_folder_name, staging_dir, unzip=False
+    ):
+        staged = os.path.join(staging_dir, cache_folder_name, filename)
+        os.makedirs(os.path.dirname(staged), exist_ok=True)
+        with open(staged, "wb") as handle:
+            handle.write(b"single-file")
+        return web_resources.FetchedResource(
+            path=staged, is_tree=False, archive_type="hf"
+        )
+
+    monkeypatch.setattr(web_resources._HuggingFaceUrlType, "fetch", fake_fetch)
+
+    path = await web_resources.get_web_resource(
+        url,
+        module=module,
+        ensure_also_at_global=True,
+    )
+    repo_folder = f"models--{repo.replace('/', '--')}"
+    relative = f"hf_models/{repo_folder}/snapshots/{revision}/{filename}"
+    assert path == os.path.abspath(filename_for_file_resource(module, relative))
+    with open(path, "rb") as handle:
+        assert handle.read() == b"single-file"
+
+    global_path = os.path.join(
+        cache_root, repo_folder, "snapshots", revision, filename
+    )
+    assert os.path.isfile(global_path)
+    with open(global_path, "rb") as handle:
+        assert handle.read() == b"single-file"
