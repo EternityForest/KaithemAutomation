@@ -65,6 +65,18 @@ def _cmd_list(engine: Engine) -> int:
         deps = ", ".join(group.get("depends", [])) or "-"
         print(f"  {name}  [{len(files)} files, {mode}, depends: {deps}]")
         print(f"    $ {command}")
+    if config.actions:
+        print("\nActions:")
+        for action in config.actions:
+            category = action.get("category", "")
+            where = (
+                f"{category}/{action['name']}" if category else action["name"]
+            )
+            mode = "interactive" if action.get("interactive") else "pipe"
+            mark = " [sudo]" if command_sudo(action["cmd"]) else ""
+            print(f"  {where}  [{mode}]  $ {command_text(action['cmd'])}{mark}")
+            if action.get("description"):
+                print(f"      {action['description']}")
     print(f"\nrun_all: {', '.join(config.run_all) or '(all groups)'}")
     return EXIT_OK
 

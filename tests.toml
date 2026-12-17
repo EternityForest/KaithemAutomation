@@ -26,6 +26,7 @@ mkdir -p /dev/shm/kaithem_tests/.cache/web-resources
 mkdir -p /dev/shm/kaithem_tests/.cache/huggingface_hub
 mkdir -p /dev/shm/kaithem_test_env/.cache/web-resources
 mkdir -p /dev/shm/kaithem_test_env/.cache/huggingface_hub
+mkdir -p /dev/shm/kaithem-reports
 docker compose -f docker/docker-compose.yaml up -d --no-build kaithem-dev
 """
 detect = "docker compose -f docker/docker-compose.yaml ps --status running kaithem-dev | grep -q kaithem-dev"
@@ -89,12 +90,14 @@ teardown = "docker compose -f docker/docker-compose.yaml exec -T kaithem sh -c '
 # ---------------------------------------------------------------- test groups
 
 [testgroups.playwright]
-runner = "docker compose -f docker/docker-compose.yaml run --rm --remove-orphans playwright npx playwright"
+runner = "docker compose -f docker/docker-compose.yaml run --rm --remove-orphans --env KAITHEM_REPORTLOG_FILE --env KAITHEM_TEST_SESSIONID playwright npx playwright"
 pattern = "playwright/test-*.spec.ts"
-run_one = "%r test %f --reporter=list --workers 1"
+run_one = "%r test %f --reporter=./status-reporter.ts --workers 1"
 # ${PLAYWRIGHT_RUN_ONLY} is expanded by bash (Makefile exported it, or
 # set it in your shell before `make dev-run-all-tests`).
-run_many = "%r test ${PLAYWRIGHT_RUN_ONLY} --reporter=html --workers 1 --max-failures 5"
+run_many = "%r test ${PLAYWRIGHT_RUN_ONLY} --reporter=./status-reporter.ts --reporter=html --workers 1 --max-failures 5"
+reportlog_file = "/dev/shm/kaithem-reports/playwright-%sessionid.jsonl"
+cleanup = "rm -f /dev/shm/kaithem-reports/playwright-%sessionid.jsonl"
 depends = ["appserver", "bt"]
 # The dev server + virtual BT controllers belong to this phase only:
 # pytest below runs with the app already torn down, as before.
@@ -105,8 +108,10 @@ parallel = false
 [testgroups.pytest]
 runner = "docker compose -f docker/docker-compose.yaml exec -T kaithem-dev"
 pattern = "kaithem/src/tests/test_*.py"
-run_one = "%r uv run coverage run --append -m pytest -vs %f"
-run_many = "%r uv run coverage run --append -m pytest -vs"
+run_one = "%r uv run coverage run --append -m pytest -vs --report-log /dev/shm/kaithem-reports/pytest-%sessionid.jsonl %f"
+run_many = "%r uv run coverage run --append -m pytest -vs --report-log /dev/shm/kaithem-reports/pytest-%sessionid.jsonl"
+reportlog_file = "/dev/shm/kaithem-reports/pytest-%sessionid.jsonl"
+cleanup = "rm -f /dev/shm/kaithem-reports/pytest-%sessionid.jsonl"
 depends = "devcontainer"
 exclusive = true
 parallel = false
@@ -118,28 +123,104 @@ depends = "devcontainer"
 exclusive = true
 
 [testgroups.playwright-clean]
-runner = "docker compose -f docker/docker-compose.yaml run --rm --remove-orphans playwright npx playwright"
+runner = "docker compose -f docker/docker-compose.yaml run --rm --remove-orphans --env KAITHEM_REPORTLOG_FILE --env KAITHEM_TEST_SESSIONID playwright npx playwright"
 pattern = "playwright/test-*.spec.ts"
-run_one = "%r test %f --reporter=list --workers 1"
-run_many = "%r test --reporter=html --workers 1 --max-failures 3"
+run_one = "%r test %f --reporter=./status-reporter.ts --workers 1"
+run_many = "%r test --reporter=./status-reporter.ts --reporter=html --workers 1 --max-failures 3"
+reportlog_file = "/dev/shm/kaithem-reports/playwright-clean-%sessionid.jsonl"
+cleanup = "rm -f /dev/shm/kaithem-reports/playwright-clean-%sessionid.jsonl"
 depends = "appserver-clean"
 teardown_after = ["appserver-clean"]
 exclusive = true
 parallel = false
 
 [testgroups.playwright-prod]
-runner = "docker compose -f docker/docker-compose.yaml run --rm --remove-orphans playwright npx playwright"
+runner = "docker compose -f docker/docker-compose.yaml run --rm --remove-orphans --env KAITHEM_REPORTLOG_FILE --env KAITHEM_TEST_SESSIONID playwright npx playwright"
 pattern = "playwright/test-*.spec.ts"
-run_one = "%r test %f --reporter=list --workers 1"
-run_many = "%r test --reporter=html --workers 1 --max-failures 1"
+run_one = "%r test %f --reporter=./status-reporter.ts --workers 1"
+run_many = "%r test --reporter=./status-reporter.ts --reporter=html --workers 1 --max-failures 1"
+reportlog_file = "/dev/shm/kaithem-reports/playwright-prod-%sessionid.jsonl"
+cleanup = "rm -f /dev/shm/kaithem-reports/playwright-prod-%sessionid.jsonl"
 depends = "appserver-prod"
 teardown_after = ["appserver-prod"]
 exclusive = true
 parallel = false
 
 [testgroups.playwright-bluetooth]
-runner = "docker compose -f docker/docker-compose.yaml run --rm --remove-orphans playwright npx playwright"
-run_one = "%r test playwright/test-bluetooth-console.spec.ts --reporter=list --workers 1"
+runner = "docker compose -f docker/docker-compose.yaml run --rm --remove-orphans --env KAITHEM_REPORTLOG_FILE --env KAITHEM_TEST_SESSIONID playwright npx playwright"
+run_one = "%r test playwright/test-bluetooth-console.spec.ts --reporter=./status-reporter.ts --workers 1"
+reportlog_file = "/dev/shm/kaithem-reports/playwright-bluetooth-%sessionid.jsonl"
+cleanup = "rm -f /dev/shm/kaithem-reports/playwright-bluetooth-%sessionid.jsonl"
 depends = ["appserver-host", "bt"]
 teardown_after = ["appserver-host", "bt"]
 exclusive = true
+
+# ---------------------------------------------------------------- actions
+# [[actions]] are quick-access commands shown in the TUI's Actions
+# tree (category "Foo/Bar Baz" nests Foo > Bar Baz). interactive =
+# true gives a full PTY console; otherwise output is a pipe log.
+# Unlimited sessions can run at once, beside test runs. Actions may
+# depend on fixtures (brought up fresh/reused before launch).
+
+[[actions]]
+name = "Playwright report"
+category = "Reports"
+description = "Open the last Playwright HTML report in your browser"
+cmd = "xdg-open playwright-report/index.html || open playwright-report/index.html"
+
+[[actions]]
+name = "Coverage report"
+category = "Reports"
+description = "Open the coverage HTML report in your browser"
+cmd = "xdg-open htmlcov/index.html || open htmlcov/index.html"
+
+[[actions]]
+name = "Serve Playwright report"
+category = "Reports"
+description = "Serve playwright-report/ on http://localhost:9323 (Ctrl-C / Stop to end)"
+cmd = "python3 -m http.server 9323 --directory playwright-report"
+interactive = true
+
+[[actions]]
+name = "Serve coverage report"
+category = "Reports"
+description = "Serve htmlcov/ on http://localhost:9324 (Ctrl-C / Stop to end)"
+cmd = "python3 -m http.server 9324 --directory htmlcov"
+interactive = true
+
+[[actions]]
+name = "Bash shell"
+category = "Shells"
+description = "Interactive bash in the repo root"
+cmd = "bash -i"
+interactive = true
+
+[[actions]]
+name = "Dev container shell"
+category = "Shells"
+description = "Interactive bash inside kaithem-dev (brings the container up)"
+cmd = "docker compose -f docker/docker-compose.yaml exec -T kaithem-dev bash"
+interactive = true
+depends = "devcontainer"
+
+[[actions]]
+name = "Test server log"
+category = "Diagnostics"
+description = "Tail /dev/shm/kmakefiletest.log"
+cmd = "tail -f /dev/shm/kmakefiletest.log"
+interactive = true
+
+[[actions]]
+name = "Docker status"
+category = "Diagnostics"
+description = "docker compose ps for the test services"
+cmd = "docker compose -f docker/docker-compose.yaml ps -a"
+
+[[actions]]
+name = "Stop test server"
+category = "Diagnostics"
+description = "Kill any kmakefiletest server process (host and containers)"
+cmd = """
+killall kmakefiletest 2>/dev/null || true
+docker compose -f docker/docker-compose.yaml exec -T kaithem-dev sh -c 'killall kmakefiletest 2>/dev/null; true' || true
+"""

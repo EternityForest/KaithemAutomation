@@ -48,8 +48,21 @@ GROUP_KEYS = {
     "teardown_after",
     "timeout",
     "env",
+    "reportlog_file",
+    "cleanup",
 }
 COMMAND_KEYS = {"cmd", "sudo"}
+ACTION_KEYS = {
+    "name",
+    "category",
+    "description",
+    "cmd",
+    "run",
+    "interactive",
+    "depends",
+    "env",
+    "timeout",
+}
 MAX_QUOTED = 60  # max chars of a file path shown quote-free in templates
 
 
@@ -86,6 +99,20 @@ class GroupDef(TypedDict, total=False):
     teardown_after: list[str]
     timeout: float
     env: dict[str, str]
+    reportlog_file: str  # JSONL status file; %sessionid expands here
+    cleanup: str | CommandSpec  # runs at end of every group session
+
+
+class ActionDef(TypedDict, total=False):
+    name: str
+    category: str  # "Foo/Bar Baz" nests Foo > Bar Baz in the tree
+    description: str
+    cmd: str | CommandSpec
+    run: str | CommandSpec  # alias for cmd
+    interactive: bool
+    depends: list[str]
+    env: dict[str, str]
+    timeout: float
 
 
 def command_text(command: str | CommandSpec) -> str:
@@ -111,6 +138,7 @@ class Config:
         self.raw = raw
         self.fixtures: dict[str, FixtureDef] = {}
         self.groups: dict[str, GroupDef] = {}
+        self.actions: list[ActionDef] = []
         self.run_all: list[str] = []
         self._load(raw)
 
@@ -118,7 +146,7 @@ class Config:
 
     def _load(self, raw: dict) -> None:
         for key in raw:
-            if key not in ("fixtures", "testgroups", "run_all"):
+            if key not in ("fixtures", "testgroups", "run_all", "actions"):
                 raise ConfigError(f"unknown top-level key: {key!r}")
         self.fixtures = cast(
             "dict[str, FixtureDef]",
@@ -139,7 +167,79 @@ class Config:
             self._validate_fixture(name, fixture)
         for name, group in self.groups.items():
             self._validate_group(name, group)
+        self.actions = self._load_actions(raw.get("actions", []))
         self._check_cycles()
+
+    def _validate_action(self, index: int, action: ActionDef) -> None:
+        where = f"actions[{index}]"
+        for key in action:
+            if key not in ACTION_KEYS:
+                raise ConfigError(f"{where}: unknown key: {key!r}")
+        name = action.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ConfigError(f"{where}: name= is required")
+        command = action.get("cmd", action.get("run"))
+        if command is None:
+            raise ConfigError(f"{where} ({name}): cmd= or run= is required")
+        _validate_command(command, f"{where} ({name}).cmd")
+        action["cmd"] = command
+        action.pop("run", None)
+        category = action.get("category", "")
+        if not isinstance(category, str):
+            raise ConfigError(
+                f"{where} ({name}): category= must be a "
+                "string like 'Foo/Bar Baz'"
+            )
+        action["category"] = category.strip(" /")
+        description = action.get("description", "")
+        if not isinstance(description, str):
+            raise ConfigError(
+                f"{where} ({name}): description= must be a string"
+            )
+        action["description"] = description
+        interactive = action.get("interactive", False)
+        if not isinstance(interactive, bool):
+            raise ConfigError(f"{where} ({name}): interactive= must be a bool")
+        action["interactive"] = interactive
+        depends = _as_list(action.get("depends"), "depends")
+        action["depends"] = depends
+        for dep in depends:
+            if dep not in self.fixtures:
+                raise ConfigError(f"{where} ({name}): unknown fixture: {dep!r}")
+        if "env" in action and not _str_dict(action["env"]):
+            raise ConfigError(f"{where} ({name}): env must be strings")
+
+    def _load_actions(self, value: object) -> list[ActionDef]:
+        if not isinstance(value, list):
+            raise ConfigError("[[actions]] must be a list of tables")
+        actions: list[ActionDef] = []
+        seen: set[tuple[str, str]] = set()
+        for index, raw_action in enumerate(value):
+            if not isinstance(raw_action, dict):
+                raise ConfigError(f"actions[{index}] must be a table")
+            action = cast("ActionDef", raw_action)
+            self._validate_action(index, action)
+            key = (action.get("category", ""), action["name"])
+            if key in seen:
+                raise ConfigError(f"duplicate action: {key[0]}/{key[1]}")
+            seen.add(key)
+            actions.append(action)
+        return actions
+
+    @staticmethod
+    def action_id(action: ActionDef) -> str:
+        """Stable node id for an action definition."""
+        category = action.get("category", "")
+        name = action["name"]
+        suffix = f"{category}/{name}" if category else name
+        return f"action:{suffix}"
+
+    @staticmethod
+    def action_parts(action: ActionDef) -> list[str]:
+        """Category path parts plus the action name."""
+        category = action.get("category", "").strip(" /")
+        parts = [p.strip() for p in category.split("/") if p.strip()]
+        return [*parts, action["name"]]
 
     @staticmethod
     def _section(
@@ -202,9 +302,17 @@ class Config:
             raise ConfigError(
                 f"[testgroups.{name}] patterns= must be a list of strings"
             )
-        for key in ("run_one", "run_many", "run"):
+        for key in ("run_one", "run_many", "run", "cleanup"):
             if key in group:
                 _validate_command(group[key], f"testgroups.{name}.{key}")
+        reportlog = group.get("reportlog_file")
+        if reportlog is not None and (
+            not isinstance(reportlog, str) or not reportlog.strip()
+        ):
+            raise ConfigError(
+                f"[testgroups.{name}] reportlog_file= must be a "
+                "non-empty path string"
+            )
         if (
             "run" not in group
             and "run_one" not in group
@@ -292,12 +400,15 @@ class Config:
         template: str | CommandSpec,
         group: GroupDef,
         files: list[str] | None = None,
+        sessionid: str = "",
     ) -> str:
-        """Expand %r/%f/%% in a command template for a group.
+        """Expand %r/%f/%s/%sessionid/%% in a command template.
 
         If the template has no %r, the runner (if any) is prepended.
         %f expands to the shlex-quoted file list (empty if files=None
-        and the template is a run_many-style command).
+        and the template is a run_many-style command). %s and
+        %sessionid expand to the per-run session id (unique report
+        file names, log tags, ...).
         """
         text = command_text(template)
         runner = group.get("runner", "")
@@ -323,12 +434,25 @@ class Config:
                     out.append(quoted)
                     index += 2
                     continue
+                if text.startswith("sessionid", index + 1):
+                    out.append(sessionid)
+                    index += 1 + len("sessionid")
+                    continue
+                if nxt == "s":
+                    out.append(sessionid)
+                    index += 2
+                    continue
             out.append(char)
             index += 1
         result = "".join(out).strip()
         if runner and not used_runner:
             result = f"{runner} {result}".strip()
         return result
+
+    @staticmethod
+    def expand_file(path: str, sessionid: str) -> str:
+        """Expand %sessionid/%s in a plain path (reportlog_file)."""
+        return path.replace("%sessionid", sessionid).replace("%s", sessionid)
 
 
 def _str_list(value: object) -> bool:

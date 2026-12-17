@@ -33,21 +33,32 @@ from textual.widgets import (
     Input,
     Label,
     Log,
+    RichLog,
     Static,
     Tree,
 )
 from textual.widgets._tree import TreeNode
 
-from .config import command_text
-from .engine import Engine, NodeState, Status
+from .config import Config, command_text
+from .engine import DetectedState, Engine, NodeState, Status
 
 GLYPH = {
     Status.IDLE: "○",
+    Status.PENDING: "…",
+    Status.BLOCKED: "⛔",
     Status.RUNNING: "▶",
     Status.PASSED: "✓",
     Status.FAILED: "✗",
     Status.STOPPED: "■",
     Status.SKIPPED: "»",
+}
+
+DETECT_GLYPH = {
+    DetectedState.UNKNOWN: "?",
+    DetectedState.RUNNING: "●",
+    DetectedState.STOPPED: "○",
+    DetectedState.FAILED_TO_STOP: "⚠",
+    DetectedState.FAILED: "✗",
 }
 
 
@@ -130,6 +141,9 @@ class TestRunnerApp(App[None]):
     #inspector { width: 42; }
     #tree { height: 1fr; }
     #log-pane { height: 1fr; }
+    #console-pane { height: 1fr; display: none; }
+    #console-pane.visible { display: block; }
+    #console-input { height: 3; }
     #pw-box, #confirm-box {
         width: 60; height: auto; padding: 1 2;
         background: $surface; border: thick $primary;
@@ -137,10 +151,11 @@ class TestRunnerApp(App[None]):
     """
 
     BINDINGS = [
-        ("r", "run_selected", "Run selected"),
+        ("r", "run_selected", "Run selected / launch action"),
         ("R", "run_all", "Run all"),
-        ("s", "stop", "Stop"),
+        ("s", "stop", "Stop run / session"),
         ("t", "teardown", "Teardown fixtures"),
+        ("d", "scan_fixtures", "Scan fixtures (detect)"),
         ("p", "password", "Sudo password…"),
         ("/", "focus_filter", "Filter"),
         ("escape", "clear_filter", "Clear filter"),
@@ -154,7 +169,13 @@ class TestRunnerApp(App[None]):
         self._lines_seen: dict[str, int] = {}
         self._pw_task: asyncio.Task[str | None] | None = None
         self._tree_nodes: dict[str, TreeNode] = {}
+        self._action_parents: dict[str, TreeNode] = {}
+        self._session_nodes: dict[str, TreeNode] = {}
         self._app_thread_id: int | None = None
+        self._console_session: str | None = None
+        # Log lines arrive far faster than the UI can repaint; only
+        # append on each line and flush labels/inspector on the tick.
+        self._panes_dirty = False
         engine.listener = self._on_engine_line
 
     # -- threading --------------------------------------------------------
@@ -204,9 +225,25 @@ class TestRunnerApp(App[None]):
     # -- engine listener --------------------------------------------------
 
     def _on_engine_line(self, kind: str, node_id: str, line: str) -> None:
+        if kind == "pty":
+            self._dispatch_to_app(self._append_pty, node_id, line)
+            return
+        if kind == "state":
+            self._dispatch_to_app(self._refresh_state_only, node_id)
+            return
         if kind != "line":
             return
         self._dispatch_to_app(self._refresh_panes, node_id, line)
+
+    def _refresh_state_only(self, node_id: str) -> None:
+        self._update_tree_labels()
+        self._refresh_inspector()
+
+    def _append_pty(self, node_id: str, text: str) -> None:
+        if node_id == self._selected or node_id == "dashboard":
+            if self._console_session == node_id:
+                self.query_one("#console-pane", RichLog).write(text)
+        self._panes_dirty = True
 
     # -- layout -----------------------------------------------------------
 
@@ -220,7 +257,16 @@ class TestRunnerApp(App[None]):
                 )
                 yield Tree("Tests", id="tree")
             with Vertical(id="center-pane"):
-                yield Log(id="log-pane", highlight=True)
+                yield Log(id="log-pane", highlight=True, max_lines=5000)
+                with Vertical(id="console-pane"):
+                    yield RichLog(
+                        id="console-log", highlight=False, max_lines=5000
+                    )
+                    yield Input(
+                        placeholder="type input + Enter to send to the "
+                        "session…",
+                        id="console-input",
+                    )
             with Vertical(id="inspector"):
                 yield Static("Inspector", id="insp-title")
                 yield VerticalScroll(Static("…", id="insp-body"))
@@ -229,6 +275,7 @@ class TestRunnerApp(App[None]):
                 yield Button("■ Stop  (s)", id="btn-stop", variant="error")
                 yield Button("⤺ Teardown fixtures  (t)", id="btn-teardown")
                 yield Button("🔑 Sudo password…  (p)", id="btn-password")
+                yield Button("◎ Scan fixtures  (d)", id="btn-scan")
                 yield Static("", id="insp-status")
         yield Footer()
 
@@ -237,9 +284,17 @@ class TestRunnerApp(App[None]):
         tree = self.query_one("#tree", Tree)
         tree.show_root = False
         self._build_tree()
+        tree.focus()  # filter must not swallow r/R/s keybindings
         self._load_log("dashboard")
         self._refresh_inspector()
         self.set_interval(0.5, self._tick)
+        # Boot scan: show detected fixture reality immediately.
+        self.run_worker(
+            self.engine.scan_fixtures(),
+            name="boot-scan",
+            exclusive=False,
+            thread=False,
+        )
 
     # -- tree helpers -------------------------------------------------------
 
@@ -247,23 +302,55 @@ class TestRunnerApp(App[None]):
         node = self.engine.nodes.get(node_id)
         if node is None:
             return node_id
+        if node.status is Status.PENDING:
+            return (
+                f"… {node.label}  [pending: {node.pending_reason or 'waiting'}]"
+            )
+        if node.status is Status.BLOCKED:
+            return (
+                f"⛔ {node.label}  [blocked"
+                f": {node.pending_reason or 'dependency failed'}]"
+            )
+        if node_id.startswith("fixture:"):
+            glyph = DETECT_GLYPH.get(node.detected, "?")
+            return f"{glyph} {node.label}  [detected: {node.detected}]"
+        if node_id.startswith("session:"):
+            session = self.engine.sessions.get(node_id)
+            if session is not None:
+                elapsed = session.elapsed()
+                state = (
+                    f"running {elapsed:.0f}s"
+                    if session.ended_at is None
+                    else f"{node.status} {elapsed:.0f}s"
+                )
+                return f"{GLYPH[node.status]} {node.label}  [{state}]"
+        if node_id.startswith("action:"):
+            return (
+                f"▸ {node.label}"
+                if node.status == Status.IDLE
+                else f"{GLYPH[node.status]} {node.label}  [{node.status}]"
+            )
         return f"{GLYPH[node.status]} {node.label}  [{node.status}]"
 
     def _build_tree(self) -> None:
         """Scan config once and build the tree (boot/filter only).
 
         Must NOT be called on every log line or tick: rebuilding
-        resets expansion, scroll, and cursor. Status changes are
-        applied in place via _update_tree_labels().
+        resets expansion, scroll, and cursor. All subtrees start
+        closed. Status/detect changes are applied in place via
+        _update_tree_labels().
         """
         tree = self.query_one("#tree", Tree)
         needle = self.query_one("#filter-input", Input).value.lower()
         tree.clear()
         self._tree_nodes.clear()
+        self._action_parents.clear()
+        self._session_nodes.clear()
         root = tree.root
         root.set_label("Tests")
         dash = root.add(self._label("dashboard"), data="dashboard")
         self._tree_nodes["dashboard"] = dash
+        # Fixtures stay top-level (actions may depend on them later).
         fixture_nodes = [
             f"fixture:{name}"
             for name in self.engine.config.fixtures
@@ -276,6 +363,7 @@ class TestRunnerApp(App[None]):
                 leaf = self._find_node(root, nid)
                 if leaf is not None:
                     self._tree_nodes[nid] = leaf
+        tests_root = root.add("Tests", data=None)
         for gname, group in self.engine.config.groups.items():
             files = [
                 fname
@@ -284,7 +372,7 @@ class TestRunnerApp(App[None]):
             ]
             if not files and needle:
                 continue
-            gnode = root.add(gname, data=f"group:{gname}")
+            gnode = tests_root.add(gname, data=f"group:{gname}")
             self._tree_nodes[f"group:{gname}"] = gnode
             for fname in files:
                 tid = f"test:{gname}:{fname}"
@@ -292,21 +380,63 @@ class TestRunnerApp(App[None]):
                 leaf = self._find_node(gnode, tid)
                 if leaf is not None:
                     self._tree_nodes[tid] = leaf
-        root.expand_all()
+        if self.engine.config.actions:
+            actions_root = root.add("Actions", data=None)
+            self._build_action_tree(actions_root, needle)
+        # Everything starts closed; only an expanded path to the
+        # current selection is opened.
         target = self._tree_nodes.get(self._selected)
         if target is not None:
             tree.move_cursor(target)
         else:
             tree.move_cursor(dash)
+            self._selected = "dashboard"
+
+    def _build_action_tree(self, root: TreeNode, needle: str) -> None:
+        """Nested category tree: "Foo/Bar Baz" -> Foo > Bar Baz."""
+        for action in self.engine.config.actions:
+            aid = Config.action_id(action)
+            if needle and not self._matches(aid, needle):
+                continue
+            parts = Config.action_parts(action)
+            parent = root
+            prefix = "action-cat:"
+            for part in parts[:-1]:
+                prefix = f"{prefix}{part}/"
+                key = prefix.rstrip("/")
+                existing = self._action_parents.get(key)
+                if existing is None:
+                    existing = parent.add(part, data=None)
+                    self._action_parents[key] = existing
+                parent = existing
+            parent.add_leaf(self._label(aid), data=aid)
+            leaf = self._find_node(root, aid)
+            if leaf is not None:
+                self._tree_nodes[aid] = leaf
+
+    def _ensure_session_node(self, session_id: str) -> TreeNode | None:
+        """Attach a session leaf under its action definition node."""
+        existing = self._session_nodes.get(session_id)
+        if existing is not None:
+            return existing
+        session = self.engine.sessions.get(session_id)
+        if session is None:
+            return None
+        parent = self._tree_nodes.get(session.action_id)
+        if parent is None:
+            return None
+        leaf = parent.add_leaf(self._label(session_id), data=session_id)
+        self._session_nodes[session_id] = leaf
+        self._tree_nodes[session_id] = leaf
+        parent.expand()
+        return leaf
 
     def _update_tree_labels(self) -> None:
-        """Refresh status glyphs in place (no rebuild, no scroll)."""
+        """Refresh glyphs in place (no rebuild, no scroll reset)."""
+        for session_id in list(self.engine.sessions):
+            self._ensure_session_node(session_id)
         for node_id, tree_node in list(self._tree_nodes.items()):
             tree_node.set_label(self._label(node_id))
-        # Group headers show their own aggregated glyph too.
-        for node_id, tree_node in list(self._tree_nodes.items()):
-            if node_id.startswith("group:"):
-                tree_node.set_label(self._label(node_id))
 
     def _matches(self, node_id: str, needle: str) -> bool:
         node = self.engine.nodes.get(node_id)
@@ -329,9 +459,28 @@ class TestRunnerApp(App[None]):
             return "dashboard"
         return None
 
-    # -- log pane -----------------------------------------------------------
+    # -- log / console panes ------------------------------------------------
 
     def _load_log(self, node_id: str) -> None:
+        log_pane = self.query_one("#console-pane", Vertical)
+        show_console = node_id.startswith("session:")
+        session = self.engine.sessions.get(node_id)
+        interactive = bool(session and session.interactive)
+        log_pane.set_class(show_console and interactive, "visible")
+        self.query_one("#log-pane", Log).display = not (
+            show_console and interactive
+        )
+        if show_console and interactive:
+            self._console_session = node_id
+            console = self.query_one("#console-log", RichLog)
+            console.clear()
+            node = self.engine.nodes.get(node_id)
+            if node is not None:
+                for line in node.log:
+                    console.write(line)
+                self._lines_seen[node_id] = len(node.log)
+            return
+        self._console_session = None
         log = self.query_one("#log-pane", Log)
         log.clear()
         node = self.engine.nodes.get(node_id)
@@ -342,30 +491,79 @@ class TestRunnerApp(App[None]):
         self._lines_seen[node_id] = len(node.log)
 
     def _refresh_panes(self, node_id: str, _line: str) -> None:
-        if node_id == self._selected:
-            node = self.engine.nodes.get(node_id)
-            log = self.query_one("#log-pane", Log)
-            seen = self._lines_seen.get(node_id, 0)
-            if node is not None:
-                for line in list(node.log)[seen:]:
+        selected = self._selected
+        node = self.engine.nodes.get(selected)
+        if selected == node_id and node is not None:
+            seen = self._lines_seen.get(selected, 0)
+            fresh = list(node.log)[seen:]
+            if node_id.startswith("session:"):
+                session = self.engine.sessions.get(node_id)
+                if session and session.interactive:
+                    console = self.query_one("#console-log", RichLog)
+                    for line in fresh:
+                        console.write(line)
+                else:
+                    log = self.query_one("#log-pane", Log)
+                    for line in fresh:
+                        log.write_line(line)
+            else:
+                log = self.query_one("#log-pane", Log)
+                for line in fresh:
                     log.write_line(line)
-                self._lines_seen[node_id] = len(node.log)
-        self._update_tree_labels()
-        self._refresh_inspector()
+            self._lines_seen[selected] = len(node.log)
+        if node_id.startswith("session:"):
+            self._ensure_session_node(node_id)
+        # Labels/inspector refresh on the 0.5s tick, not per line:
+        # per-line relabeling of every node is quadratic in log size
+        # and pegs a core during verbose test runs.
+        self._panes_dirty = True
 
     def _tick(self) -> None:
-        self._update_tree_labels()
-        self._refresh_inspector()
-        if self.engine.busy:
-            self.query_one("#insp-status", Static).update("● running…")
+        if not self.is_running:
+            return
+        try:
+            if self._panes_dirty:
+                self._panes_dirty = False
+                self._update_tree_labels()
+            self._refresh_inspector()
+            if self.engine.busy:
+                pending = [
+                    n.label
+                    for n in self.engine.nodes.values()
+                    if n.status is Status.PENDING
+                ]
+                blocked = [
+                    n.label
+                    for n in self.engine.nodes.values()
+                    if n.status is Status.BLOCKED
+                ]
+                bits = ["● running…"]
+                if pending:
+                    bits.append(f"⏳ {len(pending)} pending")
+                if blocked:
+                    bits.append(f"⛔ {len(blocked)} blocked")
+                self.query_one("#insp-status", Static).update("  ".join(bits))
+        except Exception:  # noqa: BLE001 - widgets mid-teardown
+            return
+        if self._selected.startswith("session:"):
+            session = self.engine.sessions.get(self._selected)
+            if session is not None and session.ended_at is None:
+                try:
+                    self.query_one("#insp-status", Static).update(
+                        f"● session running {session.elapsed():.0f}s"
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
 
     # -- inspector ------------------------------------------------------------
 
     def _refresh_inspector(self) -> None:
         node = self.engine.nodes.get(self._selected)
-        body = self.query_one("#insp-body", Static)
         if node is None:
-            body.update("Nothing selected.")
+            return
+        try:
+            body = self.query_one("#insp-body", Static)
+        except Exception:  # noqa: BLE001 - shutting down
             return
         if self._selected == "dashboard":
             text = self._dashboard_summary()
@@ -383,6 +581,8 @@ class TestRunnerApp(App[None]):
             "",
             f"passed    {counts.get(Status.PASSED, 0)}",
             f"failed    {counts.get(Status.FAILED, 0)}",
+            f"blocked   {counts.get(Status.BLOCKED, 0)}",
+            f"pending   {counts.get(Status.PENDING, 0)}",
             f"running   {counts.get(Status.RUNNING, 0)}",
             f"stopped   {counts.get(Status.STOPPED, 0)}",
             f"idle      {counts.get(Status.IDLE, 0)}",
@@ -393,8 +593,9 @@ class TestRunnerApp(App[None]):
             ),
             "",
             "R  run all groups in series",
-            "s  stop current run",
+            "s  stop run / selected session",
             "t  tear down all fixtures (confirm)",
+            "d  scan fixtures with detect=",
             "p  set/change sudo password",
         ]
         return "\n".join(lines)
@@ -405,6 +606,10 @@ class TestRunnerApp(App[None]):
             f"{node.label}",
             "",
             f"status       {node.status}",
+        ]
+        if node.pending_reason:
+            lines.append(f"reason       {node.pending_reason}")
+        lines += [
             f"last ran     {_fmt_time(node.last_ran)}",
             f"last passed  {_fmt_time(node.last_passed)}",
             f"duration     {_fmt_dur(node.duration)}",
@@ -416,11 +621,60 @@ class TestRunnerApp(App[None]):
             name = first.split(":", 1)[1]
             fixture = self.engine.config.fixtures[name]
             deps = fixture.get("depends", [])
+            glyph = DETECT_GLYPH.get(node.detected, "?")
+            lines.append(f"detected     {glyph} {node.detected}")
             lines.append(f"depends      {', '.join(deps) or '—'}")
             for key in ("run", "start", "detect", "teardown"):
                 if key in fixture:
                     mark = " [sudo]" if self._is_sudo(fixture[key]) else ""
                     lines.append(f"{key:<13}{command_text(fixture[key])}{mark}")
+            lines += [
+                "",
+                "d  re-scan with detect=",
+                "r  bring up fresh / restart",
+                "t  tear down this fixture",
+            ]
+        elif first.startswith("action:"):
+            action = self.engine.action_by_id(first)
+            if action is not None:
+                category = action.get("category", "") or "—"
+                lines.append(f"category     {category}")
+                desc = action.get("description", "")
+                if desc:
+                    lines.append(f"description  {desc}")
+                kind = (
+                    "interactive (PTY)" if action.get("interactive") else "pipe"
+                )
+                lines.append(f"kind         {kind}")
+                deps = action.get("depends", [])
+                lines.append(f"depends      {', '.join(deps) or '—'}")
+                mark = " [sudo]" if self._is_sudo(action["cmd"]) else ""
+                cmd_text = command_text(action["cmd"])
+                lines.append(f"command      {cmd_text}{mark}")
+                live = [
+                    s
+                    for s in self.engine.sessions.values()
+                    if s.action_id == first and s.ended_at is None
+                ]
+                lines.append(f"live         {len(live)} session(s)")
+            lines += [
+                "",
+                "r  launch a new session",
+                "s  stop latest live session",
+            ]
+        elif first.startswith("session:"):
+            session = self.engine.sessions.get(first)
+            lines.append(f"status       {node.status}")
+            if session is not None:
+                lines.append(f"running for  {session.elapsed():.1f}s")
+                lines.append(f"started      {_fmt_time(session.started_wall)}")
+                lines.append(f"interactive  {session.interactive}")
+                lines.append(f"action       {session.action_id}")
+            lines += [
+                "",
+                "type in the console box below the log,",
+                "Enter sends a line. s stops this session.",
+            ]
         elif first.startswith("test:"):
             _kind, group, _file = first.split(":", 2)
             grp = self.engine.config.groups[group]
@@ -496,6 +750,9 @@ class TestRunnerApp(App[None]):
             self._start_worker(lambda: engine.run_all(), "run-all")
         elif selected.startswith("test:"):
             _k, group, fname = selected.split(":", 2)
+            gnode = self._tree_nodes.get(f"group:{group}")
+            if gnode is not None:
+                gnode.expand()
             self._start_worker(
                 lambda: engine.run_one_file(group, fname), "rerun"
             )
@@ -507,6 +764,79 @@ class TestRunnerApp(App[None]):
             self._start_worker(
                 lambda: engine.ensure_fixtures([name]), "fixture"
             )
+        elif selected.startswith("action:"):
+            self._launch_action(selected)
+        elif selected.startswith("session:"):
+            # Re-focus the console for the selected session.
+            self._load_log(selected)
+            self._select_node(selected)
+
+    def _launch_action(self, action_id: str) -> None:
+        async def _launch() -> None:
+            try:
+                session = await self.engine.launch_action(action_id)
+            except Exception as error:  # noqa: BLE001
+                self._notify_error(str(error))
+                return
+            self._ensure_session_node(session.session_id)
+            self._select_node(session.session_id)
+
+        self.run_worker(
+            _launch(), name="launch-action", exclusive=False, thread=False
+        )
+
+    def _select_node(self, node_id: str) -> None:
+        self._selected = node_id
+        tree_node = self._tree_nodes.get(node_id)
+        if tree_node is not None:
+            self.query_one("#tree", Tree).move_cursor(tree_node)
+        self._load_log(node_id)
+        self._refresh_inspector()
+        self._update_tree_labels()
+
+    def action_stop_session(self) -> None:
+        selected = self._selected
+        target: str | None = None
+        if selected.startswith("session:"):
+            target = selected
+        elif selected.startswith("action:"):
+            live = [
+                s
+                for s in self.engine.sessions.values()
+                if s.action_id == selected and s.ended_at is None
+            ]
+            if live:
+                target = live[-1].session_id
+        if target is not None:
+            stop_id = target
+            self.run_worker(
+                self.engine.stop_session(stop_id),
+                name="stop-session",
+                exclusive=False,
+                thread=False,
+            )
+            return
+        self.action_stop()
+
+    def action_scan_fixtures(self) -> None:
+        async def _scan() -> None:
+            await self.engine.scan_fixtures()
+            self._update_tree_labels()
+            self._refresh_inspector()
+
+        self.run_worker(_scan(), name="scan", exclusive=False, thread=False)
+
+    @on(Input.Submitted, "#console-input")
+    def _on_console_input(self, event: Input.Submitted) -> None:
+        session_id = self._console_session or self._selected
+        if not session_id.startswith("session:"):
+            return
+        text = event.value
+        event.input.value = ""
+        sent = self.engine.write_session(session_id, text + "\n")
+        if not sent:
+            self._notify_error("session is not accepting input")
+        self.query_one("#console-input", Input).focus()
 
     def action_run_all(self) -> None:
         if self._selected.startswith("group:"):
@@ -518,6 +848,12 @@ class TestRunnerApp(App[None]):
             self._start_worker(lambda: self.engine.run_all(), "run-all")
 
     def action_stop(self) -> None:
+        # A selected session stops itself; otherwise stop the run.
+        if self._selected.startswith("session:") or self._selected.startswith(
+            "action:"
+        ):
+            self.action_stop_session()
+            return
         self.run_worker(
             self.engine.stop(), name="stop", exclusive=False, thread=False
         )
@@ -592,6 +928,10 @@ class TestRunnerApp(App[None]):
     @on(Button.Pressed, "#btn-password")
     def _btn_password(self) -> None:
         self.action_password()
+
+    @on(Button.Pressed, "#btn-scan")
+    def _btn_scan(self) -> None:
+        self.action_scan_fixtures()
 
 
 async def run_tui(engine: Engine) -> None:

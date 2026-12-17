@@ -150,11 +150,12 @@ dev = [
     "sphinx-markdown-builder>=0.6.8",
     "roman-numerals==4.0.0",
     "debugpy",
-    "ty"
+    "ty",
+    "pytest-reportlog"
 ]
 
 
-test = ["pytest-cov >=5.0.0", "pytest-asyncio >=0.23.7", "time-machine >=2.0.0"]
+test = ["pytest-cov >=5.0.0", "pytest-asyncio >=0.23.7", "time-machine >=2.0.0", "pytest-reportlog>=1.0"]
 
 
 [tool.ruff]

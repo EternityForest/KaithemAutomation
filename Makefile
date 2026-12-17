@@ -187,9 +187,13 @@ dev-run-bluetooth-test: # Run only the Bluetooth console Playwright test
 # Visual test dashboard (Textual TUI). Fixtures stay up after a run
 # for debugging; tear them down with `t` in the TUI or
 # `make dev-teardown-test-fixtures`.
+dev-run-tests-ui: export IMAGE_PREFIX=localhost:5000/
+
 .PHONY: dev-run-tests-ui
 dev-run-tests-ui: # Open the test-runner TUI
 	@scripts/run-tests
+
+dev-teardown-test-fixtures: export IMAGE_PREFIX=localhost:5000/
 
 .PHONY: dev-teardown-test-fixtures
 dev-teardown-test-fixtures: # Tear down all test fixtures (servers, BT, containers)

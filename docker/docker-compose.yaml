@@ -147,6 +147,8 @@ services:
       - ./../../KaithemAutomation/.kaithem-web-resources-cache-in-container/:/dev/shm/kaithem_test_env/.cache/web-resources/
       - ./../../KaithemAutomation/.kaithem-hf-cache-in-container/:/dev/shm/kaithem_tests/.cache/huggingface_hub/
       - ./../../KaithemAutomation/.kaithem-hf-cache-in-container/:/dev/shm/kaithem_test_env/.cache/huggingface_hub/
+      # Live test-status reports from the test runner (JSONL in /dev/shm).
+      - /dev/shm/kaithem-reports:/dev/shm/kaithem-reports
 
   kaithem-kiosk:
     restart: "no"

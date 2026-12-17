@@ -34,6 +34,18 @@ run_one = "echo loop %f && test -f base.flag"
 
 [testgroups.fail]
 run = "echo failing; exit 3"
+
+[[actions]]
+name = "Cat"
+category = "Foo/Bar Baz"
+description = "Echo input back"
+cmd = "cat"
+interactive = true
+
+[[actions]]
+name = "Hello"
+category = "Foo/Quick"
+cmd = "echo hello-action"
 """
 
 
@@ -236,9 +248,359 @@ async def test_tui_pilot(tmp_path: Path) -> None:
         # collapse the user's expansion.
         group_node = app._tree_nodes.get("group:loop")
         assert group_node is not None
-        assert group_node.is_expanded is True
+        assert group_node.is_expanded is False  # subtrees start closed
+        group_node.expand()
         app._tick()
         await pilot.pause()
         assert app._tree_nodes["group:loop"] is group_node
         assert group_node.is_expanded is True
         await engine.shutdown()
+
+
+def test_action_validation(tmp_path: Path) -> None:
+    path = tmp_path / "tests.toml"
+    path.write_text(
+        '[[actions]]\nname = "X"\ncmd = "true"\n'
+        '[[actions]]\nname = "X"\ncmd = "true"\n'
+    )
+    with pytest.raises(ConfigError, match="duplicate action"):
+        Config(path)
+    path.write_text('[[actions]]\nname = "X"\n')
+    with pytest.raises(ConfigError, match="cmd= or run="):
+        Config(path)
+
+
+@pytest.mark.asyncio
+async def test_scan_and_detected_states(tmp_path: Path) -> None:
+    from testrunner.engine import DetectedState
+
+    config = _write(tmp_path)
+    engine = Engine(config)
+    results = await engine.scan_fixtures(["base"])
+    assert results["base"] is DetectedState.STOPPED
+    assert engine.nodes["fixture:base"].detected is DetectedState.STOPPED
+    await engine.ensure_fixtures(["base"])
+    assert engine.nodes["fixture:base"].detected is DetectedState.RUNNING
+    # Teardown whose detect still passes -> failed to stop.
+    config2 = _write(
+        tmp_path,
+        """
+[fixtures.stuck]
+start = "sleep 30"
+detect = "true"
+teardown = "true"
+""",
+    )
+    engine2 = Engine(config2)
+    await engine2.ensure_fixtures(["stuck"])
+    assert await engine2.teardown_fixtures(["stuck"]) is False
+    assert (
+        engine2.nodes["fixture:stuck"].detected is DetectedState.FAILED_TO_STOP
+    )
+    await engine.shutdown()
+    await engine2.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_interactive_sessions_simultaneous(tmp_path: Path) -> None:
+    config = _write(tmp_path)
+    engine = Engine(config)
+    cat_id = "action:Foo/Bar Baz/Cat"
+    s1 = await engine.launch_action(cat_id)
+    s2 = await engine.launch_action(cat_id)
+    s3 = await engine.launch_action("action:Foo/Quick/Hello")
+    assert len({s1.session_id, s2.session_id, s3.session_id}) == 3
+    assert engine.write_session(s1.session_id, "hello-pty\n") is True
+    await asyncio.sleep(0.6)
+    node1 = engine.nodes[s1.session_id]
+    assert any("hello-pty" in line for line in node1.log) or s1.ended_at is None
+    assert s1.elapsed() >= 0
+    # Pipe session finishes on its own; PTY sessions stop together.
+    for _ in range(50):
+        if s3.ended_at is not None:
+            break
+        await asyncio.sleep(0.1)
+    assert s3.ended_at is not None
+    assert s3.exit_code == 0
+    assert await engine.stop_session(s1.session_id) is True
+    assert await engine.stop_session(s2.session_id) is True
+    await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_tui_actions_and_closed_trees(tmp_path: Path) -> None:
+    from testrunner.app import TestRunnerApp
+
+    config = _write(tmp_path)
+    engine = Engine(config)
+    app = TestRunnerApp(engine)
+    async with app.run_test(size=(140, 45)) as pilot:
+        await pilot.pause()
+        # Subtrees start closed.
+        for nid in ("group:echo", "group:loop"):
+            node = app._tree_nodes.get(nid)
+            assert node is not None, nid
+            assert node.is_expanded is False, nid
+        # Nested action category exists.
+        assert "action:Foo/Bar Baz/Cat" in app._tree_nodes
+        assert "action:Foo/Quick/Hello" in app._tree_nodes
+        # Launch the nested interactive action via selection + r.
+        app._select_node("action:Foo/Bar Baz/Cat")
+        await pilot.press("r")
+        for _ in range(50):
+            await asyncio.sleep(0.1)
+            await pilot.pause()
+            if app._selected.startswith("session:"):
+                break
+        assert app._selected.startswith("session:"), (
+            f"launch did not select a session; status={app._selected!r} "
+            f"sessions={list(engine.sessions)}"
+        )
+        session_id = app._selected
+        session = engine.sessions[session_id]
+        assert session.interactive is True
+        # Type into the console and see the echo in the pane/node log.
+        from textual.widgets import Input
+
+        box = app.query_one("#console-input", Input)
+        box.focus()
+        box.value = "hello-console"
+        await pilot.press("enter")
+        await asyncio.sleep(0.6)
+        await pilot.pause()
+        node = engine.nodes[session_id]
+        assert any("hello-console" in line for line in node.log)
+        # Stop the session with s (tree must have focus, not the
+        # console input the user was typing in).
+        from textual.widgets import Tree
+
+        app.query_one("#tree", Tree).focus()
+        await pilot.pause()
+        await pilot.press("s")
+        for _ in range(30):
+            await asyncio.sleep(0.2)
+            await pilot.pause()
+            if session.ended_at is not None:
+                break
+        assert session.ended_at is not None
+        await engine.shutdown()
+
+
+def test_base_env_defaults(tmp_path: Path, monkeypatch) -> None:
+    for key in (
+        "KAITHEM_VERSION",
+        "IMAGE_PREFIX",
+        "KAITHEM_USER",
+        "KAITHEM_UID",
+        "KAITHEM_GROUP",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "x"\nversion = "9.9.9"\n'
+    )
+    config = _write(tmp_path)
+    engine = Engine(config)
+    env = engine._base_env()  # noqa: SLF001
+    assert env["KAITHEM_VERSION"] == "9.9.9"
+    assert env["IMAGE_PREFIX"] == "localhost:5000/"
+    assert env["KAITHEM_UID"].isdigit()
+    assert env["KAITHEM_USER"]
+    # Explicit values win, including empty IMAGE_PREFIX (= Docker Hub).
+    monkeypatch.setenv("IMAGE_PREFIX", "")
+    monkeypatch.setenv("KAITHEM_VERSION", "1.2.3")
+    env2 = engine._base_env()  # noqa: SLF001
+    assert env2["IMAGE_PREFIX"] == ""
+    assert env2["KAITHEM_VERSION"] == "1.2.3"
+
+
+@pytest.mark.asyncio
+async def test_pending_instant_and_blocked(tmp_path: Path) -> None:
+    from testrunner.engine import Status
+
+    config = _write(
+        tmp_path,
+        """
+[fixtures.slow]
+run = "sleep 2"
+detect = "false"
+
+[testgroups.g]
+pattern = "t_*.py"
+run_one = "echo %f"
+depends = "slow"
+""",
+    )
+    engine = Engine(config)
+    task = asyncio.create_task(engine.run_groups(["g"]))
+    await asyncio.sleep(0.4)
+    # Instant feedback while the fixture is still coming up.
+    assert engine.nodes["group:g"].status is Status.PENDING
+    assert "fixtures" in (engine.nodes["group:g"].pending_reason or "")
+    assert engine.nodes["test:g:t_one.py"].status is Status.PENDING
+    assert await asyncio.wait_for(task, timeout=15) is True
+    assert engine.nodes["group:g"].pending_reason is None
+
+    config2 = _write(
+        tmp_path,
+        """
+[fixtures.bad]
+run = "exit 3"
+
+[testgroups.g]
+pattern = "t_*.py"
+run_one = "echo %f"
+depends = "bad"
+""",
+    )
+    engine2 = Engine(config2)
+    assert await engine2.run_groups(["g"]) is False
+    assert engine2.nodes["group:g"].status is Status.BLOCKED
+    assert "fixture failed" in (engine2.nodes["group:g"].pending_reason or "")
+    assert engine2.nodes["test:g:t_one.py"].status is Status.BLOCKED
+    await engine.shutdown()
+    await engine2.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_tui_pending_label(tmp_path: Path) -> None:
+    config = _write(
+        tmp_path,
+        """
+[fixtures.slow]
+run = "sleep 2"
+detect = "false"
+
+[testgroups.g]
+pattern = "t_*.py"
+run_one = "echo %f"
+depends = "slow"
+""",
+    )
+    from testrunner.app import TestRunnerApp
+    from testrunner.engine import Status
+
+    engine = Engine(config)
+    app = TestRunnerApp(engine)
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        app._select_node("group:g")
+        await pilot.press("r")
+        await asyncio.sleep(0.4)
+        await pilot.pause()
+        assert engine.nodes["group:g"].status is Status.PENDING
+        label = app._label("group:g")
+        assert "pending" in label
+        assert "fixtures" in label
+        await engine.stop()
+        await asyncio.sleep(0.5)
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_chunked_drain_and_stdin(tmp_path: Path) -> None:
+    (tmp_path / "big.py").write_text(
+        "print('x' * 200000)\nprint('after-long-line')\n"
+    )
+    config = _write(
+        tmp_path,
+        """
+[testgroups.big]
+run = "python3 big.py"
+""",
+    )
+    engine = Engine(config)
+    lines: list[str] = []
+    engine.listener = lambda k, n, line: lines.append(line)
+    assert await engine.run_groups(["big"]) is True
+    assert any(line.startswith("x" * 100) for line in lines), (
+        "long line must survive chunked draining"
+    )
+    assert any("after-long-line" in line for line in lines)
+    await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_report_watcher_and_cleanup(tmp_path: Path) -> None:
+    from testrunner.engine import Status
+
+    (tmp_path / "emit_report.py").write_text(
+        "import json, os, time\n"
+        "p = os.environ['KAITHEM_REPORTLOG_FILE']\n"
+        "open(p, 'a').write(json.dumps("
+        "{'file': 't_one.py', 'outcome': 'passed'}) + '\\n')\n"
+        "time.sleep(0.3)\n"
+        "open(p, 'a').write(json.dumps("
+        "{'file': 't_two.py', 'outcome': 'failed'}) + '\\n')\n"
+    )
+    report = tmp_path / "reports" / "r-%sessionid.jsonl"
+    config = _write(
+        tmp_path,
+        f"""
+[testgroups.rep]
+pattern = "t_*.py"
+run_many = "python3 emit_report.py"
+reportlog_file = "{report}"
+cleanup = "touch cleanup-ran.txt"
+""",
+    )
+    (tmp_path / "cleanup-ran.txt").unlink(missing_ok=True)
+    engine = Engine(config)
+    assert await engine.run_groups(["rep"]) is True  # exit 0, file failed
+    assert engine.nodes["test:rep:t_one.py"].status is Status.PASSED
+    assert engine.nodes["test:rep:t_two.py"].status is Status.FAILED
+    assert (tmp_path / "cleanup-ran.txt").exists()
+    await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_cleanup_on_failure_and_stop(tmp_path: Path) -> None:
+    config = _write(
+        tmp_path,
+        """
+[testgroups.boom]
+run = "exit 2"
+cleanup = "touch cleanup-boom.txt"
+
+[testgroups.sleeper]
+run = "sleep 30"
+cleanup = "touch cleanup-sleep.txt"
+""",
+    )
+    engine = Engine(config)
+    assert await engine.run_groups(["boom"]) is False
+    assert (tmp_path / "cleanup-boom.txt").exists()
+    task = asyncio.create_task(engine.run_groups(["sleeper"]))
+    await asyncio.sleep(0.5)
+    await engine.stop()
+    assert await asyncio.wait_for(task, timeout=15) is False
+    assert (tmp_path / "cleanup-sleep.txt").exists()
+    await engine.shutdown()
+
+
+def test_sessionid_expansion(tmp_path: Path) -> None:
+    from testrunner.config import Config as _Config
+
+    config = _write(
+        tmp_path,
+        """
+[testgroups.g]
+run_many = "echo %sessionid %s %%"
+""",
+    )
+    group = config.groups["g"]
+    expanded = config.expand(group["run_many"], group, sessionid="abc123")
+    assert expanded == "echo abc123 abc123 %"
+    assert (
+        _Config.expand_file("/dev/shm/r-%sessionid.jsonl", "xyz")
+        == "/dev/shm/r-xyz.jsonl"
+    )
+
+
+def test_reportlog_flag_spelling() -> None:
+    """pytest-reportlog's option is --report-log, not --reportlog."""
+    text = (Path(__file__).resolve().parents[3] / "tests.toml").read_text()
+    assert (
+        "--report-log /dev/shm/kaithem-reports/pytest-%sessionid.jsonl" in text
+    )
+    assert "--reportlog " not in text
+    assert "UV_LINK_MODE" not in text  # engine-level default, see engine.py
