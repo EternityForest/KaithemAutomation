@@ -20,7 +20,7 @@ from kaithem.api import modules, resource_types, web, widgets
 from kaithem.api.modules import mutable_copy_resource
 from kaithem.api.web import quart_app
 from kaithem.api.web.dialogs import SimpleDialog
-from kaithem.src import modules_state
+from kaithem.src import fsutil, modules_state
 
 logger = logging.getLogger(__name__)
 
@@ -228,12 +228,9 @@ class DashboardFilesAPI:
             dashboard_id, path
         )
 
-        target_path = os.path.join(base_path, relative_path)
-
-        # Security check - ensure path is within base
-        if not os.path.normpath(target_path).startswith(
-            os.path.normpath(base_path)
-        ):
+        try:
+            target_path = fsutil.safe_join(base_path, relative_path)
+        except ValueError:
             return None
 
         if not os.path.isfile(target_path):
@@ -314,9 +311,9 @@ class DashboardFilesAPI:
 
         try:
             target_path = (
-                os.path.join(base_path, relative_path)
+                fsutil.safe_join(base_path, relative_path)
                 if relative_path
-                else base_path
+                else os.path.realpath(base_path)
             )
 
             resources = []

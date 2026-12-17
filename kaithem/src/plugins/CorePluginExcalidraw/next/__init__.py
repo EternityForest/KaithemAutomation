@@ -19,6 +19,7 @@ from kaithem.api.web import (
     require,
 )
 from kaithem.api.web.dialogs import SimpleDialog
+from kaithem.src import fsutil
 
 t = os.path.join(os.path.dirname(__file__), "dist")
 
@@ -26,8 +27,7 @@ t = os.path.join(os.path.dirname(__file__), "dist")
 @quart_app.route("/excalidraw-plugin/dist/<path:path>", methods=["GET", "POST"])
 async def excalidraw_dist(path: str = ""):
     require("system_admin")
-    path = path
-    return await quart.send_file(os.path.join(t, path))
+    return await quart.send_file(fsutil.safe_join(t, path))
 
 
 @quart_app.route("/excalidraw-plugin/quick_save", methods=["POST"])

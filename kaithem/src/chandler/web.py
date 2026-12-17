@@ -14,8 +14,8 @@ from tinytag import TinyTag
 if TYPE_CHECKING:
     pass
 
-from kaithem.api.web import has_permission, render_html_file
-from kaithem.src import quart_app
+from kaithem.api.web import render_html_file
+from kaithem.src import fsutil, quart_app
 
 from .. import directories, pages, util
 from . import (
@@ -102,9 +102,29 @@ icon_types = {
 }
 
 
+def media_path_allowed(fn: str, extra_folders: list[str] | None = None) -> bool:
+    """True if ``fn`` is inside a folder we may serve media from."""
+    real = os.path.realpath(fn)
+    roots = list(core.getSoundFolders(extra_folders))
+    for board in core.boards.values():
+        roots.extend(board.media_folders)
+    for root in roots:
+        try:
+            real_root = os.path.realpath(root)
+            if os.path.commonpath([real_root, real]) == real_root:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 @quart_app.app.route("/chandler/file_thumbnail")
 async def get_file_thumbnail():
+    pages.require("chandler_operator")
     fn = quart.request.args["file"]
+
+    if not media_path_allowed(fn):
+        quart.abort(404)
 
     if fn.split(".")[-1] in icon_types:
         if os.path.isfile(fn):
@@ -124,10 +144,8 @@ async def get_file_thumbnail():
 
 @quart_app.app.route("/chandler/static/<fn>")
 async def static_file(fn: str):
-    if ".." in fn or "/" in fn or "\\" in fn:
-        return quart.abort(404)
     return await quart.send_file(
-        os.path.join(os.path.dirname(__file__), "html", fn)
+        fsutil.safe_join(os.path.dirname(__file__), "html", fn)
     )
 
 
@@ -163,6 +181,7 @@ def erd():
 
 @quart_app.app.route("/chandler/WebMediaServer")
 async def media():
+    pages.require("chandler_operator")
     kwargs = quart.request.args
 
     @quart.ctx.copy_current_request_context
@@ -231,14 +250,17 @@ async def media():
             #     return(kwargs['file'],name= os.path.basename(kwargs['file']))
             else:
                 if "board" not in kwargs:
-                    if has_permission("chandler_operator"):
-                        if core.resolve_sound(kwargs["file"]):
-                            return core.resolve_sound(kwargs["file"])
+                    f = core.resolve_sound(kwargs["file"])
+                    if not f or not media_path_allowed(f):
+                        quart.abort(404)
+                    return f
 
                 else:
                     board = core.boards[kwargs["board"]]
 
                     f = core.resolve_sound(kwargs["file"], board.media_folders)
+                    if not f or not media_path_allowed(f, board.media_folders):
+                        quart.abort(404)
                     return f
 
         raise RuntimeError("No file could be found from specifiers")
@@ -294,26 +316,20 @@ async def default(path: str):
         return quart.Response(r, mimetype="text/html")
 
     else:
-        if ".." in path or "/" in path or "\\" in path:
-            raise RuntimeError("confuse a hacker script")
         return await quart.send_file(
-            os.path.join(os.path.dirname(__file__), "html", path)
+            fsutil.safe_join(os.path.dirname(__file__), "html", path)
         )
 
 
 @quart_app.app.route("/chandler/static/<path:file>")
 async def static_chandler_a(file):
-    if ".." in file or "/" in file or "\\" in file:
-        raise RuntimeError("confuse a hacker script")
     return await quart.send_file(
-        os.path.join(os.path.dirname(__file__), "html", file)
+        fsutil.safe_join(os.path.dirname(__file__), "html", file)
     )
 
 
 @quart_app.app.route("/chandler/static/<version>/<path:file>")
 async def static_chandler_files_dummy_version(version, file):
-    if ".." in file or "/" in file or "\\" in file:
-        raise RuntimeError("confuse a hacker script")
     return await quart.send_file(
-        os.path.join(os.path.dirname(__file__), "html", file)
+        fsutil.safe_join(os.path.dirname(__file__), "html", file)
     )

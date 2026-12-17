@@ -9,9 +9,18 @@ import werkzeug
 from quart import request
 from quart.ctx import copy_current_request_context
 
-from .. import modules, modules_state, pages, quart_app, util
+from .. import fsutil, modules, modules_state, pages, quart_app, util
 
 syslog = structlog.get_logger("system")
+
+
+def _filedata_path(module: str, *parts: str) -> str:
+    """Resolve a path inside a module's ``__filedata__`` folder or 404."""
+    d = modules.getModuleDir(module)
+    try:
+        return fsutil.safe_join(os.path.join(d, "__filedata__"), *parts)
+    except ValueError:
+        quart.abort(404)
 
 
 @quart_app.app.route("/modules/scan-file-resources/<path:path>")
@@ -26,11 +35,9 @@ async def scanfileresources(path: str):
 
     ret = []
     for module in modules:
-        dir = modules_state.getModuleDir(module)
-        if os.path.isdir(os.path.join(dir, "__filedata__", path)):
-            for root, dirs, files in os.walk(
-                os.path.join(dir, "__filedata__", path)
-            ):
+        base = _filedata_path(module, path)
+        if os.path.isdir(base):
+            for root, dirs, files in os.walk(base):
                 for f in files:
                     ret.append(
                         {
@@ -59,8 +66,7 @@ async def listfileresourcesfolder(
         pages.require("system_admin")
     except PermissionError:
         return pages.loginredirect(pages.geturl())
-    d = modules.getModuleDir(module)
-    abs_dir = os.path.join(d, "__filedata__", path)
+    abs_dir = _filedata_path(module, path)
     if not os.path.isdir(abs_dir):
         raise FileNotFoundError(f"Directory not found: {abs_dir}")
 
@@ -68,8 +74,8 @@ async def listfileresourcesfolder(
 
     recursive = request.args.get("recursive", "false")
     if recursive == "true":
-        for root, dirs, files in os.walk(abs_dir):
-            for i in files:
+        for root, dirs, walkfiles in os.walk(abs_dir):
+            for i in walkfiles:
                 files.append(os.path.join(root, i))
     else:
         files = os.listdir(abs_dir)
@@ -77,7 +83,8 @@ async def listfileresourcesfolder(
     ret = []
 
     for i in files:
-        abs = os.path.join(d, "__filedata__", path, i)
+        abs = i if os.path.isabs(i) else os.path.join(abs_dir, i)
+
         if os.path.isdir(abs):
             i = i + "/"
         ret.append(
@@ -98,8 +105,7 @@ async def getfileresource(module: str, resource: str):
     except PermissionError:
         return pages.loginredirect(pages.geturl())
 
-    d = modules.getModuleDir(module)
-    f = os.path.join(d, "__filedata__", resource)
+    f = _filedata_path(module, resource)
 
     if os.path.isfile(f):
         return await quart.send_file(f)
@@ -132,8 +138,7 @@ async def getfileresourcethumb(module: str, resource: str):
     except PermissionError:
         return pages.loginredirect(pages.geturl())
 
-    d = modules.getModuleDir(module)
-    f = os.path.join(d, "__filedata__", resource)
+    f = _filedata_path(module, resource)
 
     if f.split(".")[-1] in icon_types:
         if os.path.isfile(f):
@@ -201,7 +206,7 @@ async def uploadfileresourcetarget(module: str):
         if path:
             dataname = f"{path}/{dataname}"
 
-        dataname = os.path.join(folder, dataname)
+        dataname = _filedata_path(module, dataname)
         if os.path.exists(dataname):
             if "overwrite" not in kwargs:
                 raise FileExistsError(f"File already exists: {dataname}")
@@ -243,10 +248,14 @@ async def fileresourceexists(module: str):
     if not name:
         raise ValueError("name is required")
 
-    d = modules.getModuleDir(module)
     dataname = name
     if path:
         dataname = f"{path}/{dataname}"
-    dataname = os.path.join(d, "__filedata__", dataname)
+
+    d = modules.getModuleDir(module)
+    try:
+        dataname = fsutil.safe_join(os.path.join(d, "__filedata__"), dataname)
+    except ValueError:
+        return json.dumps({"exists": False})
 
     return json.dumps({"exists": os.path.exists(dataname)})

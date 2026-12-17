@@ -11,7 +11,7 @@ from collections import deque
 import quart
 from scullery import ratelimits, workers
 
-from . import directories, pages, quart_app, util, widgets
+from . import directories, fsutil, pages, quart_app, util, widgets
 
 syslogwidget = widgets.ScrollingWindow(2500)
 syslogwidget.require("view_admin_info")
@@ -128,29 +128,10 @@ async def servelog(filename):
         pages.require("view_admin_info")
     except PermissionError:
         return pages.loginredirect(pages.geturl())
-    # Make sure the user can't acess any file on the server like this
-
-    # First security check, make sure there's no obvious special chars
-    if ".." in filename:
-        raise RuntimeError("Security Violation")
-    if "/" in filename:
-        raise RuntimeError("Security Violation")
-    if "\\" in filename:
-        raise RuntimeError("Security Violation")
-    if "~" in filename:
-        raise RuntimeError("Security Violation")
-    if "$" in filename:
-        raise RuntimeError("Security Violation")
-
-    filename = os.path.join(directories.logdir, "dumps", filename)
-    filename = os.path.normpath(filename)
-    # Second security check, normalize the abs path and make sure it is what we think it is.
-    if not filename.startswith(
-        os.path.normpath(
-            os.path.abspath(os.path.join(directories.logdir, "dumps"))
-        )
-    ):
-        raise RuntimeError("Security Violation")
+    try:
+        filename = fsutil.safe_join(directories.logdir, "dumps", filename)
+    except ValueError:
+        quart.abort(404)
     return await quart.send_file(
         filename,
         as_attachment=True,

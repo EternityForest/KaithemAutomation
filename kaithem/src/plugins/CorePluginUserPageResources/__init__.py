@@ -34,6 +34,7 @@ from kaithem.api.web.dialogs import SimpleDialog
 from kaithem.src import (
     auth,
     directories,
+    fsutil,
     messagebus,
     modules_state,
     pages,
@@ -688,7 +689,10 @@ async def catch_all(
 
         fp = fp.removeprefix("/")
 
-        fp = os.path.join(page.folder, fp)
+        try:
+            fp = fsutil.safe_join(page.folder, fp)
+        except ValueError:
+            quart.abort(404)
 
         module_folder_root = os.path.join(
             modules_state.getModuleDir(module), "__filedata__"

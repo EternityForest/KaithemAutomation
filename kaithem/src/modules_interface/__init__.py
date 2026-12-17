@@ -16,6 +16,7 @@ from kaithem.src.modules_state import ActiveModules, check_forbidden
 from .. import (
     dialogs,
     directories,
+    fsutil,
     module_actions,
     modules,
     modules_state,
@@ -282,13 +283,20 @@ async def get_resource_label_image(module: str, path: str):
             mf = modules_state.getModuleDir(module_i)
             mf = os.path.join(mf, "__filedata__/media")
 
-            if os.path.isfile(os.path.join(mf, label)):
-                return os.path.join(mf, label)
+            try:
+                candidate = fsutil.safe_join(mf, label)
+            except ValueError:
+                continue
+            if os.path.isfile(candidate):
+                return candidate
 
-        if os.path.isfile(
-            os.path.join(directories.datadir, "static", "img", label)
-        ):
-            return os.path.join(directories.datadir, "static", "img", label)
+        try:
+            img = fsutil.safe_join(directories.datadir, "static", "img", label)
+        except ValueError:
+            quart.abort(404)
+        if os.path.isfile(img):
+            return img
+        quart.abort(404)
 
     fn = await f()
     return await quart.send_file(fn, cache_timeout=3600 * 8)

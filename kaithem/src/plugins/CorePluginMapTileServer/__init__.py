@@ -236,6 +236,12 @@ async def get_tile(x, y, z, map="openstreetmap"):
 async def serve_map_tile(z, x, y):
     map = quart.request.args.get("map", "openstreetmap")
 
+    # These end up in a path, so nothing but plain digits is allowed.
+    if not (z.isdigit() and x.isdigit() and y.isdigit()):
+        quart.abort(404)
+    if map not in get_layers_config():
+        quart.abort(404)
+
     if pages.canUserDoThis("/users/maptiles.view", pages.getAcessingUser()):
         if os.path.exists(get_fn(x, y, z, map)):
             return await quart.send_file(get_fn(x, y, z, map))

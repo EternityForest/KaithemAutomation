@@ -4,6 +4,24 @@
 import os
 
 
+def safe_join(base: str, *parts: str) -> str:
+    """Join ``parts`` onto ``base``, raising ValueError if the result escapes.
+
+    ``..`` components, absolute parts, and symlinks are all resolved by
+    ``realpath`` before the containment check, so nothing can reach outside
+    ``base``.  ``parts`` are expected to be already URL-decoded.
+    """
+    real_base = os.path.realpath(base)
+    candidate = os.path.realpath(os.path.join(real_base, *parts))
+    try:
+        inside = os.path.commonpath([real_base, candidate]) == real_base
+    except ValueError:
+        inside = False
+    if not inside:
+        raise ValueError(f"Path {candidate!r} is outside of {real_base!r}")
+    return candidate
+
+
 def clear_dir_keep_mounts(path: str) -> None:
     """Delete everything under ``path`` but leave mount points untouched.
 

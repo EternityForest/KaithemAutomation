@@ -28,6 +28,7 @@ from kaithem.src import (
     apps_page,
     dialogs,
     directories,
+    fsutil,
     messagebus,
     modules_state,
     pages,
@@ -1729,11 +1730,17 @@ async def get_label_image(boardname: str, channel: int):
     def f():
         c = boards[boardname].channels[channel].get("label_image", "")
         m = boards[boardname].module
-        mf = modules_state.getModuleDir(m)
-        mf = os.path.join(mf, "__filedata__/media")
+        mf = os.path.join(
+            modules_state.getModuleDir(m), "__filedata__", "media"
+        )
 
-        if os.path.isfile(os.path.join(mf, c)):
-            return os.path.join(mf, c)
+        try:
+            fn = fsutil.safe_join(mf, c)
+        except ValueError:
+            quart.abort(404)
+        if os.path.isfile(fn):
+            return fn
+        quart.abort(404)
 
     fn = await f()
     return await quart.send_file(fn)
