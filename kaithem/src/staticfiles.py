@@ -16,9 +16,9 @@ ddn = os.path.join(
 )
 
 
-def _send(root, path):
+def _send(root, *parts):
     try:
-        return quart.send_file(fsutil.safe_join(root, path))
+        return quart.send_file(fsutil.safe_join(root, *parts))
     except ValueError:
         quart.abort(404)
 
