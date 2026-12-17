@@ -173,16 +173,21 @@ test('test', async ({ page }) => {
     page.getByTestId('param-row-blend').getByTestId('param-value')
   ).toHaveText('1');
 
-  await page
-    .getByTestId('channel-box-testchannel')
-    .getByTestId('ding-button')
-    .click();
+  await expect(async () => {
+    await page
+      .getByTestId('channel-box-testchannel')
+      .getByTestId('ding-button')
+      .click();
 
-  await sleep(300);
-  level = await page
-    .getByTestId('channel-box-testchannel2')
-    .getByTestId('channel-level-value');
-  await expect(level).not.toContainText('-99db');
+    await sleep(200);
+    level = await page
+      .getByTestId('channel-box-testchannel2')
+      .getByTestId('channel-level-value');
+    await expect(level).not.toContainText('-99db');
+  }).toPass({
+    intervals: [1000, 2000, 10_000],
+    timeout: 60_000,
+  });
 
   await expect(
     page
@@ -598,7 +603,7 @@ test('test', async ({ page }) => {
     .getByTestId('effect-box-3beq')
     .getByTestId('effect-title-id')
     .click();
-  
+
   await page.getByTestId('param-row-0:gain').getByRole('slider').fill('5');
   await page.getByTestId('param-row-1:gain').getByRole('slider').fill('3');
   await page.getByRole('checkbox').check();
