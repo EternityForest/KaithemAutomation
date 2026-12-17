@@ -1206,3 +1206,35 @@ interactive = true
         assert "got:hello-vt" in joined
         await engine.stop_session(session_id)
         await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_fixture_log_tail_on_early_exit(tmp_path: Path) -> None:
+    """Dead-on-start fixture: its log_file tail lands in the node log."""
+    from testrunner.engine import DetectedState
+
+    (tmp_path / "crash.py").write_text(
+        "import sys\n"
+        "print('Traceback (most recent call last):', flush=True)\n"
+        "print('ImportError: boom-marker', flush=True)\n"
+        "sys.exit(3)\n"
+    )
+    config = _write(tmp_path, """
+[fixtures.svc]
+start = "python3 crash.py > svc.log 2>&1"
+detect = "false"
+detect_timeout = 10
+log_file = "svc.log"
+
+[testgroups.g]
+run = "echo ok"
+depends = "svc"
+""")
+    engine = Engine(config)
+    assert await engine.run_groups(["g"]) is False
+    node = engine.nodes["fixture:svc"]
+    assert node.detected is DetectedState.FAILED
+    log_text = "\n".join(node.log)
+    assert "boom-marker" in log_text
+    assert engine.nodes["group:g"].status.value == "blocked"
+    await engine.shutdown()

@@ -21,7 +21,7 @@ KAITRAVERSAL
 KAITAUTH
     A route handler does not authenticate/authorize on its main code path.
     Intentionally public handlers must be marked with ``@unauthenticated``
-    (the no-op marker exported from ``kaithem.api.web``).
+    (the no-op marker in ``kaithem.api.decorator_tags``).
 
 Usage
 -----
@@ -374,10 +374,13 @@ def _body_authenticates(
 def _has_traversal_pragma(
     lines: list[str], line_no: int, end_line_no: int | None = None
 ) -> bool:
-    """Pragma on the call line, the line before it, or anywhere within a
-    multi-line call (first line through the call's closing line)."""
+    """Pragma on the call line, the line before it, on the closing line
+    of a multi-line call, or on any line up to the end of the enclosing
+    statement (``with``/``if`` headers reformat onto following lines)."""
     end = end_line_no or line_no
-    for idx in range(max(0, line_no - 2), min(len(lines), end)):
+    # ``end`` is exclusive in range(); also allow one line past the call
+    # end so a pragma on the statement's closing line counts.
+    for idx in range(max(0, line_no - 2), min(len(lines), end + 1)):
         if TRAVERSAL_PRAGMA in lines[idx]:
             return True
     return False

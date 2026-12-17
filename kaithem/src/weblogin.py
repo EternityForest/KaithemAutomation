@@ -9,7 +9,7 @@ import quart
 import quart.utils
 import structlog
 
-from kaithem.api.web import unauthenticated
+from kaithem.api.decorator_tags import unauthenticated
 
 from . import auth, messagebus, pages, quart_app, util
 

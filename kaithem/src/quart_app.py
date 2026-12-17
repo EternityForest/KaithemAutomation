@@ -9,7 +9,7 @@ from quart import Quart, Response
 from quart.ctx import copy_current_request_context
 from werkzeug.exceptions import InternalServerError, NotFound
 
-from kaithem.api.web import unauthenticated
+from kaithem.api.decorator_tags import unauthenticated
 from kaithem.src import fsutil, pages
 
 app = Quart(__name__)

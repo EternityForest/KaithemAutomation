@@ -19,7 +19,7 @@ import vignette
 from icemedia import sound_player
 from quart.ctx import copy_current_request_context
 
-from kaithem.api.web import unauthenticated
+from kaithem.api.decorator_tags import unauthenticated
 
 from . import (
     auth,

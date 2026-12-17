@@ -17,6 +17,7 @@ from hypercorn.middleware import AsyncioWSGIMiddleware
 from quart import request, send_file
 
 from kaithem.api import web as webapi
+from kaithem.api.decorator_tags import unauthenticated
 from kaithem.src import (
     devices_interface,  # noqa: F401
     modules_interface,  # noqa: F401
@@ -69,7 +70,7 @@ messagebus.subscribe("/system/shutdown", devices.devices_host.close)
 #     cli = cliserver.WebAPI()
 
 
-@webapi.unauthenticated
+@unauthenticated
 @quart_app.app.route("/favicon.ico")
 async def favicon():
     fn = os.path.join(  # pragma: allow-unsafe-traversal -- favicon path comes from the admin-set core/favicon_ico setting
@@ -208,7 +209,7 @@ def tag_api(cmd, path):
 
 
 # docs, helpmenu, and license are just static pages.
-@webapi.unauthenticated
+@unauthenticated
 @quart_app.app.route("/docs/<path:path>")
 def docs(path):
     path = path.split("/")
@@ -219,7 +220,7 @@ def docs(path):
     return pages.get_template("help/help.html").render()
 
 
-@webapi.unauthenticated
+@unauthenticated
 @quart_app.app.route("/themetest")
 def themetest():
     return pages.get_template("help/themetest.html").render()
@@ -235,19 +236,19 @@ def about():
     return pages.get_template("help/about.html").render()
 
 
-@webapi.unauthenticated
+@unauthenticated
 @quart_app.app.route("/changelog")
 def changelog():
     return pages.get_template("help/changes.html").render()
 
 
-@webapi.unauthenticated
+@unauthenticated
 @quart_app.app.route("/helpmenu")
 def helpmenu():
     return pages.get_template("help/index.html").render()
 
 
-@webapi.unauthenticated
+@unauthenticated
 @quart_app.app.route("/license")
 def license():
     return pages.get_template("help/license.html").render()

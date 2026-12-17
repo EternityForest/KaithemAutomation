@@ -978,6 +978,30 @@ class Engine:
                 )
             self._emit("line", node_id, "[ready_wait: ready]")
 
+    def _tail_log_file(self, name: str, node_id: str) -> None:
+        """Append the tail of log_file= to the fixture node log.
+
+        Server fixtures redirect their own output to a file; without
+        this, a startup crash (e.g. an import error) leaves the TUI
+        log empty and the failure mysterious.
+        """
+        fixture = self.config.fixtures[name]
+        raw = fixture.get("log_file")
+        if not raw:
+            return
+        path = Path(command_text(raw))  # type: ignore[arg-type]
+        if not path.is_absolute():
+            path = self.config.root / path
+        try:
+            lines = path.read_text(errors="replace").splitlines()
+        except OSError:
+            return
+        self._emit(
+            "line", node_id, f"--- tail of {path} ---"
+        )
+        for line in lines[-40:]:
+            self._emit("line", node_id, line)
+
     async def _bring_up_fixture(
         self, name: str, fixture: FixtureDef, node: NodeState, started: float
     ) -> None:
@@ -1023,8 +1047,10 @@ class Engine:
                     code = await proc.wait()
                     self._finish(node, started, code or 1)
                     self._set_detected(name, DetectedState.FAILED)
+                    self._tail_log_file(name, node_id)
                     raise RunError(
-                        f"fixture {name} exited early ({code}); see fixture log"
+                        f"fixture {name} exited early ({code}); "
+                        "see fixture log"
                     )
                 if await self._detect_passes(name):
                     ready = True
@@ -1034,6 +1060,7 @@ class Engine:
                 await self._kill_group(proc)
                 self._finish(node, started, 1)
                 self._set_detected(name, DetectedState.FAILED)
+                self._tail_log_file(name, node_id)
                 raise RunError(
                     f"fixture {name} did not become ready within "
                     f"{detect_timeout:.0f}s"

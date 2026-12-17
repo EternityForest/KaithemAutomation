@@ -4,11 +4,8 @@ from typing import Any
 
 import quart
 
-from kaithem.api.web import (
-    add_file_resource_preview_plugin,
-    quart_app,
-    unauthenticated,
-)
+from kaithem.api.decorator_tags import unauthenticated
+from kaithem.api.web import add_file_resource_preview_plugin, quart_app
 from kaithem.src.util import url
 
 

@@ -254,11 +254,6 @@ def require(permission: str):
     return _pages.require(permission)
 
 
-def unauthenticated(f):
-    """Dummy marker: this route is intentionally reachable without login.
-
-    This decorator changes nothing at runtime.  It exists so that
-    ``scripts/check_route_security.py`` can distinguish a reviewed public
-    endpoint from a handler that simply forgot to call ``require(...)``.
-    """
-    return f
+# Re-exported for convenience; defined in kaithem.api.decorator_tags so
+# quart_app can use it without an import cycle.
+from kaithem.api.decorator_tags import unauthenticated  # noqa: E402,F401

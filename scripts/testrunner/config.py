@@ -35,6 +35,7 @@ FIXTURE_KEYS = {
     "detect_timeout",
     "env",
     "ready_wait",
+    "log_file",
 }
 GROUP_KEYS = {
     "runner",
@@ -87,6 +88,7 @@ class FixtureDef(TypedDict, total=False):
     detect_timeout: float
     env: dict[str, str]
     ready_wait: str  # shell probe polled in parallel until ready
+    log_file: str  # tail shown in fixture log when start fails
 
 
 class GroupDef(TypedDict, total=False):
@@ -354,6 +356,10 @@ class Config:
         if "ready_wait" in fixture:
             _validate_command(
                 fixture["ready_wait"], f"fixtures.{name}.ready_wait"
+            )
+        if "log_file" in fixture:
+            _validate_command(
+                fixture["log_file"], f"fixtures.{name}.log_file"
             )
         if "start" in fixture and "detect" not in fixture:
             raise ConfigError(

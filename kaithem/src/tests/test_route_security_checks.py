@@ -64,7 +64,8 @@ def test_safe_join_not_flagged():
     findings = _check(
         """
 import quart
-from kaithem.api.web import require, unauthenticated
+from kaithem.api.web import require
+from kaithem.api.decorator_tags import unauthenticated
 from kaithem.src import fsutil, quart_app
 
 @quart_app.app.route("/x/<path:path>")
@@ -198,7 +199,7 @@ async def handler():
 def test_unauthenticated_marker_accepted():
     findings = _check(
         """
-from kaithem.api.web import unauthenticated
+from kaithem.api.decorator_tags import unauthenticated
 from kaithem.src import quart_app
 
 @unauthenticated

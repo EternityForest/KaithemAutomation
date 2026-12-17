@@ -13,7 +13,7 @@ import quart
 from scullery import scheduling
 
 from kaithem.api import settings
-from kaithem.api.web import unauthenticated
+from kaithem.api.decorator_tags import unauthenticated
 from kaithem.src import directories, pages, quart_app
 
 

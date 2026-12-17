@@ -14,7 +14,8 @@ from tinytag import TinyTag
 if TYPE_CHECKING:
     pass
 
-from kaithem.api.web import render_html_file, unauthenticated
+from kaithem.api.decorator_tags import unauthenticated
+from kaithem.api.web import render_html_file
 from kaithem.src import fsutil, quart_app
 
 from .. import directories, pages, util

@@ -2,7 +2,8 @@ import os
 
 import quart
 
-from kaithem.api.web import quart_app, unauthenticated
+from kaithem.api.decorator_tags import unauthenticated
+from kaithem.api.web import quart_app
 
 htmldir = os.path.join(os.path.dirname(__file__), "html")
 

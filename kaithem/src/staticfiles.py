@@ -4,7 +4,7 @@ import quart
 from structlog import get_logger
 
 from kaithem.api import modules
-from kaithem.api.web import unauthenticated
+from kaithem.api.decorator_tags import unauthenticated
 from kaithem.src import fsutil, quart_app
 
 logger = get_logger(__name__)

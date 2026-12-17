@@ -13,7 +13,7 @@ from __future__ import annotations
 import quart
 
 from kaithem.api import web
-from kaithem.api.web import unauthenticated
+from kaithem.api.decorator_tags import unauthenticated
 from kaithem.src.quart_app import app
 
 

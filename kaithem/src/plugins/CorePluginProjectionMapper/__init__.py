@@ -8,7 +8,8 @@ from urllib.parse import quote
 import quart
 import structlog
 
-from kaithem.api.web import dialogs, unauthenticated
+from kaithem.api.decorator_tags import unauthenticated
+from kaithem.api.web import dialogs
 from kaithem.src import (
     messagebus,
     modules_state,

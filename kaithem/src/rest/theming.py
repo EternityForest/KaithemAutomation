@@ -9,7 +9,7 @@ flattens that into a single stylesheet link a page can include.
 
 import quart
 
-from kaithem.api.web import unauthenticated
+from kaithem.api.decorator_tags import unauthenticated
 from kaithem.src import settings_overrides, theming
 from kaithem.src.config import config
 from kaithem.src.quart_app import app
