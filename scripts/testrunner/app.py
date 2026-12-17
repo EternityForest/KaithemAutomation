@@ -18,6 +18,7 @@ cleared on exit.  Never written anywhere, never shown in a log.
 import asyncio
 import threading
 import time
+import urllib.parse
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import override
@@ -33,6 +34,7 @@ from textual.widgets import (
     Input,
     Label,
     Log,
+    Markdown,
     RichLog,
     Static,
     Tree,
@@ -72,6 +74,17 @@ def _fmt_dur(seconds: float | None) -> str:
     if seconds is None:
         return "—"
     return f"{seconds:.1f}s"
+
+
+def _fmt_bytes(count: int | None) -> str:
+    if count is None:
+        return "—"
+    value = float(count)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024 or unit == "TiB":
+            return f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} TiB"
 
 
 class PasswordModal(ModalScreen[str | None]):
@@ -143,7 +156,10 @@ class TestRunnerApp(App[None]):
     #log-pane { height: 1fr; }
     #console-pane { height: 1fr; display: none; }
     #console-pane.visible { display: block; }
+    #console-toolbar { height: 3; }
     #console-input { height: 3; }
+    #pages-pane { height: 1fr; display: none; }
+    #pages-pane.visible { display: block; }
     #pw-box, #confirm-box {
         width: 60; height: auto; padding: 1 2;
         background: $surface; border: thick $primary;
@@ -151,9 +167,9 @@ class TestRunnerApp(App[None]):
     """
 
     BINDINGS = [
-        ("r", "run_selected", "Run selected / launch action"),
-        ("R", "run_all", "Run all"),
-        ("s", "stop", "Stop run / session"),
+        ("r", "run_selected", "Run selected test / launch action"),
+        ("R", "run_all", "Run all tests"),
+        ("s", "stop", "Stop test run / session"),
         ("t", "teardown", "Teardown fixtures"),
         ("d", "scan_fixtures", "Scan fixtures (detect)"),
         ("p", "password", "Sudo password…"),
@@ -176,6 +192,8 @@ class TestRunnerApp(App[None]):
         # Log lines arrive far faster than the UI can repaint; only
         # append on each line and flush labels/inspector on the tick.
         self._panes_dirty = False
+        self._dyn_signature: tuple[tuple[str, str], ...] | None = None
+        self._dyn_generation = 0
         engine.listener = self._on_engine_line
 
     # -- threading --------------------------------------------------------
@@ -257,6 +275,9 @@ class TestRunnerApp(App[None]):
                 )
                 yield Tree("Tests", id="tree")
             with Vertical(id="center-pane"):
+                with Horizontal(id="console-toolbar"):
+                    yield Static("Console", id="console-title")
+                    yield Button("Clear console", id="btn-clear-console")
                 yield Log(id="log-pane", highlight=True, max_lines=5000)
                 with Vertical(id="console-pane"):
                     yield RichLog(
@@ -267,15 +288,15 @@ class TestRunnerApp(App[None]):
                         "session…",
                         id="console-input",
                     )
+                with Vertical(id="pages-pane"):
+                    yield Markdown(
+                        "# Help\n\nPick a page in the sidebar.",
+                        id="pages-markdown",
+                    )
             with Vertical(id="inspector"):
                 yield Static("Inspector", id="insp-title")
                 yield VerticalScroll(Static("…", id="insp-body"))
-                yield Button("▶ Run selected  (r)", id="btn-run-selected")
-                yield Button("▶▶ Run group / Run all  (R)", id="btn-run-all")
-                yield Button("■ Stop  (s)", id="btn-stop", variant="error")
-                yield Button("⤺ Teardown fixtures  (t)", id="btn-teardown")
-                yield Button("🔑 Sudo password…  (p)", id="btn-password")
-                yield Button("◎ Scan fixtures  (d)", id="btn-scan")
+                yield Vertical(id="dyn-buttons")
                 yield Static("", id="insp-status")
         yield Footer()
 
@@ -383,6 +404,9 @@ class TestRunnerApp(App[None]):
         if self.engine.config.actions:
             actions_root = root.add("Actions", data=None)
             self._build_action_tree(actions_root, needle)
+        if self.engine.config.pages:
+            pages_root = root.add("Pages", data=None)
+            self._build_pages_tree(pages_root, needle)
         # Everything starts closed; only an expanded path to the
         # current selection is opened.
         target = self._tree_nodes.get(self._selected)
@@ -413,6 +437,28 @@ class TestRunnerApp(App[None]):
             leaf = self._find_node(root, aid)
             if leaf is not None:
                 self._tree_nodes[aid] = leaf
+
+    def _build_pages_tree(self, root: TreeNode, needle: str) -> None:
+        """Nested shortcut tree; leaves are page: nodes."""
+        for page in self.engine.config.pages:
+            pid = Config.page_id(page)
+            if needle and not self._matches(pid, needle):
+                continue
+            parts = Config.page_parts(page)
+            parent = root
+            prefix = "page-cat:"
+            for part in parts[:-1]:
+                prefix = f"{prefix}{part}/"
+                key = prefix.rstrip("/")
+                existing = self._action_parents.get(key)
+                if existing is None:
+                    existing = parent.add(part, data=None)
+                    self._action_parents[key] = existing
+                parent = existing
+            parent.add_leaf(parts[-1], data=pid)
+            leaf = self._find_node(root, pid)
+            if leaf is not None:
+                self._tree_nodes[pid] = leaf
 
     def _ensure_session_node(self, session_id: str) -> TreeNode | None:
         """Attach a session leaf under its action definition node."""
@@ -461,7 +507,130 @@ class TestRunnerApp(App[None]):
 
     # -- log / console panes ------------------------------------------------
 
+    def _update_console_title(self, node_id: str) -> None:
+        node = self.engine.nodes.get(node_id)
+        title = self.query_one("#console-title", Static)
+        if node_id.startswith("page:"):
+            title.update("Help")
+        elif node_id.startswith("session:"):
+            label = node.label if node else node_id
+            title.update(f"Console — {label}")
+        elif node_id == "dashboard":
+            title.update("Console — dashboard (combined output)")
+        else:
+            label = node.label if node else node_id
+            title.update(f"Console — {label}")
+
+    def _show_page(self, node_id: str) -> None:
+        page_name = node_id.split(":", 1)[1]
+        page = next(
+            (p for p in self.engine.config.pages if p["page"] == page_name),
+            None,
+        )
+        markdown = self.query_one("#pages-markdown", Markdown)
+        if page is None:
+            markdown.update("# Help\n\nPage not found.")
+            return
+        fs_file = self.engine.config.resolve_page_file(page)
+        if fs_file is None:
+            markdown.update(
+                "# Help\n\nThis page has no file to show yet "
+                f"(`{page['path']}`)."
+            )
+            return
+        try:
+            text = fs_file.read_text(encoding="utf-8")
+        except OSError as error:
+            markdown.update(f"# Help\n\nCould not read {fs_file}: {error}")
+            return
+        self._current_page_file = fs_file
+        markdown.update(text)
+
+    def _resolve_markdown_link(self, href: str) -> Path | None:
+        """Resolve a markdown link against the real filesystem.
+
+        Links are resolved relative to the directory of the markdown
+        file actually being shown — the shortcut tree path
+        (page="foo/Bar") is only a sidebar label and plays no part.
+        """
+        current = getattr(self, "_current_page_file", None)
+        if current is None:
+            return None
+        parsed = urllib.parse.urlparse(href)
+        if parsed.scheme in ("http", "https", "mailto"):
+            return None  # let Textual open externally
+        target = urllib.parse.unquote(parsed.path)
+        if not target:
+            return None
+        candidate = Path(target)
+        if not candidate.is_absolute():
+            candidate = current.parent / candidate
+        candidate = candidate.resolve()
+        if candidate.is_dir():
+            index = candidate / "index.md"
+            return index if index.is_file() else None
+        return candidate if candidate.is_file() else None
+
+    @on(Markdown.LinkClicked)
+    def _on_markdown_link(self, event: Markdown.LinkClicked) -> None:
+        target = self._resolve_markdown_link(event.href)
+        if target is None:
+            return  # external link: default handling opens it
+        try:
+            text = target.read_text(encoding="utf-8")
+        except OSError as error:
+            self._notify_error(f"could not read {target}: {error}")
+            return
+        self._current_page_file = target
+        self.query_one("#pages-markdown", Markdown).update(text)
+
+    def action_clear_console(self) -> None:
+        """Clear the visible console/log pane (with confirmation)."""
+
+        async def _confirm() -> None:
+            answer = await self.push_screen_wait(
+                ConfirmModal(
+                    "Clear the console output for the selected "
+                    "node? This only clears the view, not history."
+                )
+            )
+            if not answer:
+                return
+            selected = self._selected
+            if (
+                selected.startswith("session:")
+                and self._console_session == selected
+            ):
+                self.query_one("#console-log", RichLog).clear()
+            elif selected.startswith("page:"):
+                return
+            else:
+                self.query_one("#log-pane", Log).clear()
+            node = self.engine.nodes.get(selected)
+            if node is not None:
+                self._lines_seen[selected] = len(node.log)
+
+        self.run_worker(
+            _confirm(),
+            name="clear-console",
+            exclusive=False,
+            thread=False,
+        )
+
+    @on(Button.Pressed, "#btn-clear-console")
+    def _btn_clear_console(self) -> None:
+        self.action_clear_console()
+
     def _load_log(self, node_id: str) -> None:
+        pages_pane = self.query_one("#pages-pane", Vertical)
+        is_page = node_id.startswith("page:")
+        pages_pane.set_class(is_page, "visible")
+        self.query_one("#log-pane", Log).display = not is_page
+        self.query_one("#console-toolbar").display = not is_page
+        self._update_console_title(node_id)
+        if is_page:
+            self._show_page(node_id)
+            return
         log_pane = self.query_one("#console-pane", Vertical)
         show_console = node_id.startswith("session:")
         session = self.engine.sessions.get(node_id)
@@ -570,6 +739,257 @@ class TestRunnerApp(App[None]):
         else:
             text = self._node_summary(node)
         body.update(text)
+        self._refresh_buttons()
+
+    # -- dynamic inspector buttons --------------------------------------
+    # The button column is rebuilt for the selected node: the primary
+    # button always names what it will do to *this* node, and
+    # everything irrelevant to the selection is simply not shown.
+
+    def _short_label(self, node_id: str) -> str:
+        node = self.engine.nodes.get(node_id)
+        if node is None:
+            return node_id
+        label = node.label
+        if node_id.startswith("fixture:"):
+            label = node_id.split(":", 1)[1]
+        elif node_id.startswith("group:"):
+            label = node_id.split(":", 1)[1]
+        elif node_id.startswith("action:"):
+            label = node_id.split(":", 1)[1].rsplit("/", 1)[-1]
+        if len(label) > 34:
+            label = label[:31] + "…"
+        return label
+
+    def _context_buttons(self) -> list[tuple[str, str, str]]:
+        """(button_id, label, variant) for the current selection.
+
+        Run/Launch/Start buttons are shown only when the thing is
+        not already running (and, for test runs, no other test run
+        holds the lock); Stop buttons appear only while active.
+        """
+        selected = self._selected
+        short = self._short_label(selected)
+        node = self.engine.nodes.get(selected)
+        node_running = node is not None and node.status is Status.RUNNING
+        any_run = self.engine.busy
+        buttons: list[tuple[str, str, str]] = []
+        if selected == "dashboard":
+            if not any_run:
+                buttons.append(
+                    ("dyn-primary", "▶▶ Run all tests  (R)", "success")
+                )
+            else:
+                buttons.append(
+                    ("dyn-stop-run", "■ Stop test run  (s)", "error")
+                )
+            buttons += [
+                ("dyn-teardown-all", "⤺ Teardown all fixtures  (t)", "warning"),
+                ("dyn-scan", "◎ Scan fixtures (detect)  (d)", ""),
+                ("dyn-password", "🔑 Sudo password…  (p)", ""),
+            ]
+        elif selected.startswith("test:"):
+            if node_running:
+                buttons.append(
+                    ("dyn-stop-run", "■ Stop test run  (s)", "error")
+                )
+            elif not any_run:
+                buttons.append(
+                    ("dyn-primary", f"▶ Run test {short}  (r)", "success")
+                )
+        elif selected.startswith("group:"):
+            if node_running:
+                buttons.append(
+                    (
+                        "dyn-stop-run",
+                        f"■ Stop group {short} test run  (s)",
+                        "error",
+                    )
+                )
+            elif not any_run:
+                buttons.append(
+                    ("dyn-primary", f"▶ Run group {short}  (r)", "success")
+                )
+                buttons.append(("dyn-run-all", "▶▶ Run all tests  (R)", ""))
+        elif selected.startswith("fixture:"):
+            running = (
+                self.engine.nodes[selected].detected is DetectedState.RUNNING
+            )
+            if running:
+                buttons = [
+                    ("dyn-fixture-stop", f"■ Stop fixture {short}", "error"),
+                    (
+                        "dyn-fixture-start",
+                        f"↻ Restart fixture {short}  (r)",
+                        "",
+                    ),
+                    ("dyn-scan", "◎ Re-scan fixture (detect)  (d)", ""),
+                ]
+            else:
+                buttons = [
+                    (
+                        "dyn-fixture-start",
+                        f"▶ Start fixture {short}  (r)",
+                        "success",
+                    ),
+                    ("dyn-scan", "◎ Scan fixture (detect)  (d)", ""),
+                ]
+        elif selected.startswith("action:"):
+            buttons = [
+                ("dyn-primary", f"▶ Launch {short}  (r)", "success"),
+            ]
+            live = [
+                s
+                for s in self.engine.sessions.values()
+                if s.action_id == selected and s.ended_at is None
+            ]
+            if live:
+                buttons.append(
+                    (
+                        "dyn-stop-session",
+                        f"■ Stop latest {short} session  (s)",
+                        "error",
+                    )
+                )
+        elif selected.startswith("session:"):
+            session = self.engine.sessions.get(selected)
+            if session is not None and session.ended_at is None:
+                buttons = [
+                    (
+                        "dyn-stop-session",
+                        f"■ Stop session {short}  (s)",
+                        "error",
+                    ),
+                ]
+        elif selected.startswith("page:"):
+            buttons = []
+        if selected != "dashboard" and not selected.startswith("page:"):
+            label = (
+                "Clear console"
+                if not selected.startswith("session:")
+                else "Clear session console"
+            )
+            buttons.append(("dyn-clear", f"🧹 {label}", ""))
+        return buttons
+
+    def _refresh_buttons(self) -> None:
+        try:
+            host = self.query_one("#dyn-buttons", Vertical)
+        except Exception:  # noqa: BLE001 - shutting down
+            return
+        signature: tuple[tuple[str, str], ...] = tuple(
+            (bid, label) for bid, label, _v in self._context_buttons()
+        ) + (("busy", str(self.engine.busy)),)
+        if getattr(self, "_dyn_signature", None) == signature:
+            return
+        self._dyn_signature = signature
+        # remove_children() is async: mounting the replacement set
+        # immediately would collide on widget IDs. Use a per-rebuild
+        # generation suffix and route presses by action name.
+        self._dyn_generation = getattr(self, "_dyn_generation", 0) + 1
+        generation = self._dyn_generation
+        host.remove_children()
+        for bid, label, variant in self._context_buttons():
+            button_variant = (
+                variant
+                if variant in ("primary", "success", "warning", "error")
+                else "default"
+            )
+            host.mount(
+                Button(
+                    label,
+                    id=f"{bid}-g{generation}",
+                    variant=button_variant,  # type: ignore[arg-type]
+                    name=bid,
+                )
+            )
+
+    # -- dynamic button handlers ----------------------------------------
+    # Buttons carry name=<action> and id=<action>-g<generation>; one
+    # pressed-handler dispatches on the stable name.
+
+    @on(Button.Pressed)
+    def _on_any_button(self, event: Button.Pressed) -> None:
+        name = event.button.name or ""
+        if name == "dyn-primary":
+            self.action_run_selected()
+        elif name == "dyn-run-all":
+            self.action_run_all()
+        elif name == "dyn-stop-run":
+            self.run_worker(
+                self.engine.stop(),
+                name="stop-run",
+                exclusive=False,
+                thread=False,
+            )
+        elif name == "dyn-stop-session":
+            self.action_stop_session()
+        elif name == "dyn-fixture-start":
+            self.action_fixture_start()
+        elif name == "dyn-fixture-stop":
+            self.action_fixture_stop()
+        elif name == "dyn-teardown-all":
+            self.action_teardown()
+        elif name == "dyn-scan":
+            self.action_scan_fixtures()
+        elif name == "dyn-password":
+            self.action_password()
+        elif name == "dyn-clear":
+            self.action_clear_console()
+
+    def action_fixture_start(self) -> None:
+        selected = self._selected
+        if not selected.startswith("fixture:"):
+            return
+        name = selected.split(":", 1)[1]
+
+        async def _start() -> None:
+            await self.engine.start_fixture(name)
+            self._update_tree_labels()
+            self._refresh_inspector()
+
+        self.run_worker(
+            _start(), name="fixture-start", exclusive=True, thread=False
+        )
+
+    def action_fixture_stop(self) -> None:
+        selected = self._selected
+        if not selected.startswith("fixture:"):
+            return
+        name = selected.split(":", 1)[1]
+
+        async def _confirm() -> None:
+            answer = await self.push_screen_wait(
+                ConfirmModal(
+                    f"Stop fixture {name}? Running tests that "
+                    "depend on it will lose it."
+                )
+            )
+            if not answer:
+                return
+
+            async def _stop() -> None:
+                ok = await self.engine.stop_fixture(name)
+                self._update_tree_labels()
+                self._refresh_inspector()
+                if not ok:
+                    self._notify_error(
+                        f"fixture {name} may still be running (failed to stop)"
+                    )
+
+            self.run_worker(
+                _stop(),
+                name="fixture-stop",
+                exclusive=True,
+                thread=False,
+            )
+
+        self.run_worker(
+            _confirm(),
+            name="confirm-fixture-stop",
+            exclusive=False,
+            thread=False,
+        )
 
     def _dashboard_summary(self) -> str:
         nodes = list(self.engine.nodes.values())
@@ -592,11 +1012,13 @@ class TestRunnerApp(App[None]):
                 "set (RAM only)" if self.engine.has_sudo_password else "not set"
             ),
             "",
-            "R  run all groups in series",
-            "s  stop run / selected session",
+            "R  run all tests in series",
+            "s  stop the test run / selected session",
             "t  tear down all fixtures (confirm)",
             "d  scan fixtures with detect=",
             "p  set/change sudo password",
+            "",
+            "New here? Open Pages in the sidebar for help.",
         ]
         return "\n".join(lines)
 
@@ -612,11 +1034,22 @@ class TestRunnerApp(App[None]):
         lines += [
             f"last ran     {_fmt_time(node.last_ran)}",
             f"last passed  {_fmt_time(node.last_passed)}",
+            f"last wrote   {_fmt_bytes(node.last_disk_write)}",
             f"duration     {_fmt_dur(node.duration)}",
             f"exit code    "
             f"{node.exit_code if node.exit_code is not None else '—'}",
             "",
         ]
+        stats = self.engine.node_stats(node.node_id)
+        if stats is not None:
+            lines += [
+                "live processes:",
+                f"  count      {stats.processes}",
+                f"  cpu time   {stats.cpu_seconds:.1f}s",
+                f"  ram        {_fmt_bytes(stats.rss_bytes)}",
+                f"  disk wrote {_fmt_bytes(stats.write_bytes)}",
+                "",
+            ]
         if first.startswith("fixture:"):
             name = first.split(":", 1)[1]
             fixture = self.engine.config.fixtures[name]
@@ -630,9 +1063,9 @@ class TestRunnerApp(App[None]):
                     lines.append(f"{key:<13}{command_text(fixture[key])}{mark}")
             lines += [
                 "",
-                "d  re-scan with detect=",
-                "r  bring up fresh / restart",
-                "t  tear down this fixture",
+                "d  re-scan fixture with detect=",
+                "r  start / restart this fixture",
+                "s  stop this fixture (confirm)",
             ]
         elif first.startswith("action:"):
             action = self.engine.action_by_id(first)
@@ -660,7 +1093,7 @@ class TestRunnerApp(App[None]):
             lines += [
                 "",
                 "r  launch a new session",
-                "s  stop latest live session",
+                "s  stop the latest live session of this action",
             ]
         elif first.startswith("session:"):
             session = self.engine.sessions.get(first)
@@ -681,6 +1114,13 @@ class TestRunnerApp(App[None]):
             deps = grp.get("depends", [])
             lines.append(f"group        {group}")
             lines.append(f"depends      {', '.join(deps) or '—'}")
+            if node.failures:
+                lines.append("")
+                lines.append("failing tests:")
+                for failure in node.failures[:20]:
+                    lines.append(f"  ✗ {failure}")
+                if len(node.failures) > 20:
+                    lines.append(f"  … +{len(node.failures) - 20} more")
             template = grp.get("run_one", grp.get("run_many", grp.get("run")))
             if template is not None:
                 expanded = self.engine.config.expand(
@@ -698,7 +1138,7 @@ class TestRunnerApp(App[None]):
                 lines.append(
                     f"command      {self.engine.config.expand(template, grp)}"
                 )
-        lines += ["", "r  rerun/refresh this node", "s  stop current run"]
+        lines += ["", "r  rerun this test / group", "s  stop the test run"]
         return "\n".join(lines)
 
     @staticmethod
@@ -711,7 +1151,11 @@ class TestRunnerApp(App[None]):
     def _on_tree_selected(self, event: Tree.NodeSelected) -> None:
         node_id = self._node_id_for_data(event.node.data)
         if node_id is None:
-            node_id = "dashboard"
+            # Category parent (Fixtures/Tests/Pages/action folders):
+            # expand/collapse only — keep the current selection and
+            # pane exactly as they are. Falling back to the dashboard
+            # here made every folder click jump the view for nothing.
+            return
         self._selected = node_id
         self._load_log(node_id)
         self._refresh_inspector()
@@ -760,10 +1204,7 @@ class TestRunnerApp(App[None]):
             name = selected.split(":", 1)[1]
             self._start_worker(lambda: engine.run_groups([name]), "run-group")
         elif selected.startswith("fixture:"):
-            name = selected.split(":", 1)[1]
-            self._start_worker(
-                lambda: engine.ensure_fixtures([name]), "fixture"
-            )
+            self.action_fixture_start()
         elif selected.startswith("action:"):
             self._launch_action(selected)
         elif selected.startswith("session:"):
@@ -848,7 +1289,11 @@ class TestRunnerApp(App[None]):
             self._start_worker(lambda: self.engine.run_all(), "run-all")
 
     def action_stop(self) -> None:
-        # A selected session stops itself; otherwise stop the run.
+        # A selected session stops itself; a selected fixture stops
+        # itself; otherwise stop the test run.
+        if self._selected.startswith("fixture:"):
+            self.action_fixture_stop()
+            return
         if self._selected.startswith("session:") or self._selected.startswith(
             "action:"
         ):
@@ -897,7 +1342,9 @@ class TestRunnerApp(App[None]):
         async def _quit() -> None:
             if self.engine.busy:
                 answer = await self.push_screen_wait(
-                    ConfirmModal("A run is in progress. Stop it and quit?")
+                    ConfirmModal(
+                        "A test run is in progress. Stop the test run and quit?"
+                    )
                 )
                 if not answer:
                     return
@@ -908,30 +1355,8 @@ class TestRunnerApp(App[None]):
         self.run_worker(_quit(), name="quit", exclusive=False, thread=False)
 
     # -- buttons --------------------------------------------------------------
-
-    @on(Button.Pressed, "#btn-run-selected")
-    def _btn_run_selected(self) -> None:
-        self.action_run_selected()
-
-    @on(Button.Pressed, "#btn-run-all")
-    def _btn_run_all(self) -> None:
-        self.action_run_all()
-
-    @on(Button.Pressed, "#btn-stop")
-    def _btn_stop(self) -> None:
-        self.action_stop()
-
-    @on(Button.Pressed, "#btn-teardown")
-    def _btn_teardown(self) -> None:
-        self.action_teardown()
-
-    @on(Button.Pressed, "#btn-password")
-    def _btn_password(self) -> None:
-        self.action_password()
-
-    @on(Button.Pressed, "#btn-scan")
-    def _btn_scan(self) -> None:
-        self.action_scan_fixtures()
+    # Fixed buttons were replaced by the dynamic set above
+    # (#dyn-buttons, rebuilt per selection in _refresh_buttons).
 
 
 async def run_tui(engine: Engine) -> None:

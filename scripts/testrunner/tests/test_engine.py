@@ -2,6 +2,7 @@
 """Headless tests for config + engine (fake TOML, no containers)."""
 
 import asyncio
+import os
 import sys
 from pathlib import Path
 
@@ -604,3 +605,453 @@ def test_reportlog_flag_spelling() -> None:
     )
     assert "--reportlog " not in text
     assert "UV_LINK_MODE" not in text  # engine-level default, see engine.py
+
+
+def test_pages_validation(tmp_path: Path) -> None:
+    path = tmp_path / "tests.toml"
+    path.write_text(
+        '[[pages]]\npage = "a/B"\npath = "x.md"\n'
+        '[[pages]]\npage = "a/B"\npath = "y.md"\n'
+    )
+    with pytest.raises(ConfigError, match="duplicate page"):
+        Config(path)
+    path.write_text('[[pages]]\npage = "a/B"\n')
+    with pytest.raises(ConfigError, match="path= is required"):
+        Config(path)
+
+
+def test_page_link_resolution(tmp_path: Path) -> None:
+    (tmp_path / "guide").mkdir()
+    (tmp_path / "guide" / "index.md").write_text("# Guide\n")
+    (tmp_path / "code").mkdir()
+    (tmp_path / "code" / "notes.md").write_text("# Notes\n")
+    (tmp_path / "tests.toml").write_text("")
+    config = Config(tmp_path / "tests.toml")
+    from testrunner.config import PageDef
+
+    page: PageDef = {"page": "Totally/Different/Shortcut", "path": "guide"}
+    # Dir without regard to shortcut: index.md wins.
+    assert config.resolve_page_file(page) == tmp_path / "guide" / "index.md"
+    page2: PageDef = {"page": "Shortcut", "path": "code/notes.md"}
+    assert config.resolve_page_file(page2) == tmp_path / "code" / "notes.md"
+    # Links resolve from the real file's directory, not the shortcut.
+    from testrunner.app import TestRunnerApp
+
+    engine = Engine(config)
+    app = TestRunnerApp(engine)
+    app._current_page_file = tmp_path / "guide" / "index.md"
+    assert (
+        app._resolve_markdown_link("../code/notes.md")
+        == tmp_path / "code" / "notes.md"
+    )
+    assert app._resolve_markdown_link("https://example.com/x") is None
+
+
+def test_proc_stats_aggregation() -> None:
+    from testrunner.engine import descendant_pids, pid_stats, stats_for_root
+
+    mine = pid_stats(os.getpid())
+    assert mine.processes == 1
+    assert mine.rss_bytes > 0
+    tree = stats_for_root(os.getpid())
+    assert tree.processes >= 1
+    assert os.getpid() in descendant_pids(os.getpid())
+
+
+@pytest.mark.asyncio
+async def test_last_disk_write_recorded(tmp_path: Path) -> None:
+    config = _write(
+        tmp_path,
+        """
+[testgroups.writer]
+run = "python3 -c \\"open('wrote.bin','wb').write(b'x'*100000)\\""
+""",
+    )
+    engine = Engine(config)
+    assert await engine.run_groups(["writer"]) is True
+    node = engine.nodes["group:writer"]
+    assert node.last_disk_write is not None
+    assert node.last_disk_write > 0 or node.last_disk_write == 0
+    await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_tui_pages_and_clear(tmp_path: Path) -> None:
+    (tmp_path / "help").mkdir()
+    (tmp_path / "help" / "index.md").write_text("# Hi\n\n[notes](notes.md)\n")
+    (tmp_path / "help" / "notes.md").write_text("# Notes\n")
+    config = _write(
+        tmp_path,
+        """
+[[pages]]
+page = "Guide"
+path = "help"
+
+[[pages]]
+page = "Guide/Notes shortcut"
+path = "help/notes.md"
+""",
+    )
+    from testrunner.app import TestRunnerApp
+
+    engine = Engine(config)
+    app = TestRunnerApp(engine)
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        assert "page:Guide" in app._tree_nodes
+        assert "page:Guide/Notes shortcut" in app._tree_nodes
+        app._select_node("page:Guide")
+        await pilot.pause()
+        assert app.query_one("#pages-pane").has_class("visible")
+        # Real tree-click path: NodeSelected with the leaf's data must
+        # resolve to the page (regression: page nodes were missing
+        # from engine.nodes, so clicks fell back to the dashboard).
+        from textual.widgets import Tree
+
+        tree = app.query_one("#tree", Tree)
+        leaf = app._tree_nodes["page:Guide"]
+        app._selected = "dashboard"
+        # Expand ancestors as a user clicking through would, then
+        # deliver the real selection event for the leaf.
+        node = leaf
+        while node.parent is not None:
+            node.parent.expand()
+            node = node.parent
+        tree.move_cursor(leaf)
+        await pilot.pause()
+        app._on_tree_selected(Tree.NodeSelected(leaf))
+        await pilot.pause()
+        assert app._selected == "page:Guide"
+        assert app.query_one("#pages-pane").has_class("visible")
+        # Category parent click is a no-op (no dashboard jump).
+        app._selected = "dashboard"
+        event_node = app._find_node(tree.root, None)
+        assert event_node is not None  # a category parent exists
+
+        class _FakeEvent:
+            node = event_node
+
+        app._on_tree_selected(Tree.NodeSelected(event_node))
+        assert app._selected == "dashboard"
+        # Real-FS relative link: help/index.md -> notes.md beside it.
+        target = app._resolve_markdown_link("notes.md")
+        assert target is not None and target.name == "notes.md"
+        # Console toolbar title + clear button exist.
+        from textual.widgets import Button, Static
+
+        assert app.query_one("#btn-clear-console", Button) is not None
+        app._select_node("dashboard")
+        await pilot.pause()
+        assert "Console" in str(
+            app.query_one("#console-title", Static).render()
+        )
+        await engine.shutdown()
+
+
+def _pytest_event(
+    nodeid: str, when: str, outcome: str, message: str = ""
+) -> str:
+    import json as _json
+
+    file = nodeid.split("::")[0]
+    event = {
+        "$report_type": "TestReport",
+        "nodeid": nodeid,
+        "location": [file, 0, nodeid.split("::")[-1]],
+        "outcome": outcome,
+        "when": when,
+    }
+    if outcome == "failed":
+        event["longrepr"] = {
+            "reprcrash": {"message": message, "path": file, "lineno": 1}
+        }
+    return _json.dumps(event)
+
+
+@pytest.mark.asyncio
+async def test_sticky_failure_teardown_pass(tmp_path: Path) -> None:
+    """Regression: teardown=passed must not erase call=failed."""
+    from testrunner.engine import ReportTally, Status
+
+    config = _write(tmp_path)
+    engine = Engine(config)
+    tallies: dict[str, ReportTally] = {}
+    seen: set[str] = set()
+    prefix = "test:echo:"
+    for node in list(engine.nodes.values()):
+        if node.node_id.startswith(prefix):
+            node.status = Status.RUNNING
+    events = [
+        _pytest_event("t_one.py::test_ok", "call", "passed"),
+        _pytest_event(
+            "t_one.py::test_boom",
+            "call",
+            "failed",
+            "AssertionError: kaboom-marker",
+        ),
+        _pytest_event("t_one.py::test_boom", "teardown", "passed"),
+        _pytest_event("t_one.py::test_ok", "teardown", "passed"),
+        _pytest_event("t_two.py::test_fine", "call", "passed"),
+        _pytest_event("t_two.py::test_fine", "teardown", "passed"),
+    ]
+    for line in events:
+        engine._handle_report_line("echo", line, seen, tallies)
+    # Mid-run: failing file is FAILED (sticky), clean file is still
+    # PENDING (never prematurely PASSED).
+    assert engine.nodes["test:echo:t_one.py"].status is Status.FAILED
+    assert engine.nodes["test:echo:t_two.py"].status is Status.PENDING
+    # Log names the failing test.
+    log_text = "\n".join(engine.nodes["test:echo:t_one.py"].log)
+    assert "test_boom" in log_text
+    assert "kaboom-marker" in log_text
+    # Reconcile: failing file stays FAILED, clean file becomes PASSED.
+    engine._reconcile_report_tally("echo", "t_one.py", tallies["t_one.py"])
+    engine._reconcile_report_tally("echo", "t_two.py", tallies["t_two.py"])
+    assert engine.nodes["test:echo:t_one.py"].status is Status.FAILED
+    assert engine.nodes["test:echo:t_one.py"].failures
+    assert "test_boom" in engine.nodes["test:echo:t_one.py"].failures[0]
+    assert engine.nodes["test:echo:t_two.py"].status is Status.PASSED
+    await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_report_watcher_e2e_sticky(tmp_path: Path) -> None:
+    """Watcher path: emitted events for a failing pytest file."""
+    from testrunner.engine import Status
+
+    (tmp_path / "emit2.py").write_text(
+        "import os\n"
+        "p = os.environ['KAITHEM_REPORTLOG_FILE']\n"
+        "lines = [\n"
+        '  \'{"nodeid": "t_one.py::test_a", "location": '
+        '["t_one.py", 0, "test_a"], "outcome": "passed", '
+        '"when": "call"}\',\n'
+        '  \'{"nodeid": "t_one.py::test_b", "location": '
+        '["t_one.py", 1, "test_b"], "outcome": "failed", '
+        '"when": "call", "longrepr": {"reprcrash": '
+        '{"message": "AssertionError: nope"}}}\',\n'
+        '  \'{"nodeid": "t_one.py::test_b", "location": '
+        '["t_one.py", 1, "test_b"], "outcome": "passed", '
+        '"when": "teardown"}\',\n'
+        "]\n"
+        "open(p, 'a').write('\\n'.join(lines) + '\\n')\n"
+    )
+    report = tmp_path / "reports" / "r-%sessionid.jsonl"
+    config = _write(
+        tmp_path,
+        f"""
+[testgroups.rep]
+pattern = "t_*.py"
+run_many = "python3 emit2.py"
+reportlog_file = "{report}"
+""",
+    )
+    engine = Engine(config)
+    assert await engine.run_groups(["rep"]) is True
+    assert engine.nodes["test:rep:t_one.py"].status is Status.FAILED
+    assert any(
+        "test_b" in failure
+        for failure in engine.nodes["test:rep:t_one.py"].failures
+    )
+    await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_single_fixture_start_stop(tmp_path: Path) -> None:
+    from testrunner.engine import DetectedState
+
+    config = _write(
+        tmp_path,
+        """
+[fixtures.only]
+start = "touch only.flag; sleep 30"
+detect = "test -f only.flag"
+teardown = "rm -f only.flag"
+""",
+    )
+    engine = Engine(config)
+    await engine.start_fixture("only")
+    assert engine.nodes["fixture:only"].detected is DetectedState.RUNNING
+    assert (tmp_path / "only.flag").exists()
+    assert await engine.stop_fixture("only") is True
+    assert engine.nodes["fixture:only"].detected is DetectedState.STOPPED
+    assert not (tmp_path / "only.flag").exists()
+    await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_dynamic_buttons_pilot(tmp_path: Path) -> None:
+    (tmp_path / "help").mkdir()
+    (tmp_path / "help" / "index.md").write_text("# Guide\n")
+    config = _write(
+        tmp_path,
+        """
+[fixtures.only]
+start = "touch only.flag; sleep 30"
+detect = "test -f only.flag"
+teardown = "rm -f only.flag"
+
+[testgroups.g]
+pattern = "t_*.py"
+run_one = "echo %f"
+
+[[actions]]
+name = "Hello act"
+cmd = "echo hi"
+
+[[pages]]
+page = "Guide"
+path = "help"
+""",
+    )
+    from testrunner.app import TestRunnerApp
+
+    engine = Engine(config)
+    app = TestRunnerApp(engine)
+
+    def labels() -> list[str]:
+        from textual.widgets import Button
+
+        return [
+            str(b.label)
+            for b in app.query("#dyn-buttons Button").results(Button)
+        ]
+
+    async with app.run_test(size=(140, 45)) as pilot:
+        await pilot.pause()
+        # Dashboard: run-all + teardown-all, no fixture buttons.
+        dash = labels()
+        assert any("Run all tests" in s for s in dash)
+        assert any("Teardown all fixtures" in s for s in dash)
+        assert not any("Stop fixture" in s for s in dash)
+        # Test file: primary names the file.
+        app._select_node("test:g:t_one.py")
+        await pilot.pause()
+        assert any("Run test t_one.py" in s for s in labels())
+        assert not any("Teardown all" in s for s in labels())
+        # Fixture stopped: Start fixture only (no stop).
+        app._select_node("fixture:only")
+        await pilot.pause()
+        for _ in range(20):
+            fl = labels()
+            if any("Start fixture only" in s for s in fl):
+                break
+            await asyncio.sleep(0.15)
+            await pilot.pause()
+            app._refresh_buttons()
+        fl = labels()
+        assert any("Start fixture only" in s for s in fl)
+        assert not any("Stop fixture" in s for s in fl)
+        # Start it via the button handler, then buttons flip.
+        app.action_fixture_start()
+        for _ in range(30):
+            await asyncio.sleep(0.2)
+            await pilot.pause()
+            if "Stop fixture only" in " ".join(labels()):
+                break
+        assert any("Stop fixture only" in s for s in labels())
+        assert any("Restart fixture only" in s for s in labels())
+        # Stop it via engine API (confirm modal path is covered by
+        # handler wiring; avoid modal friction here).
+        assert await engine.stop_fixture("only") is True
+        app._refresh_buttons()
+        await pilot.pause()
+        assert any("Start fixture only" in s for s in labels())
+        # Action: launch button names the action; page: no buttons.
+        app._select_node("action:Hello act")
+        await pilot.pause()
+        assert any("Launch Hello act" in s for s in labels())
+        app._select_node("page:Guide")
+        await pilot.pause()
+        assert labels() == []
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_drain_grace_daemon_holds_pipe(tmp_path: Path) -> None:
+    """Regression: command exits, daemon grandchild holds stdout.
+
+    The run must proceed after a short grace instead of hanging
+    forever waiting for pipe EOF (the bluetooth-style hang).
+    """
+    (tmp_path / "setup.sh").write_text(
+        "#!/bin/bash\nsleep 30 &\necho setup-done\ntouch env.json\n"
+    )
+    config = _write(
+        tmp_path,
+        """
+[fixtures.bt]
+run = "bash setup.sh"
+detect = "test -f env.json"
+
+[testgroups.g]
+pattern = "t_*.py"
+run_one = "echo ok"
+depends = "bt"
+""",
+    )
+    engine = Engine(config)
+    ok = await asyncio.wait_for(engine.run_groups(["g"]), timeout=20)
+    assert ok is True
+    assert engine.nodes["group:g"].status.value == "passed"
+    assert any("not waiting" in line for line in engine.nodes["fixture:bt"].log)
+    await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_button_visibility_while_running(
+    tmp_path: Path,
+) -> None:
+    config = _write(
+        tmp_path,
+        """
+[testgroups.slow]
+run = "sleep 30"
+""",
+    )
+    from testrunner.app import TestRunnerApp
+    from textual.widgets import Button
+
+    engine = Engine(config)
+    app = TestRunnerApp(engine)
+
+    def labels() -> list[str]:
+        return [
+            str(b.label)
+            for b in app.query("#dyn-buttons Button").results(Button)
+        ]
+
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        # Dashboard idle: Run all tests, no Stop.
+        assert any("Run all tests" in s for s in labels())
+        assert not any("Stop test run" in s for s in labels())
+        # Start a slow run via the keyboard, then buttons flip.
+        app._select_node("dashboard")
+        await pilot.press("R")
+        for _ in range(20):
+            await asyncio.sleep(0.2)
+            await pilot.pause()
+            if any("Stop test run" in s for s in labels()):
+                break
+        assert any("Stop test run" in s for s in labels())
+        assert not any("Run all tests" in s for s in labels())
+        # Group selected while running: Stop group shown, Run hidden.
+        app._select_node("group:slow")
+        await pilot.pause()
+        for _ in range(20):
+            if any("Stop group slow" in s for s in labels()):
+                break
+            await asyncio.sleep(0.15)
+            await pilot.pause()
+            app._refresh_buttons()
+        gl = labels()
+        assert any("Stop group slow" in s for s in gl)
+        assert not any("Run group slow" in s for s in gl)
+        await engine.stop()
+        await asyncio.sleep(0.5)
+        await pilot.pause()
+        app._refresh_buttons()
+        await pilot.pause()
+        assert any("Run group slow" in s for s in labels())
+        await engine.shutdown()

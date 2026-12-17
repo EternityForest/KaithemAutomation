@@ -77,6 +77,10 @@ def _cmd_list(engine: Engine) -> int:
             print(f"  {where}  [{mode}]  $ {command_text(action['cmd'])}{mark}")
             if action.get("description"):
                 print(f"      {action['description']}")
+    if config.pages:
+        print("\nPages:")
+        for page in config.pages:
+            print(f"  {page['page']}  ->  {page['path']}")
     print(f"\nrun_all: {', '.join(config.run_all) or '(all groups)'}")
     return EXIT_OK
 

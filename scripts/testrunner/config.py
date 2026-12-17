@@ -63,6 +63,7 @@ ACTION_KEYS = {
     "env",
     "timeout",
 }
+PAGE_KEYS = {"page", "path"}
 MAX_QUOTED = 60  # max chars of a file path shown quote-free in templates
 
 
@@ -115,6 +116,11 @@ class ActionDef(TypedDict, total=False):
     timeout: float
 
 
+class PageDef(TypedDict, total=False):
+    page: str  # shortcut path in the tree, e.g. "foo/Bar"
+    path: str  # real filesystem path (file or directory) in the repo
+
+
 def command_text(command: str | CommandSpec) -> str:
     """Return the shell text of a command (string or object form)."""
     if isinstance(command, str):
@@ -139,6 +145,7 @@ class Config:
         self.fixtures: dict[str, FixtureDef] = {}
         self.groups: dict[str, GroupDef] = {}
         self.actions: list[ActionDef] = []
+        self.pages: list[PageDef] = []
         self.run_all: list[str] = []
         self._load(raw)
 
@@ -146,7 +153,13 @@ class Config:
 
     def _load(self, raw: dict) -> None:
         for key in raw:
-            if key not in ("fixtures", "testgroups", "run_all", "actions"):
+            if key not in (
+                "fixtures",
+                "testgroups",
+                "run_all",
+                "actions",
+                "pages",
+            ):
                 raise ConfigError(f"unknown top-level key: {key!r}")
         self.fixtures = cast(
             "dict[str, FixtureDef]",
@@ -168,6 +181,7 @@ class Config:
         for name, group in self.groups.items():
             self._validate_group(name, group)
         self.actions = self._load_actions(raw.get("actions", []))
+        self.pages = self._load_pages(raw.get("pages", []))
         self._check_cycles()
 
     def _validate_action(self, index: int, action: ActionDef) -> None:
@@ -240,6 +254,73 @@ class Config:
         category = action.get("category", "").strip(" /")
         parts = [p.strip() for p in category.split("/") if p.strip()]
         return [*parts, action["name"]]
+
+    def _load_pages(self, value: object) -> list[PageDef]:
+        if not isinstance(value, list):
+            raise ConfigError("[[pages]] must be a list of tables")
+        pages: list[PageDef] = []
+        seen: set[str] = set()
+        for index, raw_page in enumerate(value):
+            where = f"pages[{index}]"
+            if not isinstance(raw_page, dict):
+                raise ConfigError(f"{where} must be a table")
+            for key in raw_page:
+                if key not in PAGE_KEYS:
+                    raise ConfigError(f"{where}: unknown key: {key!r}")
+            page_path = raw_page.get("page")
+            fs_path = raw_page.get("path")
+            if not isinstance(page_path, str) or not page_path.strip():
+                raise ConfigError(f"{where}: page= is required")
+            if not isinstance(fs_path, str) or not fs_path.strip():
+                raise ConfigError(f"{where} ({page_path}): path= is required")
+            normalized = "/".join(
+                part.strip()
+                for part in page_path.strip(" /").split("/")
+                if part.strip()
+            )
+            if not normalized:
+                raise ConfigError(f"{where}: page= must name a page")
+            if normalized in seen:
+                raise ConfigError(f"duplicate page: {normalized!r}")
+            seen.add(normalized)
+            pages.append(
+                {
+                    "page": normalized,
+                    "path": fs_path.strip(),
+                }
+            )
+        return pages
+
+    @staticmethod
+    def page_id(page: PageDef) -> str:
+        """Stable node id for a help page definition."""
+        return f"page:{page['page']}"
+
+    @staticmethod
+    def page_parts(page: PageDef) -> list[str]:
+        """Shortcut path parts plus nothing else (leaf is last part)."""
+        return [p for p in page["page"].split("/") if p]
+
+    def page_fs_path(self, page: PageDef) -> Path:
+        """Real filesystem path for a page (file or directory)."""
+        candidate = Path(page["path"])
+        if not candidate.is_absolute():
+            candidate = self.root / candidate
+        return candidate
+
+    def resolve_page_file(self, page: PageDef) -> Path | None:
+        """Markdown file to show: the file itself, or index.md in a dir.
+
+        Returns None when the path is a directory without index.md
+        (clicking does nothing) or does not exist.
+        """
+        fs_path = self.page_fs_path(page)
+        if fs_path.is_file():
+            return fs_path
+        if fs_path.is_dir():
+            index = fs_path / "index.md"
+            return index if index.is_file() else None
+        return None
 
     @staticmethod
     def _section(

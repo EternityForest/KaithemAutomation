@@ -95,6 +95,8 @@ class NodeState:
     last_ran: float | None = None
     last_passed: float | None = None
     last_exit: float | None = None  # for action sessions: when it ended
+    last_disk_write: int | None = None  # bytes written by last process tree
+    failures: list[str] = field(default_factory=list)  # failing tests
     duration: float | None = None
     exit_code: int | None = None
     log: deque[str] = field(default_factory=lambda: deque(maxlen=MAX_LOG_LINES))
@@ -130,6 +132,170 @@ class ActionSession:
 Listener = Callable[[str, str, str], None]  # (kind, node_id, line)
 
 
+# -- process stats (/proc) ---------------------------------------------
+# CPU/RAM/disk for "all processes associated with" a node. Host-side
+# processes are read from /proc directly. Container workloads
+# (pytest inside kaithem-dev, Playwright in its service) appear on
+# the host only as the docker/compose client stub, so their real
+# numbers come from the container's own /proc via `docker exec`
+# snapshots taken by the caller when available; the aggregate API
+# below just sums whatever pid sets it is given.
+
+_PAGE_SIZE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+_CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+
+
+@dataclass
+class ProcStats:
+    cpu_seconds: float = 0.0  # utime+stime summed over the tree
+    rss_bytes: int = 0
+    write_bytes: int = 0  # /proc/<pid>/io write_bytes (actual disk)
+    processes: int = 0
+
+
+def _read_proc_pids() -> dict[int, int]:
+    """pid -> ppid for every process in /proc."""
+    parents: dict[int, int] = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text()
+        except OSError:
+            continue
+        # comm may contain spaces/parens; fields after the last ')'
+        # start at state, so ppid is index 1 of the tail.
+        close = stat.rfind(")")
+        if close < 0:
+            continue
+        tail = stat[close + 2 :].split()
+        if len(tail) < 2:
+            continue
+        try:
+            parents[int(entry.name)] = int(tail[1])
+        except ValueError:
+            continue
+    return parents
+
+
+def descendant_pids(root_pid: int) -> set[int]:
+    """Root pid plus all transitive children."""
+    parents = _read_proc_pids()
+    children: dict[int, list[int]] = {}
+    for pid, ppid in parents.items():
+        children.setdefault(ppid, []).append(pid)
+    seen: set[int] = set()
+    stack = [root_pid]
+    while stack:
+        pid = stack.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        stack.extend(children.get(pid, []))
+    return seen
+
+
+def pid_stats(pid: int) -> ProcStats:
+    """Stats for one pid (cpu time, RSS, disk write_bytes)."""
+    stats = ProcStats(processes=1)
+    try:
+        stat = (Path("/proc") / str(pid) / "stat").read_text()
+    except OSError:
+        return ProcStats()
+    close = stat.rfind(")")
+    tail = stat[close + 2 :].split() if close >= 0 else []
+    # tail[0]=state, [1]=ppid, [11]=utime, [12]=stime, [21]=rss pages
+    try:
+        utime = int(tail[11])
+        stime = int(tail[12])
+        stats.cpu_seconds = (utime + stime) / _CLK_TCK
+    except (IndexError, ValueError):
+        pass
+    try:
+        rss_pages = int(tail[21])
+        stats.rss_bytes = max(0, rss_pages) * _PAGE_SIZE
+    except (IndexError, ValueError):
+        pass
+    if stats.rss_bytes == 0:
+        try:
+            statm = (Path("/proc") / str(pid) / "statm").read_text().split()
+            stats.rss_bytes = int(statm[1]) * _PAGE_SIZE
+        except (OSError, IndexError, ValueError):
+            pass
+    try:
+        io_text = (Path("/proc") / str(pid) / "io").read_text()
+        for line in io_text.splitlines():
+            if line.startswith("write_bytes:"):
+                stats.write_bytes = int(line.split(":", 1)[1].strip())
+                break
+    except (OSError, ValueError):
+        pass
+    return stats
+
+
+def aggregate_stats(pids: set[int]) -> ProcStats:
+    """Sum pid_stats over a pid set (missing pids contribute 0)."""
+    total = ProcStats()
+    for pid in pids:
+        one = pid_stats(pid)
+        total.cpu_seconds += one.cpu_seconds
+        total.rss_bytes += one.rss_bytes
+        total.write_bytes += one.write_bytes
+        total.processes += one.processes
+    return total
+
+
+def stats_for_root(root_pid: int) -> ProcStats:
+    """Stats for a root pid and its whole descendant tree."""
+    return aggregate_stats(descendant_pids(root_pid))
+
+
+# Worst-outcome ranking for sticky report aggregation: a later
+# passing phase (e.g. pytest teardown) must never erase an
+# earlier failure (call) for the same test.
+_OUTCOME_RANK = {
+    "passed": 0,
+    "skipped": 1,
+    "xfailed": 1,
+    "xpassed": 0,
+    "failed": 2,
+    "error": 2,
+}
+
+
+@dataclass
+class ReportTally:
+    """Per-file aggregation of streamed report events."""
+
+    outcomes: dict[str, str] = field(default_factory=dict)  # test -> worst
+    failures: list[str] = field(default_factory=list)  # "nodeid: message"
+    file_done: bool = False
+    file_done_passed: bool | None = None
+
+    def record(self, test_id: str, outcome: str) -> None:
+        current = self.outcomes.get(test_id, "passed")
+        if _OUTCOME_RANK.get(outcome, 0) > _OUTCOME_RANK.get(current, 0):
+            self.outcomes[test_id] = outcome
+        elif test_id not in self.outcomes:
+            self.outcomes[test_id] = outcome
+
+    def worst(self) -> str:
+        if not self.outcomes:
+            return "passed"
+        return max(
+            self.outcomes.values(),
+            key=lambda o: _OUTCOME_RANK.get(o, 0),
+        )
+
+    def counts(self) -> str:
+        passed = sum(1 for o in self.outcomes.values() if o == "passed")
+        failed = sum(1 for o in self.outcomes.values() if o == "failed")
+        skipped = sum(
+            1 for o in self.outcomes.values() if o in ("skipped", "xfailed")
+        )
+        return f"{passed} passed, {failed} failed, {skipped} skipped"
+
+
 class RunError(Exception):
     """A fixture step failed; the run cannot proceed."""
 
@@ -160,6 +326,8 @@ class Engine:
         self._pty_waiters: dict[str, asyncio.Task[int]] = {}
         self._run_counter = 0
         self._current_sessionid = ""
+        # node_id -> (root pid to watch, write_bytes at start)
+        self._stat_baselines: dict[str, tuple[int, int]] = {}
         self._build_nodes()
 
     # -- node/state bookkeeping ----------------------------------------
@@ -180,6 +348,10 @@ class Engine:
             aid = Config.action_id(action)
             label = action["name"]
             self.nodes[aid] = NodeState(aid, label)
+        for page in self.config.pages:
+            pid = Config.page_id(page)
+            leaf = Config.page_parts(page)[-1]
+            self.nodes[pid] = NodeState(pid, leaf)
 
     def _emit(self, kind: str, node_id: str, line: str) -> None:
         node = self.nodes.get(node_id)
@@ -194,6 +366,67 @@ class Engine:
         node.pending_reason = None
         node.exit_code = None
         return time.monotonic()
+
+    def _note_process(self, node_id: str, pid: int | None) -> None:
+        """Remember a node's process root for live/last-run stats."""
+        if pid is None:
+            return
+        baseline = pid_stats(pid).write_bytes
+        self._stat_baselines[node_id] = (pid, baseline)
+
+    def _record_disk_write(self, node: NodeState) -> None:
+        entry = self._stat_baselines.pop(node.node_id, None)
+        if entry is None:
+            return
+        pid, baseline = entry
+        current = stats_for_root(pid).write_bytes
+        node.last_disk_write = max(0, current - baseline)
+
+    def node_stats(self, node_id: str) -> ProcStats | None:
+        """Live stats for whatever processes are bound to a node."""
+        if node_id.startswith("fixture:"):
+            name = node_id.split(":", 1)[1]
+            proc = self._bg.get(name)
+            if proc is not None:
+                return stats_for_root(proc.pid)
+            return None
+        if node_id.startswith("session:"):
+            session = self.sessions.get(node_id)
+            if session is None:
+                return None
+            if session.master_fd is not None:
+                pid = self._pty_procs.get(node_id)
+                return stats_for_root(pid) if pid else None
+            if session.proc is not None:
+                return stats_for_root(session.proc.pid)
+            return None
+        if node_id.startswith("action:"):
+            live = [
+                s
+                for s in self.sessions.values()
+                if s.action_id == node_id and s.ended_at is None
+            ]
+            if not live:
+                return None
+            combined = ProcStats()
+            for session in live:
+                one = self.node_stats(session.session_id)
+                if one is not None:
+                    combined.cpu_seconds += one.cpu_seconds
+                    combined.rss_bytes += one.rss_bytes
+                    combined.write_bytes += one.write_bytes
+                    combined.processes += one.processes
+            return combined
+        if node_id.startswith(("group:", "test:")):
+            entry = self._stat_baselines.get(node_id)
+            if entry is not None:
+                return stats_for_root(entry[0])
+            # While running, the foreground child belongs to the
+            # currently-running node; attribute it to the group.
+            if self._child is not None and node_id.startswith("group:"):
+                return stats_for_root(self._child.pid)
+            return None
+        return None
 
     def _mark_pending(self, node: NodeState, reason: str) -> None:
         node.status = Status.PENDING
@@ -267,6 +500,7 @@ class Engine:
                 self._clear_pending(node)
 
     def _finish(self, node: NodeState, started: float, exit_code: int) -> None:
+        self._record_disk_write(node)
         node.duration = time.monotonic() - started
         node.last_ran = time.time()
         node.exit_code = exit_code
@@ -368,11 +602,24 @@ class Engine:
             "line", node_id, f"$ {command}" + ("  [sudo]" if sudo else "")
         )
         argv: list[str]
+        password: str | None = None
         if sudo:
-            # sudo -S reads the password from stdin; the command runs
-            # under bash -c so pipes/redirects in the TOML string work.
-            # The password is written to the child's stdin pipe only,
-            # never through argv and never logged.
+            # Fetch the password BEFORE spawning: no half-started
+            # sudo sitting on a pipe, and the prompt/log line is
+            # visible before anything can block. sudo -S then reads
+            # it from stdin; the command runs under bash -c so
+            # pipes/redirects in the TOML string work. The password
+            # is written to the child's stdin pipe only, never
+            # through argv and never logged.
+            if self._sudo_password is None:
+                self._emit(
+                    "line",
+                    node_id,
+                    "[sudo] password required (prompting…)",
+                )
+            password = await self._get_sudo_password()
+            if password is None:
+                raise RunError("sudo password not supplied")
             argv = ["sudo", "-S", "-p", "", "--", "/bin/bash", "-c", command]
         else:
             argv = ["/bin/bash", "-c", command]
@@ -386,8 +633,7 @@ class Engine:
             start_new_session=True,
         )
         if sudo:
-            password = await self._get_sudo_password()
-            if password is None or proc.stdin is None:
+            if proc.stdin is None or password is None:
                 await self._kill_group(proc)
                 raise RunError("sudo password not supplied")
             try:
@@ -428,6 +674,18 @@ class Engine:
         if buffer:
             self._emit("line", node_id, buffer.rstrip("\r"))
 
+    async def _wait_for_exit(
+        self, proc: asyncio.subprocess.Process, timeout: float
+    ) -> int | None:
+        """Exit code, or None on timeout. Pipe-EOF independent."""
+        deadline = time.monotonic() + timeout
+        while True:
+            if proc.returncode is not None:
+                return proc.returncode
+            if time.monotonic() >= deadline:
+                return None
+            await asyncio.sleep(0.05)
+
     async def _run_command(
         self,
         command: str,
@@ -442,19 +700,37 @@ class Engine:
         for attempt in range(attempts):
             proc = await self._spawn(command, node_id, env, sudo)
             self._child = proc
+            self._note_process(node_id, proc.pid)
             try:
                 drain = asyncio.create_task(self._drain(proc, node_id))
-                try:
-                    last_code = await asyncio.wait_for(proc.wait(), timeout)
-                except TimeoutError:
+                # NOTE: proc.wait() also waits for pipe EOF in
+                # CPython's transport, so a background grandchild
+                # holding stdout would block it forever even after
+                # the command itself exited. Poll returncode (set
+                # on exit, pipe-independent) against the deadline
+                # instead; the drain grace below handles the rest.
+                last_code = await self._wait_for_exit(proc, timeout)
+                if last_code is None:
                     self._emit(
                         "line", node_id, f"[timeout after {timeout:.0f}s]"
                     )
                     await self._kill_group(proc)
-                    last_code = await proc.wait()
-                    if last_code == 0:
+                    last_code = await self._wait_for_exit(proc, STOP_GRACE + 2)
+                    if last_code is None or last_code == 0:
                         last_code = 124
-                await drain
+                # The command has exited; drain only what is already
+                # buffered. A background grandchild that inherited
+                # stdout (daemonised helpers) must not hold us here
+                # forever waiting for pipe EOF that never comes.
+                try:
+                    await asyncio.wait_for(drain, timeout=2.0)
+                except TimeoutError:
+                    drain.cancel()
+                    self._emit(
+                        "line",
+                        node_id,
+                        "[output continues in background; not waiting for it]",
+                    )
             finally:
                 if self._child is proc:
                     self._child = None
@@ -475,11 +751,7 @@ class Engine:
             os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
         except (ProcessLookupError, PermissionError):
             return
-        try:
-            await asyncio.wait_for(proc.wait(), STOP_GRACE)
-        except TimeoutError:
-            pass
-        else:
+        if await self._wait_for_exit(proc, STOP_GRACE) is not None:
             return
         try:
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
@@ -646,6 +918,7 @@ class Engine:
                 command_sudo(start),
             )
             self._bg[name] = proc
+            self._note_process(node_id, proc.pid)
             asyncio.create_task(self._drain(proc, node_id))
             detect_timeout = float(
                 fixture.get("detect_timeout", DEFAULT_DETECT_TIMEOUT)
@@ -698,6 +971,34 @@ class Engine:
     async def teardown_all(self) -> bool:
         return await self.teardown_fixtures(list(self.config.fixtures))
 
+    async def start_fixture(self, name: str) -> None:
+        """Bring one fixture up fresh (with its dependencies)."""
+        if name not in self.config.fixtures:
+            raise RunError(f"unknown fixture: {name}")
+        wanted = self.config.fixture_order([name])
+        async with self._lock:
+            self._stopped = False
+            self._mark_pending(
+                self.nodes[f"fixture:{name}"],
+                f"starting fixture {name}",
+            )
+            try:
+                for dep in wanted:
+                    await self._ensure_fixture_locked(dep, reuse_running=False)
+            except RunError:
+                node = self.nodes[f"fixture:{name}"]
+                if node.status is Status.PENDING:
+                    node.status = Status.FAILED
+                    node.pending_reason = None
+                raise
+
+    async def stop_fixture(self, name: str) -> bool:
+        """Tear down one fixture only; verify via detect= after."""
+        if name not in self.config.fixtures:
+            raise RunError(f"unknown fixture: {name}")
+        async with self._lock:
+            return await self._fixture_teardown_locked(name)
+
     # -- running tests ------------------------------------------------------
 
     def _new_run_sessionid(self) -> str:
@@ -746,6 +1047,7 @@ class Engine:
         done: asyncio.Event,
         seen_files: set[str],
     ) -> None:
+        tallies: dict[str, ReportTally] = {}
         offset = 0
         buffer = ""
         while not done.is_set():
@@ -765,9 +1067,13 @@ class Engine:
                     buffer += data.decode(errors="replace")
                     while "\n" in buffer:
                         line, buffer = buffer.split("\n", 1)
-                        self._handle_report_line(group_name, line, seen_files)
+                        self._handle_report_line(
+                            group_name, line, seen_files, tallies
+                        )
             await asyncio.sleep(0.2)
-        # Final drain after the run ends.
+        # Final drain after the run ends, then reconcile every file
+        # from its tally (definitive statuses; provisional pending
+        # files that never produced a definitive event stay as-is).
         try:
             with path.open("rb") as handle:
                 handle.seek(offset)
@@ -776,10 +1082,16 @@ class Engine:
             pass
         for line in buffer.splitlines():
             if line.strip():
-                self._handle_report_line(group_name, line, seen_files)
+                self._handle_report_line(group_name, line, seen_files, tallies)
+        for rel, tally in tallies.items():
+            self._reconcile_report_tally(group_name, rel, tally)
 
     def _handle_report_line(
-        self, group_name: str, line: str, seen_files: set[str]
+        self,
+        group_name: str,
+        line: str,
+        seen_files: set[str],
+        tallies: dict[str, ReportTally] | None = None,
     ) -> None:
         try:
             event = json.loads(line)
@@ -788,7 +1100,7 @@ class Engine:
         if not isinstance(event, dict):
             return
         file_value = event.get("file") or event.get("location")
-        if isinstance(file_value, list):  # pytest-reportlog "location"?:
+        if isinstance(file_value, list):  # pytest-reportlog location
             file_value = file_value[0] if file_value else None
         outcome = event.get("outcome") or event.get("status")
         is_file_done = (
@@ -796,7 +1108,12 @@ class Engine:
             or event.get("event") == "file_done"
         )
         if not isinstance(file_value, str) or not file_value:
-            return
+            # nodeid-only events (some reporters): derive the file.
+            nodeid = event.get("nodeid")
+            if isinstance(nodeid, str) and "::" in nodeid:
+                file_value = nodeid.split("::", 1)[0]
+            else:
+                return
         rel = self._report_rel_path(group_name, file_value)
         if rel is None:
             return
@@ -804,30 +1121,117 @@ class Engine:
         node = self.nodes.get(f"test:{group_name}:{rel}")
         if node is None:
             return
-        if is_file_done or outcome in (
-            "passed",
-            "failed",
-            "skipped",
-            "xfailed",
-            "xpassed",
-        ):
-            if outcome in ("skipped", "xfailed", "xpassed"):
-                node.status = Status.SKIPPED
-            elif (
-                outcome == "failed"
-                or is_file_done
-                and event.get("passed") is False
-            ):
-                node.status = Status.FAILED
-            elif outcome == "passed" or is_file_done:
-                node.status = Status.PASSED
+        if tallies is None:
+            tallies = {}
+        tally = tallies.setdefault(rel, ReportTally())
+        nodeid = event.get("nodeid")
+        test_id = nodeid if isinstance(nodeid, str) and nodeid else rel
+        if is_file_done:
+            tally.file_done = True
+            tally.file_done_passed = event.get("passed") is not False
+            self._reconcile_report_tally(group_name, rel, tally)
+            return
+        if outcome not in _OUTCOME_RANK:
+            return
+        tally.record(test_id, outcome)
+        if outcome == "failed":
+            message = self._crash_message(event)
+            entry = f"{test_id}: {message}" if message else test_id
+            if entry not in tally.failures:
+                tally.failures.append(entry)
+            # Say *which* test failed, in the file's own log.
+            self._emit("line", node.node_id, f"[report] FAILED {entry}")
+            node.failures = list(tally.failures)
+            node.status = Status.FAILED
             node.pending_reason = None
             node.last_ran = time.time()
-            node.exit_code = 0 if node.status is Status.PASSED else 1
+            node.exit_code = 1
+            self._emit("state", node.node_id, "[report: failed]")
+            return
+        # Provisional: never claim "passed" mid-run — pytest sends
+        # setup/call/teardown per test, and a later phase may fail.
+        # Nor may a passing phase demote a file already known failed.
+        node.failures = list(tally.failures)
+        if tally.failures:
+            node.status = Status.FAILED
+            node.pending_reason = None
+            node.exit_code = 1
+            node.last_ran = time.time()
+            self._emit("state", node.node_id, "[report: failed]")
+            return
+        node.status = Status.PENDING
+        node.pending_reason = tally.counts()
+        node.last_ran = time.time()
+        self._emit("state", node.node_id, f"[report: {tally.counts()}]")
+
+    @staticmethod
+    def _crash_message(event: dict) -> str:
+        longrepr = event.get("longrepr")
+        if isinstance(longrepr, dict):
+            crash = longrepr.get("reprcrash")
+            if isinstance(crash, dict):
+                message = crash.get("message")
+                if isinstance(message, str) and message.strip():
+                    return message.strip().splitlines()[0][:200]
+            entries = longrepr.get("reprentries")
+            if isinstance(entries, list):
+                for entry in entries:
+                    if isinstance(entry, dict):
+                        lines = entry.get("lines")
+                        if isinstance(lines, list):
+                            for text in reversed(lines):
+                                if isinstance(text, str) and text.strip():
+                                    return text.strip()[:200]
+        if isinstance(longrepr, str) and longrepr.strip():
+            return longrepr.strip().splitlines()[-1][:200]
+        return ""
+
+    def _reconcile_report_tally(
+        self, group_name: str, rel: str, tally: ReportTally
+    ) -> None:
+        """Definitive per-file status from its aggregated tally."""
+        node = self.nodes.get(f"test:{group_name}:{rel}")
+        if node is None:
+            return
+        if tally.file_done and tally.file_done_passed is not None:
+            status = Status.PASSED if tally.file_done_passed else Status.FAILED
+            # A recorded failure always wins over a passing flag.
+            if tally.failures:
+                status = Status.FAILED
+        else:
+            worst = tally.worst()
+            if worst == "failed":
+                status = Status.FAILED
+            elif worst in ("skipped", "xfailed"):
+                status = (
+                    Status.SKIPPED
+                    if tally.outcomes
+                    and all(
+                        o in ("skipped", "xfailed")
+                        for o in tally.outcomes.values()
+                    )
+                    else Status.PASSED
+                )
+            else:
+                status = Status.PASSED
+        if tally.failures:
+            status = Status.FAILED
+        changed = node.status is not status
+        node.status = status
+        node.pending_reason = None
+        node.failures = list(tally.failures)
+        node.last_ran = time.time()
+        node.exit_code = 0 if status is Status.PASSED else 1
+        if status is Status.PASSED:
+            node.last_passed = node.last_ran
+        self._emit(
+            "state", node.node_id, f"[report: {status} {tally.counts()}]"
+        )
+        if changed:
             self._emit(
-                "state",
+                "line",
                 node.node_id,
-                f"[report: {outcome or 'file_done'}]",
+                f"[report] file {status}: {tally.counts()}",
             )
 
     def _report_rel_path(self, group_name: str, reported: str) -> str | None:
@@ -942,6 +1346,11 @@ class Engine:
         run_many = group.get("run_many", group.get("run"))
         started = self._begin(group_node)
         if files is None and run_many is not None:
+            for name in all_files:
+                tid = f"test:{group_name}:{name}"
+                existing = self.nodes.get(tid)
+                if existing is not None:
+                    existing.failures = []
             command = self.config.expand(run_many, group, sessionid=sessionid)
             code = await self._run_command(
                 command,
@@ -970,6 +1379,7 @@ class Engine:
                 if node is None:
                     node = NodeState(tid, name)
                     self.nodes[tid] = node
+                node.failures = []
                 file_started = self._begin(node)
                 command = self.config.expand(
                     run_one, group, [name], sessionid=sessionid
@@ -1218,6 +1628,7 @@ class Engine:
         os.set_blocking(master_fd, False)
         session.master_fd = master_fd
         self._pty_procs[session.session_id] = pid
+        self._note_process(session.session_id, pid)
         pending = session._pending_password
         if pending:
             try:
@@ -1294,6 +1705,7 @@ class Engine:
         ):
             if store is None:
                 continue
+            self._record_disk_write(store)
             store.duration = session.elapsed()
             store.exit_code = code
             store.last_ran = session.started_wall

@@ -224,3 +224,28 @@ cmd = """
 killall kmakefiletest 2>/dev/null || true
 docker compose -f docker/docker-compose.yaml exec -T kaithem-dev sh -c 'killall kmakefiletest 2>/dev/null; true' || true
 """
+
+# ---------------------------------------------------------------- pages
+# Help pages in the sidebar tree. `page` is only the shortcut label
+# path; `path` is the real file/dir. Markdown links resolve against
+# the real filesystem, never against the shortcut path.
+
+[[pages]]
+page = "Test runner"
+path = "docs/testrunner"
+
+[[pages]]
+page = "Test runner/Quick start"
+path = "docs/testrunner/quickstart.md"
+
+[[pages]]
+page = "Test runner/Concepts"
+path = "docs/testrunner/concepts.md"
+
+[[pages]]
+page = "Test runner/tests.toml reference"
+path = "docs/testrunner/toml-reference.md"
+
+[[pages]]
+page = "Test runner/Troubleshooting"
+path = "docs/testrunner/troubleshooting.md"
