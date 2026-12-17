@@ -1,0 +1,22 @@
+#!/usr/bin/env -S uv run --script
+# SPDX-License-Identifier: GPL-3.0-or-later
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["textual>=8"]
+# ///
+"""Test runner entry point: TUI by default, CLI subcommands for Make.
+
+Run via ``uv run scripts/run-tests ...`` or directly
+(``scripts/run-tests``); uv provisions textual from the PEP 723
+header above.  See tests.toml and scripts/testrunner/.
+"""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from testrunner.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

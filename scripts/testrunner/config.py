@@ -1,0 +1,373 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""TOML config for the test runner: fixtures, test groups, schema.
+
+The TOML file is *trusted input*: command strings are executed with
+``bash -c``.  Nothing here sanitizes commands; the file is meant to be
+committed next to the tests it runs.
+
+A command is either a plain string, or an object for privileged steps::
+
+    run = { cmd = "bash scripts/setup.sh", sudo = "root" }
+
+``sudo = "root"`` runs the command via ``sudo -S``; the password is fed on
+stdin from a provider callback (see engine.SudoPasswordProvider) and kept
+only in RAM.  It is never written to a file or echoed to a log.
+
+Template substitution in group commands: ``%r`` = runner wrapper,
+``%f`` = file(s) (``shlex.quote``d), ``%%`` = literal ``%``.
+"""
+
+import glob
+import shlex
+import tomllib
+from pathlib import Path
+from typing import TypedDict, cast
+
+CONFIG_FILENAME = "tests.toml"
+
+FIXTURE_KEYS = {
+    "depends",
+    "run",
+    "start",
+    "detect",
+    "teardown",
+    "timeout",
+    "detect_timeout",
+    "env",
+}
+GROUP_KEYS = {
+    "runner",
+    "pattern",
+    "patterns",
+    "run_one",
+    "run_many",
+    "run",
+    "depends",
+    "parallel",
+    "exclusive",
+    "teardown_after",
+    "timeout",
+    "env",
+}
+COMMAND_KEYS = {"cmd", "sudo"}
+MAX_QUOTED = 60  # max chars of a file path shown quote-free in templates
+
+
+class ConfigError(Exception):
+    """The TOML config is invalid."""
+
+
+class CommandSpec(TypedDict, total=False):
+    cmd: str
+    sudo: str  # only "root" is supported for now
+
+
+class FixtureDef(TypedDict, total=False):
+    depends: list[str]
+    run: str | CommandSpec
+    start: str | CommandSpec
+    detect: str | CommandSpec
+    teardown: str | CommandSpec
+    timeout: float
+    detect_timeout: float
+    env: dict[str, str]
+
+
+class GroupDef(TypedDict, total=False):
+    runner: str
+    pattern: str
+    patterns: list[str]
+    run_one: str | CommandSpec
+    run_many: str | CommandSpec
+    run: str | CommandSpec
+    depends: list[str]
+    parallel: bool
+    exclusive: bool
+    teardown_after: list[str]
+    timeout: float
+    env: dict[str, str]
+
+
+def command_text(command: str | CommandSpec) -> str:
+    """Return the shell text of a command (string or object form)."""
+    if isinstance(command, str):
+        return command
+    return command["cmd"]
+
+
+def command_sudo(command: str | CommandSpec | None) -> bool:
+    """True if the command is an object form requesting sudo."""
+    return isinstance(command, dict) and "sudo" in command
+
+
+class Config:
+    """Validated test-runner config loaded from a TOML file."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.root = path.resolve().parent
+        with path.open("rb") as handle:
+            raw: dict = tomllib.load(handle)
+        self.raw = raw
+        self.fixtures: dict[str, FixtureDef] = {}
+        self.groups: dict[str, GroupDef] = {}
+        self.run_all: list[str] = []
+        self._load(raw)
+
+    # -- loading / validation -------------------------------------------
+
+    def _load(self, raw: dict) -> None:
+        for key in raw:
+            if key not in ("fixtures", "testgroups", "run_all"):
+                raise ConfigError(f"unknown top-level key: {key!r}")
+        self.fixtures = cast(
+            "dict[str, FixtureDef]",
+            self._section(raw.get("fixtures", {}), FIXTURE_KEYS, "fixtures"),
+        )
+        self.groups = cast(
+            "dict[str, GroupDef]",
+            self._section(raw.get("testgroups", {}), GROUP_KEYS, "testgroups"),
+        )
+        run_all = raw.get("run_all", [])
+        if not isinstance(run_all, list) or not _str_list(run_all):
+            raise ConfigError("run_all must be a list of group names")
+        self.run_all = list(run_all)
+        for name in self.run_all:
+            if name not in self.groups:
+                raise ConfigError(f"run_all references unknown group: {name!r}")
+        for name, fixture in self.fixtures.items():
+            self._validate_fixture(name, fixture)
+        for name, group in self.groups.items():
+            self._validate_group(name, group)
+        self._check_cycles()
+
+    @staticmethod
+    def _section(
+        value: object, allowed: set[str], section: str
+    ) -> dict[str, dict]:
+        if not isinstance(value, dict):
+            raise ConfigError(f"[{section}] must be a table")
+        for name, body in value.items():
+            if not isinstance(body, dict):
+                raise ConfigError(f"[{section}.{name}] must be a table")
+            for key in body:
+                if key not in allowed:
+                    raise ConfigError(
+                        f"[{section}.{name}] unknown key: {key!r}"
+                    )
+        return value
+
+    def _validate_fixture(self, name: str, fixture: FixtureDef) -> None:
+        depends = _as_list(fixture.get("depends"), "depends")
+        fixture["depends"] = depends
+        for dep in depends:
+            if dep not in self.fixtures:
+                raise ConfigError(
+                    f"[fixtures.{name}] unknown dependency: {dep!r}"
+                )
+        for key in ("run", "start", "detect", "teardown"):
+            if key in fixture:
+                _validate_command(fixture[key], f"fixtures.{name}.{key}")
+        if "start" in fixture and "detect" not in fixture:
+            raise ConfigError(
+                f"[fixtures.{name}] start= requires detect= "
+                "(how would we know it is ready?)"
+            )
+        if "env" in fixture and not _str_dict(fixture["env"]):
+            raise ConfigError(f"[fixtures.{name}] env must be strings")
+
+    def _validate_group(self, name: str, group: GroupDef) -> None:
+        depends = _as_list(group.get("depends"), "depends")
+        group["depends"] = depends
+        for dep in depends:
+            if dep not in self.fixtures:
+                raise ConfigError(
+                    f"[testgroups.{name}] unknown fixture: {dep!r}"
+                )
+        after = _as_list(group.get("teardown_after"), "teardown_after")
+        group["teardown_after"] = after
+        for dep in after:
+            if dep not in self.fixtures:
+                raise ConfigError(
+                    f"[testgroups.{name}] teardown_after unknown "
+                    f"fixture: {dep!r}"
+                )
+        pattern = group.get("pattern")
+        patterns = group.get("patterns")
+        if pattern is not None and patterns is not None:
+            raise ConfigError(
+                f"[testgroups.{name}] give pattern= or patterns=, not both"
+            )
+        if patterns is not None and not _str_list(patterns):
+            raise ConfigError(
+                f"[testgroups.{name}] patterns= must be a list of strings"
+            )
+        for key in ("run_one", "run_many", "run"):
+            if key in group:
+                _validate_command(group[key], f"testgroups.{name}.{key}")
+        if (
+            "run" not in group
+            and "run_one" not in group
+            and "run_many" not in group
+        ):
+            raise ConfigError(
+                f"[testgroups.{name}] needs run_one=, run_many= or run="
+            )
+        if "env" in group and not _str_dict(group["env"]):
+            raise ConfigError(f"[testgroups.{name}] env must be strings")
+
+    def _check_cycles(self) -> None:
+        visiting: set[str] = set()
+        done: set[str] = set()
+
+        def visit(name: str, trail: list[str]) -> None:
+            if name in done:
+                return
+            if name in visiting:
+                cycle = " -> ".join(trail + [name])
+                raise ConfigError(f"dependency cycle: {cycle}")
+            visiting.add(name)
+            for dep in self.fixtures[name].get("depends", []):
+                visit(dep, trail + [name])
+            visiting.discard(name)
+            done.add(name)
+
+        for name in self.fixtures:
+            visit(name, [])
+
+    # -- queries ----------------------------------------------------------
+
+    @staticmethod
+    def find_config(start: Path | None = None) -> "Config":
+        """Load tests.toml from start dir or cwd, walking up parents."""
+        here = (start or Path.cwd()).resolve()
+        for directory in (here, *here.parents):
+            candidate = directory / CONFIG_FILENAME
+            if candidate.is_file():
+                return Config(candidate)
+        raise ConfigError(f"no {CONFIG_FILENAME} found from {here} upward")
+
+    def fixture_order(self, names: list[str]) -> list[str]:
+        """Topological order (dependencies first) of fixture names."""
+        ordered: list[str] = []
+        seen: set[str] = set()
+
+        def visit(name: str) -> None:
+            if name in seen:
+                return
+            seen.add(name)
+            for dep in self.fixtures[name].get("depends", []):
+                visit(dep)
+            ordered.append(name)
+
+        for name in names:
+            visit(name)
+        return ordered
+
+    def needed_fixtures(self, group_names: list[str]) -> list[str]:
+        """All fixtures the given groups (transitively) depend on."""
+        wanted: list[str] = []
+        for group in group_names:
+            wanted.extend(self.groups[group].get("depends", []))
+        return self.fixture_order(wanted)
+
+    def group_files(self, group: GroupDef) -> list[str]:
+        """Repo-relative files matched by the group's pattern(s)."""
+        patterns: list[str] = []
+        if "pattern" in group:
+            patterns = [group["pattern"]]
+        elif "patterns" in group:
+            patterns = list(group["patterns"])
+        files: list[str] = []
+        for pattern in patterns:
+            matches = glob.glob(pattern, root_dir=self.root, recursive=True)
+            for match in sorted(matches):
+                rel = Path(match).as_posix()
+                if rel not in files:
+                    files.append(rel)
+        return files
+
+    def expand(
+        self,
+        template: str | CommandSpec,
+        group: GroupDef,
+        files: list[str] | None = None,
+    ) -> str:
+        """Expand %r/%f/%% in a command template for a group.
+
+        If the template has no %r, the runner (if any) is prepended.
+        %f expands to the shlex-quoted file list (empty if files=None
+        and the template is a run_many-style command).
+        """
+        text = command_text(template)
+        runner = group.get("runner", "")
+        files = files or []
+        quoted = " ".join(shlex.quote(name) for name in files)
+        out: list[str] = []
+        index = 0
+        used_runner = False
+        while index < len(text):
+            char = text[index]
+            if char == "%" and index + 1 < len(text):
+                nxt = text[index + 1]
+                if nxt == "%":
+                    out.append("%")
+                    index += 2
+                    continue
+                if nxt == "r":
+                    out.append(runner)
+                    used_runner = True
+                    index += 2
+                    continue
+                if nxt == "f":
+                    out.append(quoted)
+                    index += 2
+                    continue
+            out.append(char)
+            index += 1
+        result = "".join(out).strip()
+        if runner and not used_runner:
+            result = f"{runner} {result}".strip()
+        return result
+
+
+def _str_list(value: object) -> bool:
+    return isinstance(value, list) and all(
+        isinstance(item, str) for item in value
+    )
+
+
+def _str_dict(value: object) -> bool:
+    return isinstance(value, dict) and all(
+        isinstance(key, str) and isinstance(item, str)
+        for key, item in value.items()
+    )
+
+
+def _as_list(value: object, key: str) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    if _str_list(value):
+        return [str(item) for item in cast("list[object]", value)]
+    raise ConfigError(f"{key}= must be a string or list of strings")
+
+
+def _validate_command(command: object, where: str) -> None:
+    if isinstance(command, str):
+        if not command.strip():
+            raise ConfigError(f"{where}: empty command")
+        return
+    if isinstance(command, dict):
+        for key in command:
+            if key not in COMMAND_KEYS:
+                raise ConfigError(f"{where}: unknown key {key!r}")
+        text = command.get("cmd")
+        if not isinstance(text, str) or not text.strip():
+            raise ConfigError(f"{where}: object command needs cmd=")
+        sudo = command.get("sudo")
+        if sudo is not None and sudo != "root":
+            raise ConfigError(f"{where}: sudo must be 'root', got {sudo!r}")
+        return
+    raise ConfigError(f"{where}: command must be a string or object")

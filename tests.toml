@@ -1,0 +1,145 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Test-runner configuration. TRUSTED file: every command below runs via
+# bash -c. Object commands { cmd = ..., sudo = "root" } run through
+# `sudo -S`; the password is prompted once, kept in RAM only, and
+# never written to disk or shown in a log.
+#
+# Port of the old Makefile dev-run-all-tests /
+# dev-run-playwright-against-production-app / dev-run-bluetooth-test
+# recipes. Container behavior is unchanged: Playwright runs in its
+# compose service, pytest and the test server run via `exec` inside
+# the dev/app containers (host networking, so :8002 is shared).
+
+run_all = ["playwright", "pytest", "coverage-html", "playwright-clean"]
+
+# ---------------------------------------------------------------- fixtures
+
+[fixtures.devcontainer]
+# Compose override (group_add GIDs) + cache dirs the old Makefile made
+# before every run. Idempotent; safe to re-run fresh each time.
+run = """
+bash scripts/render-compose-override.sh
+mkdir -p .kaithem-podman-storage-in-container .kaithem-podman-storage
+mkdir -p .kaithem-web-resources-cache-in-container
+mkdir -p .kaithem-hf-cache-in-container
+mkdir -p /dev/shm/kaithem_tests/.cache/web-resources
+mkdir -p /dev/shm/kaithem_tests/.cache/huggingface_hub
+mkdir -p /dev/shm/kaithem_test_env/.cache/web-resources
+mkdir -p /dev/shm/kaithem_test_env/.cache/huggingface_hub
+docker compose -f docker/docker-compose.yaml up -d --no-build kaithem-dev
+"""
+detect = "docker compose -f docker/docker-compose.yaml ps --status running kaithem-dev | grep -q kaithem-dev"
+teardown = "docker compose -f docker/docker-compose.yaml stop kaithem-dev"
+
+[fixtures.prodcontainer]
+run = """
+bash scripts/render-compose-override.sh
+docker compose -f docker/docker-compose.yaml up -d --no-build kaithem
+"""
+detect = "docker compose -f docker/docker-compose.yaml ps --status running kaithem | grep -q kaithem"
+teardown = "docker compose -f docker/docker-compose.yaml stop kaithem"
+
+[fixtures.bt]
+# Virtual Bluetooth controllers (sudo). run= is setup, teardown= is the
+# matching undo; detect= checks the setup script's runtime marker file.
+depends = []
+run = { cmd = "bash scripts/virtual-bluetooth-teardown.sh; bash scripts/virtual-bluetooth-setup.sh", sudo = "root" }
+detect = "test -f ${KAITHEM_BT_RUNTIME_DIR:-/tmp/kaithem-bt}/env.json"
+teardown = { cmd = "bash scripts/virtual-bluetooth-teardown.sh", sudo = "root" }
+
+[fixtures.appserver]
+# Dev test server inside kaithem-dev, under coverage (process title
+# kmakefiletest so teardown by name works exactly as in the Makefile).
+depends = "devcontainer"
+run = """
+docker compose -f docker/docker-compose.yaml exec -T kaithem-dev uv run coverage erase || true
+docker compose -f docker/docker-compose.yaml exec -T kaithem-dev sh -c 'killall -9 kmakefiletest 2>/dev/null; true' || true
+"""
+start = "docker compose -f docker/docker-compose.yaml exec -T kaithem-dev pw-jack uv run coverage run testing_server.py --process-title kmakefiletest > /dev/shm/kmakefiletest.log 2>&1"
+detect = "curl -fsS http://localhost:8002 >/dev/null 2>&1"
+detect_timeout = 180
+teardown = "docker compose -f docker/docker-compose.yaml exec -T kaithem-dev sh -c 'killall kmakefiletest 2>/dev/null; sleep 1; killall -w kmakefiletest 2>/dev/null; true' || true"
+
+[fixtures.appserver-host]
+# Host test server used by the Bluetooth Playwright test (the old
+# run-bluetooth-test.sh ran it directly with .venv python).
+run = "killall -9 km-bt-test-server 2>/dev/null || true"
+start = ".venv/bin/python testing_server.py --process-title km-bt-test-server > /dev/shm/km-bt-test-server.log 2>&1"
+detect = "curl -fsS http://127.0.0.1:8002 >/dev/null 2>&1"
+detect_timeout = 120
+teardown = "killall km-bt-test-server 2>/dev/null || true"
+
+[fixtures.appserver-clean]
+# Clean-venv host server (no dev deps), as in the old Makefile rerun.
+run = "killall -9 kmakefiletest 2>/dev/null || true"
+start = "UV_PROJECT_ENVIRONMENT=.test_venvs/.venv_clean_no_dev pw-jack uv run --python=/usr/bin/python3 --no-dev testing_server.py --process-title kmakefiletest > /dev/shm/kmakefiletest.log 2>&1"
+detect = "curl -fsS http://localhost:8002 >/dev/null 2>&1"
+detect_timeout = 180
+teardown = "killall kmakefiletest 2>/dev/null || true"
+
+[fixtures.appserver-prod]
+# Production image server inside the kaithem (app) container.
+depends = "prodcontainer"
+run = "docker compose -f docker/docker-compose.yaml exec -T kaithem sh -c 'killall -9 kmakefiletest 2>/dev/null; true' || true"
+start = "docker compose -f docker/docker-compose.yaml exec -T kaithem pw-jack kaithem --process-title kmakefiletest --set-admin-password=test-admin-password > /dev/shm/kmakefiletest.log 2>&1" #pragma: allowlist secret
+detect = "curl -fsS http://localhost:8002 >/dev/null 2>&1"
+detect_timeout = 180
+teardown = "docker compose -f docker/docker-compose.yaml exec -T kaithem sh -c 'killall kmakefiletest 2>/dev/null; sleep 1; killall -w kmakefiletest 2>/dev/null; true' || true"
+
+# ---------------------------------------------------------------- test groups
+
+[testgroups.playwright]
+runner = "docker compose -f docker/docker-compose.yaml run --rm --remove-orphans playwright npx playwright"
+pattern = "playwright/test-*.spec.ts"
+run_one = "%r test %f --reporter=list --workers 1"
+# ${PLAYWRIGHT_RUN_ONLY} is expanded by bash (Makefile exported it, or
+# set it in your shell before `make dev-run-all-tests`).
+run_many = "%r test ${PLAYWRIGHT_RUN_ONLY} --reporter=html --workers 1 --max-failures 5"
+depends = ["appserver", "bt"]
+# The dev server + virtual BT controllers belong to this phase only:
+# pytest below runs with the app already torn down, as before.
+teardown_after = ["appserver", "bt"]
+exclusive = true
+parallel = false
+
+[testgroups.pytest]
+runner = "docker compose -f docker/docker-compose.yaml exec -T kaithem-dev"
+pattern = "kaithem/src/tests/test_*.py"
+run_one = "%r uv run coverage run --append -m pytest -vs %f"
+run_many = "%r uv run coverage run --append -m pytest -vs"
+depends = "devcontainer"
+exclusive = true
+parallel = false
+
+[testgroups.coverage-html]
+runner = "docker compose -f docker/docker-compose.yaml exec -T kaithem-dev"
+run_many = "%r uv run coverage html -i; echo Coverage report: htmlcov/index.html"
+depends = "devcontainer"
+exclusive = true
+
+[testgroups.playwright-clean]
+runner = "docker compose -f docker/docker-compose.yaml run --rm --remove-orphans playwright npx playwright"
+pattern = "playwright/test-*.spec.ts"
+run_one = "%r test %f --reporter=list --workers 1"
+run_many = "%r test --reporter=html --workers 1 --max-failures 3"
+depends = "appserver-clean"
+teardown_after = ["appserver-clean"]
+exclusive = true
+parallel = false
+
+[testgroups.playwright-prod]
+runner = "docker compose -f docker/docker-compose.yaml run --rm --remove-orphans playwright npx playwright"
+pattern = "playwright/test-*.spec.ts"
+run_one = "%r test %f --reporter=list --workers 1"
+run_many = "%r test --reporter=html --workers 1 --max-failures 1"
+depends = "appserver-prod"
+teardown_after = ["appserver-prod"]
+exclusive = true
+parallel = false
+
+[testgroups.playwright-bluetooth]
+runner = "docker compose -f docker/docker-compose.yaml run --rm --remove-orphans playwright npx playwright"
+run_one = "%r test playwright/test-bluetooth-console.spec.ts --reporter=list --workers 1"
+depends = ["appserver-host", "bt"]
+teardown_after = ["appserver-host", "bt"]
+exclusive = true

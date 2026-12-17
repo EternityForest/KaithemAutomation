@@ -181,81 +181,31 @@ bluetooth-virtual-teardown: # Remove virtual controllers and their settings
 
 .PHONY: dev-run-bluetooth-test
 dev-run-bluetooth-test: # Run only the Bluetooth console Playwright test
-	@bash scripts/run-bluetooth-test.sh
+	@scripts/run-tests run playwright-bluetooth
+
+
+# Visual test dashboard (Textual TUI). Fixtures stay up after a run
+# for debugging; tear them down with `t` in the TUI or
+# `make dev-teardown-test-fixtures`.
+.PHONY: dev-run-tests-ui
+dev-run-tests-ui: # Open the test-runner TUI
+	@scripts/run-tests
+
+.PHONY: dev-teardown-test-fixtures
+dev-teardown-test-fixtures: # Tear down all test fixtures (servers, BT, containers)
+	@scripts/run-tests teardown
 
 
 .PHONY: dev-run-all-tests
 dev-run-all-tests:
-	@bash scripts/render-compose-override.sh
-	@mkdir -p .kaithem-podman-storage-in-container
-	@mkdir -p .kaithem-podman-storage
-	@mkdir -p .kaithem-web-resources-cache-in-container .kaithem-hf-cache-in-container
-	@mkdir -p /dev/shm/kaithem_tests/.cache/web-resources /dev/shm/kaithem_tests/.cache/huggingface_hub
-	@mkdir -p /dev/shm/kaithem_test_env/.cache/web-resources /dev/shm/kaithem_test_env/.cache/huggingface_hub
-	@trap 'echo "Stopping all subprocesses..."; kill -9 0' EXIT INT TERM
-	@echo "Starting test server and running all playwright and pytest tests in active .venv"
-	@echo "Stopping any other process named coverage"
-	@killall -9 kmakefiletest
-	@killall -9 coverage
-	@sleep 1
-	@ ${IN_DEV_DOCKER} uv run coverage erase
-	@sudo bash scripts/virtual-bluetooth-teardown.sh
-	@sudo bash scripts/virtual-bluetooth-setup.sh
-	@ ${IN_DEV_DOCKER} pw-jack uv run coverage run testing_server.py --process-title kmakefiletest > /dev/shm/kmakefiletest.log &
-	@echo "Waiting for server to start"
-	@sleep 5
-	@echo "wgetting server to make sure it is up, this may take a minute"
-	@wget --retry-connrefused --waitretry=1 --read-timeout=20 --quiet --timeout=15 -t 0 http://localhost:8002
-	@echo "Running playwright tests"
-	@${PLAYWRIGHT} test ${PLAYWRIGHT_RUN_ONLY} --reporter=html  --workers 1 --max-failures 5
-	@sleep 5
-	@echo "Stopping server"
-	@killall kmakefiletest
-	@sleep 1
-	@killall -w kmakefiletest
-	@sleep 10
-	@sudo bash scripts/virtual-bluetooth-teardown.sh
-	@${IN_DEV_DOCKER} uv run coverage run --append -m pytest -vs
-	@${IN_DEV_DOCKER} uv run coverage html -i
-	@open htmlcov/index.html
-	@open playwright-report/index.html
-
-	@echo "Rerunning playwright tests in a clean venv without dev dependencies"
-
-	@UV_PROJECT_ENVIRONMENT=.test_venvs/.venv_clean_no_dev  pw-jack  uv run --python=/usr/bin/python3 --no-dev testing_server.py --process-title kmakefiletest  &
-	@wget --retry-connrefused --waitretry=1 --read-timeout=20 --quiet --timeout=15 -t 0 http://localhost:8002
-	@${PLAYWRIGHT} test --reporter=html  --workers 1 --max-failures 3
-
-	@echo "Finished running Kaithem test suite"
-	@echo "Stopping server"
-	@killall kmakefiletest
-	@sleep 10
-	@killall -9 kmakefiletest
+	@scripts/run-tests run-all
 
 # Tests should run on our locally built copy
 dev-run-playwright-against-production-app: export IMAGE_PREFIX=localhost:5000/
 
 .PHONY: dev-run-playwright-against-production-app
 dev-run-playwright-against-production-app:
-	@bash scripts/render-compose-override.sh
-	@trap 'echo "Stopping all subprocesses..."; kill -9 0' EXIT INT TERM
-	@echo "Starting test server and running all playwright and pytest tests in active .venv"
-	@echo "Stopping any other process named coverage"
-	@killall -9 kmakefiletest
-	@sleep 1
-	@ ${IN_APP_DOCKER} pw-jack kaithem --process-title kmakefiletest --set-admin-password=test-admin-password > /dev/shm/kmakefiletest.log &
-	@echo "Waiting for server to start"
-	@sleep 5
-	@echo "wgetting server to make sure it is up, this may take a minute"
-	@wget --retry-connrefused --waitretry=1 --read-timeout=20 --quiet --timeout=15 -t 0 http://localhost:8002
-	@echo "Running playwright tests"
-	@${PLAYWRIGHT} test --reporter=html  --workers 1 --max-failures 1
-	@sleep 5
-	@echo "Stopping server"
-	@killall kmakefiletest
-	@sleep 1
-	@killall -w kmakefiletest
-	@open playwright-report/index.html
+	@scripts/run-tests run playwright-prod
 
 .PHONY: dev-create-producton-buildx-context
 dev-create-producton-buildx-context:
