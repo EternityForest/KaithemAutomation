@@ -29,7 +29,6 @@ mkdir -p /dev/shm/kaithem_test_env/.cache/huggingface_hub
 mkdir -p /dev/shm/kaithem-reports
 docker compose -f docker/docker-compose.yaml up -d --no-build kaithem-dev
 """
-detect = "docker compose -f docker/docker-compose.yaml ps --status running kaithem-dev | grep -q kaithem-dev"
 teardown = "docker compose -f docker/docker-compose.yaml stop kaithem-dev"
 
 [fixtures.prodcontainer]
@@ -37,29 +36,28 @@ run = """
 bash scripts/render-compose-override.sh
 docker compose -f docker/docker-compose.yaml up -d --no-build kaithem
 """
-detect = "docker compose -f docker/docker-compose.yaml ps --status running kaithem | grep -q kaithem"
 teardown = "docker compose -f docker/docker-compose.yaml stop kaithem"
 
 [fixtures.bt]
 # Virtual Bluetooth controllers (sudo). run= is setup, teardown= is the
-# matching undo; detect= checks the setup script's runtime marker file.
+# matching undo; ready_wait= checks the setup script's runtime marker.
 depends = []
 run = { cmd = "bash scripts/virtual-bluetooth-teardown.sh; bash scripts/virtual-bluetooth-setup.sh", sudo = "root" }
-detect = "test -f ${KAITHEM_BT_RUNTIME_DIR:-/tmp/kaithem-bt}/env.json"
 ready_wait = "test -f ${KAITHEM_BT_RUNTIME_DIR:-/tmp/kaithem-bt}/env.json"
 teardown = { cmd = "bash scripts/virtual-bluetooth-teardown.sh", sudo = "root" }
 
 [fixtures.appserver]
 # Dev test server inside kaithem-dev, under coverage (process title
 # kmakefiletest so teardown by name works exactly as in the Makefile).
+# Output streams straight into this fixture's log pane.
 depends = "devcontainer"
-run = """
+background = """
+set -e
 docker compose -f docker/docker-compose.yaml exec -T kaithem-dev uv run coverage erase || true
 docker compose -f docker/docker-compose.yaml exec -T kaithem-dev sh -c 'killall -9 kmakefiletest 2>/dev/null; true' || true
+docker compose -f docker/docker-compose.yaml exec -T kaithem-dev pw-jack uv run coverage run testing_server.py --process-title kmakefiletest
 """
-start = "docker compose -f docker/docker-compose.yaml exec -T kaithem-dev pw-jack uv run coverage run testing_server.py --process-title kmakefiletest > /dev/shm/kmakefiletest.log 2>&1"
 detect = "curl -fsS http://localhost:8002 >/dev/null 2>&1"
-log_file = "/dev/shm/kmakefiletest.log"
 # Old Makefile wget poll, in parallel with the server coming up:
 ready_wait = "curl --retry-connrefused --retry 100 --retry-delay 1 -fsS http://localhost:8002 >/dev/null 2>&1"
 detect_timeout = 180
@@ -68,20 +66,24 @@ teardown = "docker compose -f docker/docker-compose.yaml exec -T kaithem-dev sh 
 [fixtures.appserver-host]
 # Host test server used by the Bluetooth Playwright test (the old
 # run-bluetooth-test.sh ran it directly with .venv python).
-run = "killall -9 km-bt-test-server 2>/dev/null || true"
-start = ".venv/bin/python testing_server.py --process-title km-bt-test-server > /dev/shm/km-bt-test-server.log 2>&1"
+background = """
+set -e
+killall -9 km-bt-test-server 2>/dev/null || true
+.venv/bin/python testing_server.py --process-title km-bt-test-server
+"""
 detect = "curl -fsS http://127.0.0.1:8002 >/dev/null 2>&1"
-log_file = "/dev/shm/km-bt-test-server.log"
 ready_wait = "curl --retry-connrefused --retry 100 --retry-delay 1 -fsS http://127.0.0.1:8002 >/dev/null 2>&1"
 detect_timeout = 120
 teardown = "killall km-bt-test-server 2>/dev/null || true"
 
 [fixtures.appserver-clean]
 # Clean-venv host server (no dev deps), as in the old Makefile rerun.
-run = "killall -9 kmakefiletest 2>/dev/null || true"
-start = "UV_PROJECT_ENVIRONMENT=.test_venvs/.venv_clean_no_dev pw-jack uv run --python=/usr/bin/python3 --no-dev testing_server.py --process-title kmakefiletest > /dev/shm/kmakefiletest.log 2>&1"
+background = """
+set -e
+killall -9 kmakefiletest 2>/dev/null || true
+UV_PROJECT_ENVIRONMENT=.test_venvs/.venv_clean_no_dev pw-jack uv run --python=/usr/bin/python3 --no-dev testing_server.py --process-title kmakefiletest
+"""
 detect = "curl -fsS http://localhost:8002 >/dev/null 2>&1"
-log_file = "/dev/shm/kmakefiletest.log"
 # Old Makefile wget poll, in parallel with the server coming up:
 ready_wait = "curl --retry-connrefused --retry 100 --retry-delay 1 -fsS http://localhost:8002 >/dev/null 2>&1"
 detect_timeout = 180
@@ -90,10 +92,12 @@ teardown = "killall kmakefiletest 2>/dev/null || true"
 [fixtures.appserver-prod]
 # Production image server inside the kaithem (app) container.
 depends = "prodcontainer"
-run = "docker compose -f docker/docker-compose.yaml exec -T kaithem sh -c 'killall -9 kmakefiletest 2>/dev/null; true' || true"
-start = "docker compose -f docker/docker-compose.yaml exec -T kaithem pw-jack kaithem --process-title kmakefiletest --set-admin-password=test-admin-password > /dev/shm/kmakefiletest.log 2>&1" #pragma: allowlist secret
+background = """
+set -e
+docker compose -f docker/docker-compose.yaml exec -T kaithem sh -c 'killall -9 kmakefiletest 2>/dev/null; true' || true
+docker compose -f docker/docker-compose.yaml exec -T kaithem pw-jack kaithem --process-title kmakefiletest --set-admin-password=test-admin-password
+"""
 detect = "curl -fsS http://localhost:8002 >/dev/null 2>&1"
-log_file = "/dev/shm/kmakefiletest.log"
 # Old Makefile wget poll, in parallel with the server coming up:
 ready_wait = "curl --retry-connrefused --retry 100 --retry-delay 1 -fsS http://localhost:8002 >/dev/null 2>&1"
 detect_timeout = 180
@@ -104,10 +108,10 @@ teardown = "docker compose -f docker/docker-compose.yaml exec -T kaithem sh -c '
 [testgroups.playwright]
 runner = "docker compose -f docker/docker-compose.yaml run --rm --remove-orphans --env KAITHEM_REPORTLOG_FILE --env KAITHEM_TEST_SESSIONID playwright npx playwright"
 pattern = "playwright/test-*.spec.ts"
-run_one = "%r test %f --reporter=./status-reporter.ts --workers 1"
+run_one = "%r test %f --reporter=./playwright/status-reporter.ts --workers 1"
 # ${PLAYWRIGHT_RUN_ONLY} is expanded by bash (Makefile exported it, or
 # set it in your shell before `make dev-run-all-tests`).
-run_many = "%r test ${PLAYWRIGHT_RUN_ONLY} --reporter=./status-reporter.ts --reporter=html --workers 1 --max-failures 5"
+run_many = "%r test ${PLAYWRIGHT_RUN_ONLY} --reporter=./playwright/status-reporter.ts,html --workers 1 --max-failures 5"
 reportlog_file = "/dev/shm/kaithem-reports/playwright-%sessionid.jsonl"
 cleanup = "rm -f /dev/shm/kaithem-reports/playwright-%sessionid.jsonl"
 depends = ["appserver", "bt"]
@@ -137,8 +141,8 @@ exclusive = true
 [testgroups.playwright-clean]
 runner = "docker compose -f docker/docker-compose.yaml run --rm --remove-orphans --env KAITHEM_REPORTLOG_FILE --env KAITHEM_TEST_SESSIONID playwright npx playwright"
 pattern = "playwright/test-*.spec.ts"
-run_one = "%r test %f --reporter=./status-reporter.ts --workers 1"
-run_many = "%r test --reporter=./status-reporter.ts --reporter=html --workers 1 --max-failures 3"
+run_one = "%r test %f --reporter=./playwright/status-reporter.ts --workers 1"
+run_many = "%r test --reporter=./playwright/status-reporter.ts,html --workers 1 --max-failures 3"
 reportlog_file = "/dev/shm/kaithem-reports/playwright-clean-%sessionid.jsonl"
 cleanup = "rm -f /dev/shm/kaithem-reports/playwright-clean-%sessionid.jsonl"
 depends = "appserver-clean"
@@ -149,8 +153,8 @@ parallel = false
 [testgroups.playwright-prod]
 runner = "docker compose -f docker/docker-compose.yaml run --rm --remove-orphans --env KAITHEM_REPORTLOG_FILE --env KAITHEM_TEST_SESSIONID playwright npx playwright"
 pattern = "playwright/test-*.spec.ts"
-run_one = "%r test %f --reporter=./status-reporter.ts --workers 1"
-run_many = "%r test --reporter=./status-reporter.ts --reporter=html --workers 1 --max-failures 1"
+run_one = "%r test %f --reporter=./playwright/status-reporter.ts --workers 1"
+run_many = "%r test --reporter=./playwright/status-reporter.ts,html --workers 1 --max-failures 1"
 reportlog_file = "/dev/shm/kaithem-reports/playwright-prod-%sessionid.jsonl"
 cleanup = "rm -f /dev/shm/kaithem-reports/playwright-prod-%sessionid.jsonl"
 depends = "appserver-prod"
@@ -160,7 +164,7 @@ parallel = false
 
 [testgroups.playwright-bluetooth]
 runner = "docker compose -f docker/docker-compose.yaml run --rm --remove-orphans --env KAITHEM_REPORTLOG_FILE --env KAITHEM_TEST_SESSIONID playwright npx playwright"
-run_one = "%r test playwright/test-bluetooth-console.spec.ts --reporter=./status-reporter.ts --workers 1"
+run_one = "%r test playwright/test-bluetooth-console.spec.ts --reporter=./playwright/status-reporter.ts --workers 1"
 reportlog_file = "/dev/shm/kaithem-reports/playwright-bluetooth-%sessionid.jsonl"
 cleanup = "rm -f /dev/shm/kaithem-reports/playwright-bluetooth-%sessionid.jsonl"
 depends = ["appserver-host", "bt"]
@@ -214,13 +218,6 @@ description = "Interactive bash inside kaithem-dev (brings the container up)"
 cmd = "docker compose -f docker/docker-compose.yaml exec -T kaithem-dev bash"
 interactive = true
 depends = "devcontainer"
-
-[[actions]]
-name = "Test server log"
-category = "Diagnostics"
-description = "Tail /dev/shm/kmakefiletest.log"
-cmd = "tail -f /dev/shm/kmakefiletest.log"
-interactive = true
 
 [[actions]]
 name = "Docker status"

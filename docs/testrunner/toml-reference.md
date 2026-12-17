@@ -23,9 +23,10 @@ run_all = ["playwright", "pytest"]   # ordered groups for "run all tests"
 | key | meaning |
 | --- | --- |
 | `depends` | other fixtures first (string or list) |
-| `run` | one-shot foreground setup; must succeed |
-| `start` | background process, kept alive |
-| `detect` | probe: exit 0 = ready/running (required with `start`) |
+| `run` | inline command; runs to completion, must succeed |
+| `background` | long-lived process, kept alive, output streams to its log pane. XOR with `run` — sequence any pre-steps inside it (`set -e; …; server`) |
+| `detect` | probe: exit 0 = ready/running (background fixtures only; forbidden with `run`) |
+| `ready_wait` | extra probe polled in parallel until ready (either kind) |
 | `teardown` | manual teardown command |
 | `timeout`, `detect_timeout` | seconds (defaults 3600 / 120) |
 | `env` | extra environment for this fixture's commands |

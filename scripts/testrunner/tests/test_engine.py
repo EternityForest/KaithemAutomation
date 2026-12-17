@@ -15,9 +15,8 @@ from testrunner.engine import Engine, Status  # noqa: E402
 
 FAKE_TOML = """
 [fixtures.base]
-run = "echo base-setup"
 detect = "test -f base.flag"
-start = "touch base.flag; sleep 30"
+background = "echo base-setup; touch base.flag; sleep 30"
 teardown = "rm -f base.flag"
 
 [fixtures.top]
@@ -298,7 +297,7 @@ async def test_scan_and_detected_states(tmp_path: Path) -> None:
         tmp_path,
         """
 [fixtures.stuck]
-start = "sleep 30"
+background = "sleep 30"
 detect = "true"
 teardown = "true"
 """,
@@ -438,7 +437,6 @@ async def test_pending_instant_and_blocked(tmp_path: Path) -> None:
         """
 [fixtures.slow]
 run = "sleep 2"
-detect = "false"
 
 [testgroups.g]
 pattern = "t_*.py"
@@ -484,7 +482,6 @@ async def test_tui_pending_label(tmp_path: Path) -> None:
         """
 [fixtures.slow]
 run = "sleep 2"
-detect = "false"
 
 [testgroups.g]
 pattern = "t_*.py"
@@ -879,7 +876,7 @@ async def test_single_fixture_start_stop(tmp_path: Path) -> None:
         tmp_path,
         """
 [fixtures.only]
-start = "touch only.flag; sleep 30"
+background = "touch only.flag; sleep 30"
 detect = "test -f only.flag"
 teardown = "rm -f only.flag"
 """,
@@ -902,7 +899,7 @@ async def test_dynamic_buttons_pilot(tmp_path: Path) -> None:
         tmp_path,
         """
 [fixtures.only]
-start = "touch only.flag; sleep 30"
+background = "touch only.flag; sleep 30"
 detect = "test -f only.flag"
 teardown = "rm -f only.flag"
 
@@ -997,7 +994,6 @@ async def test_drain_grace_daemon_holds_pipe(tmp_path: Path) -> None:
         """
 [fixtures.bt]
 run = "bash setup.sh"
-detect = "test -f env.json"
 
 [testgroups.g]
 pattern = "t_*.py"
@@ -1087,7 +1083,7 @@ async def test_ready_wait_parallel_gate(tmp_path: Path) -> None:
         tmp_path,
         """
 [fixtures.svc]
-start = "python3 serve.py"
+background = "python3 serve.py"
 detect = "test -f ready.flag"
 ready_wait = "test -f ready.flag"
 detect_timeout = 20
@@ -1117,7 +1113,6 @@ async def test_ready_wait_runonly_and_timeout(tmp_path: Path) -> None:
         """
 [fixtures.slowsetup]
 run = "sleep 1; touch done.flag"
-detect = "test -f done.flag"
 ready_wait = "test -f done.flag"
 detect_timeout = 20
 
@@ -1126,7 +1121,7 @@ run = "echo ok"
 depends = "slowsetup"
 
 [fixtures.never]
-start = "sleep 30"
+background = "sleep 30"
 detect = "false"
 ready_wait = "false"
 detect_timeout = 2
@@ -1219,17 +1214,19 @@ async def test_fixture_log_tail_on_early_exit(tmp_path: Path) -> None:
         "print('ImportError: boom-marker', flush=True)\n"
         "sys.exit(3)\n"
     )
-    config = _write(tmp_path, """
+    config = _write(
+        tmp_path,
+        """
 [fixtures.svc]
-start = "python3 crash.py > svc.log 2>&1"
+background = "python3 crash.py"
 detect = "false"
 detect_timeout = 10
-log_file = "svc.log"
 
 [testgroups.g]
 run = "echo ok"
 depends = "svc"
-""")
+""",
+    )
     engine = Engine(config)
     assert await engine.run_groups(["g"]) is False
     node = engine.nodes["fixture:svc"]
@@ -1237,4 +1234,135 @@ depends = "svc"
     log_text = "\n".join(node.log)
     assert "boom-marker" in log_text
     assert engine.nodes["group:g"].status.value == "blocked"
+    await engine.shutdown()
+
+
+def test_playwright_reporter_wiring() -> None:
+    """TOML must use the real reporter path + comma reporter form.
+
+    Regression: --reporter=./status-reporter.ts did not resolve
+    (MODULE_NOT_FOUND), and repeated --reporter flags keep only
+    the last one — so no file_done events for live status.
+    """
+    text = (Path(__file__).resolve().parents[3] / "tests.toml").read_text()
+    assert "--reporter=./playwright/status-reporter.ts" in text
+    assert "--reporter=./status-reporter.ts" not in text
+    assert "--reporter=./playwright/status-reporter.ts,html" in text
+    assert "--reporter=html" not in text
+    # Reporter file must exist at the path the TOML names.
+    reporter = (
+        Path(__file__).resolve().parents[3]
+        / "playwright"
+        / "status-reporter.ts"
+    )
+    assert reporter.is_file()
+
+
+@pytest.mark.asyncio
+async def test_playwright_file_done_live_e2e(tmp_path: Path) -> None:
+    """Watcher flips a playwright file node mid-run from file_done."""
+    from testrunner.engine import Status
+
+    (tmp_path / "playwright").mkdir()
+    (tmp_path / "playwright" / "a.spec.ts").write_text("// a")
+    (tmp_path / "playwright" / "b.spec.ts").write_text("// b")
+    (tmp_path / "emit_pw.py").write_text(
+        "import json, os, time\n"
+        "p = os.environ['KAITHEM_REPORTLOG_FILE']\n"
+        "for name, passed in [('a.spec.ts', True), ('b.spec.ts', False)]:\n"
+        "    ev = {'type': 'file_done',\n"
+        "          'file': os.path.join(os.getcwd(), 'playwright', name),\n"
+        "          'passed': passed,\n"
+        "          'outcome': 'passed' if passed else 'failed'}\n"
+        "    open(p, 'a').write(json.dumps(ev) + '\\n')\n"
+        "    time.sleep(0.6)\n"
+    )
+    report = tmp_path / "reports" / "pw-%sessionid.jsonl"
+    config = _write(
+        tmp_path,
+        f"""
+[testgroups.playwright]
+pattern = "playwright/*.spec.ts"
+run_many = "python3 emit_pw.py"
+reportlog_file = "{report}"
+""",
+    )
+    engine = Engine(config)
+    task = asyncio.create_task(engine.run_groups(["playwright"]))
+    await asyncio.sleep(0.9)
+    # First file already flipped live, before the run finished.
+    assert (
+        engine.nodes["test:playwright:playwright/a.spec.ts"].status
+        is Status.PASSED
+    )
+    assert await asyncio.wait_for(task, timeout=20) is True
+    assert (
+        engine.nodes["test:playwright:playwright/b.spec.ts"].status
+        is Status.FAILED
+    )
+    await engine.shutdown()
+
+
+def test_fixture_run_xor_background(tmp_path: Path) -> None:
+    path = tmp_path / "tests.toml"
+    path.write_text(
+        '[fixtures.a]\nrun = "true"\nbackground = "sleep 1"\ndetect = "true"\n'
+    )
+    with pytest.raises(ConfigError, match="not both"):
+        Config(path)
+    path.write_text('[fixtures.a]\nbackground = "sleep 1"\n')
+    with pytest.raises(ConfigError, match="background= requires detect="):
+        Config(path)
+    path.write_text('[fixtures.a]\nstart = "sleep 1"\n')
+    with pytest.raises(ConfigError, match="unknown key"):
+        Config(path)
+
+
+def test_detect_forbidden_on_inline(tmp_path: Path) -> None:
+    path = tmp_path / "tests.toml"
+    path.write_text('[fixtures.a]\nrun = "true"\ndetect = "true"\n')
+    with pytest.raises(ConfigError, match="detect= is only for background"):
+        Config(path)
+    # teardown without detect on an inline fixture stays legal.
+    path.write_text('[fixtures.a]\nrun = "true"\nteardown = "true"\n')
+    Config(path)  # no error
+
+
+@pytest.mark.asyncio
+async def test_start_stop_rescans_all(tmp_path: Path) -> None:
+    """Stopping one fixture re-probes others that depend on it."""
+    from testrunner.engine import DetectedState
+
+    linked = tmp_path / "linked.flag"
+    config = _write(
+        tmp_path,
+        """
+[fixtures.base]
+background = "touch base.flag; sleep 30"
+detect = "test -f base.flag"
+teardown = "rm -f base.flag"
+
+[fixtures.child]
+background = "sleep 30"
+detect = "test -f base.flag && test -f child.flag"
+teardown = "true"
+
+[testgroups.g]
+run = "true"
+depends = "child"
+""",
+    )
+    engine = Engine(config)
+    await engine.start_fixture("base")
+    assert engine.nodes["fixture:base"].detected is DetectedState.RUNNING
+    # Child was never started by hand; mark its flag externally and
+    # confirm a later rescan (triggered by stopping base) flips it.
+    (tmp_path / "child.flag").touch()
+    await engine.scan_fixtures(["child"])
+    assert engine.nodes["fixture:child"].detected is DetectedState.RUNNING
+    await engine.stop_fixture("base")
+    assert engine.nodes["fixture:base"].detected is DetectedState.STOPPED
+    # Rescan-after-stop saw base.flag gone -> child now stopped too.
+    assert engine.nodes["fixture:child"].detected is DetectedState.STOPPED
+    assert linked.exists() is False
     await engine.shutdown()

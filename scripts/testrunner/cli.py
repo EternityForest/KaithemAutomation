@@ -49,7 +49,7 @@ def _cmd_list(engine: Engine) -> int:
     for name, fixture in config.fixtures.items():
         deps = ", ".join(fixture.get("depends", [])) or "-"
         print(f"  {name}  (depends: {deps})")
-        for key in ("run", "start", "detect", "teardown"):
+        for key in ("run", "background", "detect", "teardown", "ready_wait"):
             if key in fixture:
                 mark = " [sudo]" if command_sudo(fixture[key]) else ""
                 print(f"    {key}: {command_text(fixture[key])}{mark}")

@@ -811,13 +811,20 @@ class Engine:
             node.detected = state
             self._emit("state", node.node_id, f"[detected: {state}]")
 
+    def _is_background(self, name: str) -> bool:
+        return "background" in self.config.fixtures[name]
+
     async def _probe_detect(self, name: str) -> DetectedState:
         """Run detect= once; RUNNING if it passes else STOPPED.
 
-        Fixtures without detect= fall back to our own child table.
-        A sudo detect is run without a password prompt (probes must
-        never block on a modal); it is treated as non-sudo text.
+        Inline fixtures have no detect= by design: their state is
+        UNKNOWN (they are done once run= completes; teardown= is
+        only zombie cleanup). A sudo detect is run without a
+        password prompt (probes must never block on a modal); it
+        is treated as non-sudo text.
         """
+        if not self._is_background(name):
+            return DetectedState.UNKNOWN
         if await self._detect_passes(name):
             return DetectedState.RUNNING
         return DetectedState.STOPPED
@@ -860,13 +867,17 @@ class Engine:
             await self._kill_group(proc)
             await proc.wait()
         self._bg_fresh.discard(name)
-        # Verify with detect=: "failed to stop" if it still answers.
-        state = await self._probe_detect(name)
-        if state is DetectedState.RUNNING:
-            self._set_detected(name, DetectedState.FAILED_TO_STOP)
-            ok = False
+        if self._is_background(name):
+            # Verify with detect=: "failed to stop" if it answers.
+            state = await self._probe_detect(name)
+            if state is DetectedState.RUNNING:
+                self._set_detected(name, DetectedState.FAILED_TO_STOP)
+                ok = False
+            else:
+                self._set_detected(name, DetectedState.STOPPED)
         else:
-            self._set_detected(name, DetectedState.STOPPED)
+            # Inline fixture: transient setup, nothing to verify.
+            self._set_detected(name, DetectedState.UNKNOWN)
         self._finish(node, started, 0 if ok else 1)
         return ok
 
@@ -978,33 +989,18 @@ class Engine:
                 )
             self._emit("line", node_id, "[ready_wait: ready]")
 
-    def _tail_log_file(self, name: str, node_id: str) -> None:
-        """Append the tail of log_file= to the fixture node log.
-
-        Server fixtures redirect their own output to a file; without
-        this, a startup crash (e.g. an import error) leaves the TUI
-        log empty and the failure mysterious.
-        """
-        fixture = self.config.fixtures[name]
-        raw = fixture.get("log_file")
-        if not raw:
-            return
-        path = Path(command_text(raw))  # type: ignore[arg-type]
-        if not path.is_absolute():
-            path = self.config.root / path
-        try:
-            lines = path.read_text(errors="replace").splitlines()
-        except OSError:
-            return
-        self._emit(
-            "line", node_id, f"--- tail of {path} ---"
-        )
-        for line in lines[-40:]:
-            self._emit("line", node_id, line)
-
     async def _bring_up_fixture(
         self, name: str, fixture: FixtureDef, node: NodeState, started: float
     ) -> None:
+        """Bring one fixture up: inline run= XOR background=.
+
+        Inline fixtures run to completion and are then done.
+        Background fixtures spawn a long-lived process whose output
+        streams straight into the fixture node log (no redirection
+        through intermediate files); we then wait for detect=.
+        ready_wait= (handled by the caller) races in parallel for
+        either kind.
+        """
         node_id = node.node_id
         run = fixture.get("run")
         if run is not None:
@@ -1020,19 +1016,17 @@ class Engine:
             if code != 0:
                 self._set_detected(name, DetectedState.FAILED)
                 raise RunError(f"fixture {name} run= failed ({code})")
-            if "start" not in fixture:
-                # One-shot fixture: probe so the UI shows reality.
-                self._set_detected(name, await self._probe_detect(name))
-                self._bg_fresh.add(name)
-                return
-            started = self._begin(node)
-        start = fixture.get("start")
-        if start is not None:
+            # One-shot fixture: probe so the UI shows reality.
+            self._set_detected(name, await self._probe_detect(name))
+            self._bg_fresh.add(name)
+            return
+        background = fixture.get("background")
+        if background is not None:
             proc = await self._spawn(
-                _cmd_text(start),
+                _cmd_text(background),
                 node_id,
                 self._fixture_env(name),
-                command_sudo(start),
+                command_sudo(background),
             )
             self._bg[name] = proc
             self._note_process(node_id, proc.pid)
@@ -1047,10 +1041,9 @@ class Engine:
                     code = await proc.wait()
                     self._finish(node, started, code or 1)
                     self._set_detected(name, DetectedState.FAILED)
-                    self._tail_log_file(name, node_id)
                     raise RunError(
                         f"fixture {name} exited early ({code}); "
-                        "see fixture log"
+                        "see fixture log above"
                     )
                 if await self._detect_passes(name):
                     ready = True
@@ -1060,7 +1053,6 @@ class Engine:
                 await self._kill_group(proc)
                 self._finish(node, started, 1)
                 self._set_detected(name, DetectedState.FAILED)
-                self._tail_log_file(name, node_id)
                 raise RunError(
                     f"fixture {name} did not become ready within "
                     f"{detect_timeout:.0f}s"
@@ -1092,32 +1084,49 @@ class Engine:
         return await self.teardown_fixtures(list(self.config.fixtures))
 
     async def start_fixture(self, name: str) -> None:
-        """Bring one fixture up fresh (with its dependencies)."""
+        """Bring one fixture up fresh (with its dependencies).
+
+        Afterwards every fixture is re-scanned: fixtures affect
+        each other in unknown ways (stopping a container kills its
+        server, starting one may revive another), so detected
+        states are refreshed globally, success or failure alike.
+        """
         if name not in self.config.fixtures:
             raise RunError(f"unknown fixture: {name}")
         wanted = self.config.fixture_order([name])
-        async with self._lock:
-            self._stopped = False
-            self._mark_pending(
-                self.nodes[f"fixture:{name}"],
-                f"starting fixture {name}",
-            )
-            try:
-                for dep in wanted:
-                    await self._ensure_fixture_locked(dep, reuse_running=False)
-            except RunError:
-                node = self.nodes[f"fixture:{name}"]
-                if node.status is Status.PENDING:
-                    node.status = Status.FAILED
-                    node.pending_reason = None
-                raise
+        try:
+            async with self._lock:
+                self._stopped = False
+                self._mark_pending(
+                    self.nodes[f"fixture:{name}"],
+                    f"starting fixture {name}",
+                )
+                try:
+                    for dep in wanted:
+                        await self._ensure_fixture_locked(
+                            dep, reuse_running=False
+                        )
+                except RunError:
+                    node = self.nodes[f"fixture:{name}"]
+                    if node.status is Status.PENDING:
+                        node.status = Status.FAILED
+                        node.pending_reason = None
+                    raise
+        finally:
+            await self.scan_fixtures()
 
     async def stop_fixture(self, name: str) -> bool:
-        """Tear down one fixture only; verify via detect= after."""
+        """Tear down one fixture only; verify via detect= after.
+
+        Re-scans every fixture afterwards (see start_fixture).
+        """
         if name not in self.config.fixtures:
             raise RunError(f"unknown fixture: {name}")
-        async with self._lock:
-            return await self._fixture_teardown_locked(name)
+        try:
+            async with self._lock:
+                return await self._fixture_teardown_locked(name)
+        finally:
+            await self.scan_fixtures()
 
     # -- running tests ------------------------------------------------------
 

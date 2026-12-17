@@ -28,14 +28,13 @@ CONFIG_FILENAME = "tests.toml"
 FIXTURE_KEYS = {
     "depends",
     "run",
-    "start",
+    "background",
     "detect",
     "teardown",
     "timeout",
     "detect_timeout",
     "env",
     "ready_wait",
-    "log_file",
 }
 GROUP_KEYS = {
     "runner",
@@ -80,15 +79,14 @@ class CommandSpec(TypedDict, total=False):
 
 class FixtureDef(TypedDict, total=False):
     depends: list[str]
-    run: str | CommandSpec
-    start: str | CommandSpec
+    run: str | CommandSpec  # inline: runs to completion
+    background: str | CommandSpec  # long-lived: kept running
     detect: str | CommandSpec
     teardown: str | CommandSpec
     timeout: float
     detect_timeout: float
     env: dict[str, str]
     ready_wait: str  # shell probe polled in parallel until ready
-    log_file: str  # tail shown in fixture log when start fails
 
 
 class GroupDef(TypedDict, total=False):
@@ -350,20 +348,29 @@ class Config:
                 raise ConfigError(
                     f"[fixtures.{name}] unknown dependency: {dep!r}"
                 )
-        for key in ("run", "start", "detect", "teardown"):
+        for key in ("run", "background", "detect", "teardown"):
             if key in fixture:
                 _validate_command(fixture[key], f"fixtures.{name}.{key}")
         if "ready_wait" in fixture:
             _validate_command(
                 fixture["ready_wait"], f"fixtures.{name}.ready_wait"
             )
-        if "log_file" in fixture:
-            _validate_command(
-                fixture["log_file"], f"fixtures.{name}.log_file"
-            )
-        if "start" in fixture and "detect" not in fixture:
+        has_run = "run" in fixture
+        has_bg = "background" in fixture
+        if has_run and has_bg:
             raise ConfigError(
-                f"[fixtures.{name}] start= requires detect= "
+                f"[fixtures.{name}] give run= (inline) OR "
+                "background= (long-lived), not both"
+            )
+        if has_run and "detect" in fixture:
+            raise ConfigError(
+                f"[fixtures.{name}] detect= is only for background= "
+                "fixtures; inline run= fixtures have nothing to "
+                "probe (use ready_wait= or teardown= instead)"
+            )
+        if has_bg and "detect" not in fixture:
+            raise ConfigError(
+                f"[fixtures.{name}] background= requires detect= "
                 "(how would we know it is ready?)"
             )
         if "env" in fixture and not _str_dict(fixture["env"]):

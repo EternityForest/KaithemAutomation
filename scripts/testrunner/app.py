@@ -1206,7 +1206,13 @@ class TestRunnerApp(App[None]):
             glyph = DETECT_GLYPH.get(node.detected, "?")
             lines.append(f"detected     {glyph} {node.detected}")
             lines.append(f"depends      {', '.join(deps) or '—'}")
-            for key in ("run", "start", "detect", "teardown"):
+            for key in (
+                "run",
+                "background",
+                "detect",
+                "teardown",
+                "ready_wait",
+            ):
                 if key in fixture:
                     mark = " [sudo]" if self._is_sudo(fixture[key]) else ""
                     lines.append(f"{key:<13}{command_text(fixture[key])}{mark}")

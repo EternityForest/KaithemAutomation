@@ -17,10 +17,11 @@ servers, emulators. Lifecycle per run:
 
 1. `detect=` is probed. If it already passes, `teardown=` runs
    first — every run starts from a **fresh** fixture.
-2. `run=` executes (one-shot setup).
-3. `start=` launches in the background (if any) and `detect=` is
-   polled until ready, the process dies, or `detect_timeout`
-   elapses.
+2. A fixture is either inline (`run=`, runs to completion) or
+   background (`background=`, a long-lived process whose output
+   streams into its log pane). Exactly one of the two.
+3. `detect=` is polled until ready; `ready_wait=`, if set, is
+   polled in parallel with the same timeout.
 
 Fixtures are **not** torn down after a run (you may need to
 inspect a failed server). Tear down manually with `t`, or from
