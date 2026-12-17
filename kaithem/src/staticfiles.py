@@ -72,5 +72,8 @@ async def static_img(path):
 @quart_app.app.route("/static/public_resource/<path:path>")
 async def static_pub_resource(path):
     path = path.split("/")
-    p = modules.filename_for_file_resource(path[0], "public_resources")
+    try:
+        p = modules.filename_for_file_resource(path[0], "public_resources")
+    except (KeyError, RuntimeError):
+        quart.abort(404)
     return await _send(p, *path[1:])

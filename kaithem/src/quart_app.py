@@ -9,7 +9,7 @@ from quart import Quart, Response
 from quart.ctx import copy_current_request_context
 from werkzeug.exceptions import InternalServerError, NotFound
 
-from kaithem.src import pages
+from kaithem.src import fsutil, pages
 
 app = Quart(__name__)
 
@@ -56,6 +56,12 @@ def handle_login_exception():
 
 @app.errorhandler(NotFound)
 def handle_404_exception(e):
+    r = pages.get_template("errors/e404.html").render()
+    return Response(r, status=404)
+
+
+@app.errorhandler(fsutil.PathOutsideBaseError)
+def handle_path_escape_exception(e):
     r = pages.get_template("errors/e404.html").render()
     return Response(r, status=404)
 

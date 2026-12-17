@@ -4,6 +4,10 @@
 import os
 
 
+class PathOutsideBaseError(ValueError):
+    """A joined path escaped the directory it was supposed to stay inside."""
+
+
 def safe_join(base: str, *parts: str) -> str:
     """Join ``parts`` onto ``base``, raising ValueError if the result escapes.
 
@@ -18,7 +22,9 @@ def safe_join(base: str, *parts: str) -> str:
     except ValueError:
         inside = False
     if not inside:
-        raise ValueError(f"Path {candidate!r} is outside of {real_base!r}")
+        raise PathOutsideBaseError(
+            f"Path {candidate!r} is outside of {real_base!r}"
+        )
     return candidate
 
 
