@@ -9,6 +9,7 @@ flattens that into a single stylesheet link a page can include.
 
 import quart
 
+from kaithem.api.web import unauthenticated
 from kaithem.src import settings_overrides, theming
 from kaithem.src.config import config
 from kaithem.src.quart_app import app
@@ -48,6 +49,7 @@ def install_css() -> str:
     """
 
 
+@unauthenticated
 @app.route(DYNAMIC_STYLESHEET, methods=["GET"])
 async def theming_install_css():
     """Server-wide stylesheet imported by ``style.css``."""
@@ -56,6 +58,7 @@ async def theming_install_css():
     return response
 
 
+@unauthenticated
 @app.route("/api/style/style.css", methods=["GET"])
 async def theming_style_css():
     """Every stylesheet a page needs, as a single import.

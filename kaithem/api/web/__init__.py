@@ -252,3 +252,13 @@ def require(permission: str):
     """Raise an exception if the user accessing the current web request in a Quart context
     does not have the permssion specified"""
     return _pages.require(permission)
+
+
+def unauthenticated(f):
+    """Dummy marker: this route is intentionally reachable without login.
+
+    This decorator changes nothing at runtime.  It exists so that
+    ``scripts/check_route_security.py`` can distinguish a reviewed public
+    endpoint from a handler that simply forgot to call ``require(...)``.
+    """
+    return f

@@ -9,6 +9,8 @@ import quart
 import quart.utils
 import structlog
 
+from kaithem.api.web import unauthenticated
+
 from . import auth, messagebus, pages, quart_app, util
 
 logger = structlog.get_logger(__name__)
@@ -40,12 +42,14 @@ def onFail(ip, user, lockout=True):
             lockouts[user] = time.time() + 3
 
 
+@unauthenticated
 @quart_app.app.route("/login")
 def login_index():
     kwargs = quart.request.args
     return pages.get_template("login.html").render(target=kwargs.get("go", "/"))
 
 
+@unauthenticated
 @quart_app.app.route("/login/login", methods=["POST"])
 async def login():
     kwargs = dict(quart.request.args)
@@ -144,6 +148,7 @@ async def login():
     return await quart.utils.run_sync(f)()
 
 
+@unauthenticated
 @quart_app.app.route("/login/logout", methods=["POST"])
 def logout():
     # Delete token on client
@@ -168,6 +173,7 @@ def logout():
     return r
 
 
+@unauthenticated
 @quart_app.app.route("/api.core/check-permission/<permission>", methods=["GET"])
 def check_own_permissions(permission: str) -> str:
     return json.dumps(auth.canUserDoThis(pages.getAcessingUser(), permission))

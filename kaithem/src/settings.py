@@ -19,6 +19,8 @@ import vignette
 from icemedia import sound_player
 from quart.ctx import copy_current_request_context
 
+from kaithem.api.web import unauthenticated
+
 from . import (
     auth,
     messagebus,
@@ -99,6 +101,7 @@ def legacy_route(f):
     return f
 
 
+@unauthenticated
 @quart_app.app.route("/settings")
 @quart_app.app.route("/settings/index")
 @quart_app.app.route("/settings/")
@@ -214,10 +217,14 @@ async def files(path=""):
     files = await quart.request.files
     if "file" in files:
         pages.postOnly()
-        if os.path.exists(os.path.join(dir, files["file"].filename)):
+        if os.path.exists(
+            os.path.join(dir, files["file"].filename)
+        ):  # pragma: allow-unsafe-traversal -- admin file manager operates on the whole filesystem by design
             raise RuntimeError("Node with that name already exists")
 
-        with open(os.path.join(dir, files["file"].filename), "wb") as f:
+        with (
+            open(os.path.join(dir, files["file"].filename), "wb") as f
+        ):  # pragma: allow-unsafe-traversal -- admin file manager operates on the whole filesystem by design
 
             def bg_upload():
                 while True:
@@ -233,11 +240,17 @@ async def files(path=""):
         try:
             if "del" in kwargs:
                 pages.postOnly()
-                node = os.path.join(dir, kwargs["del"])
+                node = os.path.join(
+                    dir, kwargs["del"]
+                )  # pragma: allow-unsafe-traversal -- admin file manager operates on the whole filesystem by design
                 if os.path.isfile(node):
-                    os.remove(node)
+                    os.remove(
+                        node
+                    )  # pragma: allow-unsafe-traversal -- admin file manager operates on the whole filesystem by design
                 else:
-                    shutil.rmtree(node)
+                    shutil.rmtree(
+                        node
+                    )  # pragma: allow-unsafe-traversal -- admin file manager operates on the whole filesystem by design
                 return quart.redirect(quart.request.url.split("?")[0])
 
             callback = kwargs.get("callback", "")
@@ -269,7 +282,9 @@ async def files(path=""):
                     else:
                         return ""
 
-                return quart.send_file(dir)
+                return quart.send_file(
+                    dir
+                )  # pragma: allow-unsafe-traversal -- admin file manager operates on the whole filesystem by design
         except Exception:
             return traceback.format_exc()
 

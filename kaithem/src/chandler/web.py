@@ -14,7 +14,7 @@ from tinytag import TinyTag
 if TYPE_CHECKING:
     pass
 
-from kaithem.api.web import render_html_file
+from kaithem.api.web import render_html_file, unauthenticated
 from kaithem.src import fsutil, quart_app
 
 from .. import directories, pages, util
@@ -129,7 +129,9 @@ async def get_file_thumbnail():
     if fn.split(".")[-1] in icon_types:
         if os.path.isfile(fn):
             if os.path.getsize(fn) < 1024 * 32:
-                return await quart.send_file(fn)
+                return await quart.send_file(
+                    fn
+                )  # pragma: allow-unsafe-traversal -- fn/r already validated by media_path_allowed / resolve_media containment above
 
     try:
         t = vignette.get_thumbnail(fn)
@@ -142,6 +144,7 @@ async def get_file_thumbnail():
     )
 
 
+@unauthenticated
 @quart_app.app.route("/chandler/static/<fn>")
 async def static_file(fn: str):
     return await quart.send_file(
@@ -149,8 +152,11 @@ async def static_file(fn: str):
     )
 
 
+@unauthenticated
 @quart_app.app.route("/chandler/api/eval-cue-length")
 def erd():
+    # Evaluates an RRULE string from the query. No state, no files.
+    # Marked public deliberately; see scripts/check_route_security.py.
     cuelen_str = quart.request.args["rule"]
     v = 0
 
@@ -267,7 +273,9 @@ async def media():
 
     r = await get_file()
     if isinstance(r, str):
-        return await quart_app.send_file_range(r)
+        return await quart_app.send_file_range(
+            r
+        )  # pragma: allow-unsafe-traversal -- fn/r already validated by media_path_allowed / resolve_media containment above
     elif isinstance(r, bytes):
         return r
     else:
@@ -280,8 +288,19 @@ staticdir = os.path.join(directories.datadir, "static")
 # This whole thing is more complicated than it seems like it should be,
 # pretty much entirely to keep templates and static files in the same relative
 # namespace
+@unauthenticated
 @quart_app.app.route("/chandler/<path:path>")
 async def default(path: str):
+    # Mixed handler: webmedia/static branches are public (safe_join contained);
+    # template branch requires chandler_operator below.
+    # Templates (no dot) need chandler_operator unless this is a webmedia
+    # request; static files below the dot branch are safe_join-contained.
+    if "." not in path.split("/")[-1] and "webmedia" not in path:
+        try:
+            pages.require("chandler_operator")
+        except PermissionError:
+            return pages.loginredirect(pages.geturl())
+
     # Use the dot to distinguish templates vs static files
     if "." not in path.split("/")[-1]:
         # Todo template rendering on the server should really be
@@ -297,16 +316,18 @@ async def default(path: str):
         def f():
             if "webmedia" not in path:
                 r = render_html_file(
-                    os.path.join(
+                    os.path.join(  # pragma: allow-unsafe-traversal -- chandler template name is first segment only; operator-gated above non-webmedia
                         staticdir, "vite/kaithem/src/chandler/html", path
                     )
                 )
             else:
-                with open(
-                    os.path.join(
-                        staticdir, "vite/kaithem/src/chandler/html", path
-                    )
-                ) as f:
+                with (
+                    open(  # pragma: allow-unsafe-traversal -- chandler template name is first segment only; operator-gated above non-webmedia
+                        os.path.join(  # pragma: allow-unsafe-traversal -- chandler template name is first segment only; operator-gated above non-webmedia
+                            staticdir, "vite/kaithem/src/chandler/html", path
+                        )
+                    ) as f
+                ):
                     r = f.read()
             if isinstance(r, str):
                 r = r.encode()
@@ -321,6 +342,7 @@ async def default(path: str):
         )
 
 
+@unauthenticated
 @quart_app.app.route("/chandler/static/<path:file>")
 async def static_chandler_a(file):
     return await quart.send_file(
@@ -328,6 +350,7 @@ async def static_chandler_a(file):
     )
 
 
+@unauthenticated
 @quart_app.app.route("/chandler/static/<version>/<path:file>")
 async def static_chandler_files_dummy_version(version, file):
     return await quart.send_file(

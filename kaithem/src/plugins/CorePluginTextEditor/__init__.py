@@ -440,7 +440,9 @@ async def api_read_abs():
             return quart.jsonify({"error": "not_a_file"}), 400
         if os.path.getsize(fn) >= MAX_FILE_BYTES:
             return quart.jsonify({"error": "too_large"}), 400
-        with open(fn, "rb") as f:
+        with (
+            open(fn, "rb") as f
+        ):  # pragma: allow-unsafe-traversal -- admin-only absolute-path read for debugger sources; deliberately unrestricted
             data = f.read()
         try:
             return quart.jsonify({"content": data.decode("utf-8")})

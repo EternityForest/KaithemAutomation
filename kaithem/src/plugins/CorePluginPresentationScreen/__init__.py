@@ -716,7 +716,9 @@ async def presentation_save_file(module: str, resource: str, filename: str):
     if not (isinstance(data, bytes) and data.startswith(b"PK")):
         return quart.jsonify({"error": "not_a_pptx"}), 400
 
-    path = os.path.join(_ensure_content_dir(module, resource), safe_name)
+    path = os.path.join(
+        _ensure_content_dir(module, resource), safe_name
+    )  # pragma: allow-unsafe-traversal -- safe_name comes from sanitize_pptx_filename (bare .pptx name only)
     try:
         _atomic_write(path, data)
     except OSError:
@@ -762,6 +764,9 @@ async def presentation_delete_file(module: str, resource: str, filename: str):
 
 @api_bp.route("/config/<module>/<resource>", methods=["GET"])
 async def presentation_get_config(module: str, resource: str):
+    error = _check_admin()
+    if error is not None:
+        return error
     data = _resource_data(module, resource)
     if data is None:
         return quart.jsonify({"error": "not_found"}), 404

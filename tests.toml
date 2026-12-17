@@ -46,6 +46,7 @@ teardown = "docker compose -f docker/docker-compose.yaml stop kaithem"
 depends = []
 run = { cmd = "bash scripts/virtual-bluetooth-teardown.sh; bash scripts/virtual-bluetooth-setup.sh", sudo = "root" }
 detect = "test -f ${KAITHEM_BT_RUNTIME_DIR:-/tmp/kaithem-bt}/env.json"
+ready_wait = "test -f ${KAITHEM_BT_RUNTIME_DIR:-/tmp/kaithem-bt}/env.json"
 teardown = { cmd = "bash scripts/virtual-bluetooth-teardown.sh", sudo = "root" }
 
 [fixtures.appserver]
@@ -58,6 +59,8 @@ docker compose -f docker/docker-compose.yaml exec -T kaithem-dev sh -c 'killall 
 """
 start = "docker compose -f docker/docker-compose.yaml exec -T kaithem-dev pw-jack uv run coverage run testing_server.py --process-title kmakefiletest > /dev/shm/kmakefiletest.log 2>&1"
 detect = "curl -fsS http://localhost:8002 >/dev/null 2>&1"
+# Old Makefile wget poll, in parallel with the server coming up:
+ready_wait = "curl --retry-connrefused --retry 100 --retry-delay 1 -fsS http://localhost:8002 >/dev/null 2>&1"
 detect_timeout = 180
 teardown = "docker compose -f docker/docker-compose.yaml exec -T kaithem-dev sh -c 'killall kmakefiletest 2>/dev/null; sleep 1; killall -w kmakefiletest 2>/dev/null; true' || true"
 
@@ -67,6 +70,7 @@ teardown = "docker compose -f docker/docker-compose.yaml exec -T kaithem-dev sh 
 run = "killall -9 km-bt-test-server 2>/dev/null || true"
 start = ".venv/bin/python testing_server.py --process-title km-bt-test-server > /dev/shm/km-bt-test-server.log 2>&1"
 detect = "curl -fsS http://127.0.0.1:8002 >/dev/null 2>&1"
+ready_wait = "curl --retry-connrefused --retry 100 --retry-delay 1 -fsS http://127.0.0.1:8002 >/dev/null 2>&1"
 detect_timeout = 120
 teardown = "killall km-bt-test-server 2>/dev/null || true"
 
@@ -75,6 +79,8 @@ teardown = "killall km-bt-test-server 2>/dev/null || true"
 run = "killall -9 kmakefiletest 2>/dev/null || true"
 start = "UV_PROJECT_ENVIRONMENT=.test_venvs/.venv_clean_no_dev pw-jack uv run --python=/usr/bin/python3 --no-dev testing_server.py --process-title kmakefiletest > /dev/shm/kmakefiletest.log 2>&1"
 detect = "curl -fsS http://localhost:8002 >/dev/null 2>&1"
+# Old Makefile wget poll, in parallel with the server coming up:
+ready_wait = "curl --retry-connrefused --retry 100 --retry-delay 1 -fsS http://localhost:8002 >/dev/null 2>&1"
 detect_timeout = 180
 teardown = "killall kmakefiletest 2>/dev/null || true"
 
@@ -84,6 +90,8 @@ depends = "prodcontainer"
 run = "docker compose -f docker/docker-compose.yaml exec -T kaithem sh -c 'killall -9 kmakefiletest 2>/dev/null; true' || true"
 start = "docker compose -f docker/docker-compose.yaml exec -T kaithem pw-jack kaithem --process-title kmakefiletest --set-admin-password=test-admin-password > /dev/shm/kmakefiletest.log 2>&1" #pragma: allowlist secret
 detect = "curl -fsS http://localhost:8002 >/dev/null 2>&1"
+# Old Makefile wget poll, in parallel with the server coming up:
+ready_wait = "curl --retry-connrefused --retry 100 --retry-delay 1 -fsS http://localhost:8002 >/dev/null 2>&1"
 detect_timeout = 180
 teardown = "docker compose -f docker/docker-compose.yaml exec -T kaithem sh -c 'killall kmakefiletest 2>/dev/null; sleep 1; killall -w kmakefiletest 2>/dev/null; true' || true"
 

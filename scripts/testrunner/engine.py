@@ -41,6 +41,7 @@ from .config import (
     ActionDef,
     CommandSpec,
     Config,
+    FixtureDef,
     command_sudo,
     command_text,
 )
@@ -117,6 +118,9 @@ class ActionSession:
     exit_code: int | None = None
     interactive: bool = True
     _pending_password: str | None = None  # fed to sudo -S, then dropped
+    raw_output: bytearray = field(default_factory=bytearray)
+    cols: int = 100
+    rows: int = 30
 
     def elapsed(self) -> float:
         end = self.ended_at or time.monotonic()
@@ -129,7 +133,7 @@ class ActionSession:
         return self.master_fd is not None and self.ended_at is None
 
 
-Listener = Callable[[str, str, str], None]  # (kind, node_id, line)
+Listener = Callable[[str, str, "str | bytes"], None]  # (kind, node, payload)
 
 
 # -- process stats (/proc) ---------------------------------------------
@@ -866,13 +870,58 @@ class Engine:
         self._finish(node, started, 0 if ok else 1)
         return ok
 
+    async def _poll_ready(
+        self,
+        name: str,
+        command: str,
+        timeout: float,
+        fail_fast: asyncio.Task | None,
+    ) -> bool:
+        """Poll a ready_wait probe until it passes (old wget poll).
+
+        Runs in parallel with the fixture's own start/run work:
+        returns True as soon as the probe passes, False on timeout
+        or when fail_fast (the start/run task) finishes or fails.
+        """
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if fail_fast is not None and fail_fast.done():
+                return True  # main work finished; let caller judge
+            proc = await asyncio.create_subprocess_shell(
+                command,
+                cwd=str(self.config.root),
+                env={**self._base_env(), **self._fixture_env(name)},
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            try:
+                code = await asyncio.wait_for(proc.wait(), 10)
+            except TimeoutError:
+                await self._kill_group(proc)
+                code = 1
+            if code == 0:
+                return True
+            await asyncio.sleep(DETECT_INTERVAL)
+        return False
+
     async def _ensure_fixture_locked(
         self, name: str, reuse_running: bool
     ) -> None:
-        """Make one fixture fresh (or reuse it if allowed+running)."""
+        """Make one fixture fresh (or reuse it if allowed+running).
+
+        With ready_wait= set, the probe runs in parallel with the
+        run/start work (old Makefile `wget --retry-connrefused`
+        semantics): the fixture is ready when *both* the work has
+        succeeded *and* the probe passes, whichever finishes last;
+        a work failure fails fast, a probe timeout fails after
+        detect_timeout.
+        """
         fixture = self.config.fixtures[name]
         node = self.nodes[f"fixture:{name}"]
         node_id = node.node_id
+        ready_wait_cmd = fixture.get("ready_wait")
+        ready_task: asyncio.Task[bool] | None = None
         # Probe first: detect= is the truth, not our child table.
         detected = await self._probe_detect(name)
         self._set_detected(name, detected)
@@ -889,6 +938,50 @@ class Engine:
             )
             await self._fixture_teardown_locked(name)
         started = self._begin(node)
+        work_task = asyncio.create_task(
+            self._bring_up_fixture(name, fixture, node, started)
+        )
+        if ready_wait_cmd:
+            detect_timeout = float(
+                fixture.get("detect_timeout", DEFAULT_DETECT_TIMEOUT)
+            )
+            ready_task = asyncio.create_task(
+                self._poll_ready(
+                    name,
+                    command_text(ready_wait_cmd),  # type: ignore[arg-type]
+                    detect_timeout,
+                    work_task,
+                )
+            )
+            self._emit(
+                "line",
+                node_id,
+                f"[ready_wait: polling in parallel "
+                f"(timeout {detect_timeout:.0f}s)]",
+            )
+        try:
+            await work_task
+        except Exception:
+            if ready_task is not None:
+                ready_task.cancel()
+            raise
+        if ready_task is not None:
+            ready = await ready_task
+            if not ready:
+                self._set_detected(name, DetectedState.FAILED)
+                limit = float(
+                    fixture.get("detect_timeout", DEFAULT_DETECT_TIMEOUT)
+                )
+                raise RunError(
+                    f"fixture {name} ready_wait did not pass "
+                    f"within {limit:.0f}s"
+                )
+            self._emit("line", node_id, "[ready_wait: ready]")
+
+    async def _bring_up_fixture(
+        self, name: str, fixture: FixtureDef, node: NodeState, started: float
+    ) -> None:
+        node_id = node.node_id
         run = fixture.get("run")
         if run is not None:
             code = await self._run_command(
@@ -1680,7 +1773,14 @@ class Engine:
                     break
                 await asyncio.sleep(0.05)
                 continue
-            self._emit("pty", session.session_id, data.decode(errors="replace"))
+            session.raw_output.extend(data)
+            if len(session.raw_output) > 1_000_000:
+                del session.raw_output[: len(session.raw_output) - 1_000_000]
+            # pty events carry raw bytes (the terminal needs exact
+            # escape sequences); other kinds carry str lines. Bypass
+            # _emit so raw bytes never land in the text logs.
+            if self.listener is not None:
+                self.listener("pty", session.session_id, data)
 
     @staticmethod
     def _read_fd_once(fd: int) -> bytes:

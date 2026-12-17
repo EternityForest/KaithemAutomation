@@ -202,7 +202,9 @@ async def uploadfileresourcetarget(module: str):
         d = modules.getModuleDir(module)
         folder = os.path.join(d, "__filedata__")
 
-        os.makedirs(folder, exist_ok=True)
+        os.makedirs(
+            folder, exist_ok=True
+        )  # pragma: allow-unsafe-traversal -- folder is the module __filedata__ root (constant tail)
         data_basename = kwargs["name"]
 
         dataname = data_basename

@@ -204,6 +204,10 @@ dev-teardown-test-fixtures: # Tear down all test fixtures (servers, BT, containe
 dev-run-all-tests:
 	@scripts/run-tests run-all
 
+.PHONY: dev-check-route-security
+dev-check-route-security: # Check route handlers for unsafe paths / missing auth
+	@uv run python3 scripts/check_route_security.py
+
 # Tests should run on our locally built copy
 dev-run-playwright-against-production-app: export IMAGE_PREFIX=localhost:5000/
 

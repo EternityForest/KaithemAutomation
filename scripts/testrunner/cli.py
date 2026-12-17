@@ -31,9 +31,10 @@ async def _prompt_password() -> str | None:
     return password or None
 
 
-def _print_listener(kind: str, node_id: str, line: str) -> None:
+def _print_listener(kind: str, node_id: str, line: str | bytes) -> None:
     if kind == "line":
-        print(f"[{node_id}] {line}", flush=True)
+        text = line if isinstance(line, str) else line.decode(errors="replace")
+        print(f"[{node_id}] {text}", flush=True)
 
 
 def _load_config(path: str | None) -> Config:

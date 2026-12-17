@@ -841,7 +841,9 @@ async def catch_all(
             return quart.Response(e.f_filepath.getvalue(), headers=h)
         else:
             h["Content-Disposition"] = f'attachment ; filename = "{e.f_name}"'
-            x = await quart_app.send_file_range(e.f_filepath)
+            x = await quart_app.send_file_range(
+                e.f_filepath
+            )  # pragma: allow-unsafe-traversal -- e.f_filepath is the safe_join-validated fp from catch_all above
             if isinstance(x, quart.Response):
                 x.headers.update(h)
                 return x

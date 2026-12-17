@@ -8,7 +8,7 @@ from urllib.parse import quote
 import quart
 import structlog
 
-from kaithem.api.web import dialogs
+from kaithem.api.web import dialogs, unauthenticated
 from kaithem.src import (
     messagebus,
     modules_state,
@@ -200,22 +200,27 @@ modules_state.resource_types["projection_mapper"] = _projection_mapper_type
 
 
 # Routes
-@quart_app.app.route("/projection-mapper/viewer/<module>/<resource>")
-@quart_app.app.route("/projection-mapper/editor/<module>/<resource>")
-async def editor_page(module: str, resource: str):
-    """Authenticated projection mapper editor"""
-
-    edit = "false"
-
-    if "/viewer/" not in quart.request.url:
-        pages.require("system_admin")
-        edit = "true"
-
+async def _editor_page(module: str, resource: str, edit: str):
     return quart.redirect(
         f"/static/vite/kaithem/src/plugins/CorePluginProjectionMapper/html/editor.html?module={module}&resource={resource}&edit={edit}"
     )
 
 
+@unauthenticated
+@quart_app.app.route("/projection-mapper/viewer/<module>/<resource>")
+async def viewer_page(module: str, resource: str):
+    """Guest projection mapper viewer"""
+    return await _editor_page(module, resource, "false")
+
+
+@quart_app.app.route("/projection-mapper/editor/<module>/<resource>")
+async def editor_page(module: str, resource: str):
+    """Authenticated projection mapper editor"""
+    pages.require("system_admin")
+    return await _editor_page(module, resource, "true")
+
+
+@unauthenticated
 @quart_app.app.route("/projection-mapper/api/data/<module>/<resource>")
 async def api_get_data(module: str, resource: str):
     """Get projection data (guest accessible for viewer)"""
@@ -226,11 +231,12 @@ async def api_get_data(module: str, resource: str):
         return quart.jsonify({"error": "not_found"}), 404
 
 
+@unauthenticated
 @quart_app.app.route("/projection-mapper/api/list_resources/<module>/<folder>")
 async def api_get_resources(module: str, folder: str):
     """Get projection data (guest accessible for viewer)"""
     ret = []
-    for file in os.listdir(
+    for file in os.listdir(  # pragma: allow-unsafe-traversal -- public_resources folder via filename_for_file_resource; guest viewer listing by design
         modules_state.filename_for_file_resource(
             module, f"public_resources/{folder}"
         )

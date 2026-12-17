@@ -229,7 +229,9 @@ async def loadlibmodule(module):
         if name in modules_state.ActiveModules:
             return quart.redirect("/errors/alreadyexists")
 
-        fn = os.path.join(directories.datadir, "modules", module)
+        fn = os.path.join(
+            directories.datadir, "modules", module
+        )  # pragma: allow-unsafe-traversal -- admin-only new module creation under datadir/modules
 
         modules.newModule(module, fn)
         return quart.redirect(f"/modules/module/{util.url(module)}")
@@ -299,7 +301,9 @@ async def get_resource_label_image(module: str, path: str):
         quart.abort(404)
 
     fn = await f()
-    return await quart.send_file(fn, cache_timeout=3600 * 8)
+    return await quart.send_file(
+        fn, cache_timeout=3600 * 8
+    )  # pragma: allow-unsafe-traversal -- fn comes from fsutil.safe_join inside the closure above
 
 
 @quart_app.app.route(

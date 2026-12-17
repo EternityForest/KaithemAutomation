@@ -9,6 +9,7 @@ from quart import Quart, Response
 from quart.ctx import copy_current_request_context
 from werkzeug.exceptions import InternalServerError, NotFound
 
+from kaithem.api.web import unauthenticated
 from kaithem.src import fsutil, pages
 
 app = Quart(__name__)
@@ -48,6 +49,7 @@ def handle_exception(e):
     return Response(r, status=500)
 
 
+@unauthenticated
 @app.route("/errors/loginerror")
 def handle_login_exception():
     r = pages.get_template("errors/loginerror.html").render()

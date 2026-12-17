@@ -155,7 +155,7 @@ dev = [
 ]
 
 
-test = ["pytest-cov >=5.0.0", "pytest-asyncio >=0.23.7", "time-machine >=2.0.0", "pytest-reportlog>=1.0"]
+test = ["pytest-cov >=5.0.0", "pytest-asyncio >=0.23.7", "time-machine >=2.0.0", "pytest-reportlog>=1.0", "pyte>=0.8"]
 
 
 [tool.ruff]

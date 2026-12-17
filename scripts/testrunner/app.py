@@ -23,6 +23,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import override
 
+import pyte
 from textual import on
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
@@ -194,6 +195,10 @@ class TestRunnerApp(App[None]):
         self._panes_dirty = False
         self._dyn_signature: tuple[tuple[str, str], ...] | None = None
         self._dyn_generation = 0
+        # VT100 terminal state per interactive session (pyte).
+        self._vt_screens: dict[str, pyte.Screen] = {}
+        self._vt_streams: dict[str, pyte.ByteStream] = {}
+        self._vt_dirty: set[str] = set()
         engine.listener = self._on_engine_line
 
     # -- threading --------------------------------------------------------
@@ -242,9 +247,12 @@ class TestRunnerApp(App[None]):
 
     # -- engine listener --------------------------------------------------
 
-    def _on_engine_line(self, kind: str, node_id: str, line: str) -> None:
+    def _on_engine_line(
+        self, kind: str, node_id: str, line: str | bytes
+    ) -> None:
         if kind == "pty":
-            self._dispatch_to_app(self._append_pty, node_id, line)
+            data = line if isinstance(line, bytes) else str(line).encode()
+            self._dispatch_to_app(self._feed_pty, node_id, data)
             return
         if kind == "state":
             self._dispatch_to_app(self._refresh_state_only, node_id)
@@ -258,10 +266,130 @@ class TestRunnerApp(App[None]):
         self._refresh_inspector()
 
     def _append_pty(self, node_id: str, text: str) -> None:
+        # Legacy text path (unused for interactive sessions now).
         if node_id == self._selected or node_id == "dashboard":
             if self._console_session == node_id:
                 self.query_one("#console-pane", RichLog).write(text)
         self._panes_dirty = True
+
+    # -- VT100 terminal (pyte) -------------------------------------------
+    # Interactive sessions are real PTYs; their byte stream is fed
+    # through a pyte Screen so cursor movement, colours, line editing
+    # (readline/vim/htop…) render correctly instead of raw escapes in
+    # a log widget. Rendering happens on the tick, not per chunk.
+
+    def _vt_for(
+        self, session_id: str
+    ) -> tuple[pyte.Screen, pyte.ByteStream] | None:
+        if pyte is None:
+            return None
+        existing = self._vt_screens.get(session_id)
+        if existing is not None:
+            return existing, self._vt_streams[session_id]
+        session = self.engine.sessions.get(session_id)
+        cols = session.cols if session else 100
+        rows = session.rows if session else 30
+        screen = pyte.Screen(cols, rows)
+        stream = pyte.ByteStream(screen)
+        self._vt_screens[session_id] = screen
+        self._vt_streams[session_id] = stream
+        return screen, stream
+
+    def _feed_pty(self, node_id: str, data: bytes) -> None:
+        pair = self._vt_for(node_id)
+        if pair is None:
+            return
+        _screen, stream = pair
+        try:
+            stream.feed(data)
+        except Exception:  # noqa: BLE001 - terminal must never kill UI
+            return
+        self._vt_dirty.add(node_id)
+
+    def _console_size(self) -> tuple[int, int]:
+        try:
+            richlog = self.query_one("#console-log", RichLog)
+            size = richlog.size
+            cols = max(20, size.width - 2)
+            rows = max(5, size.height - 1)
+        except Exception:  # noqa: BLE001
+            return 100, 30
+        return cols, rows
+
+    def _render_vt(self, session_id: str) -> None:
+        pair = self._vt_for(session_id)
+        if pair is None:
+            return
+        screen, _stream = pair
+        cols, rows = self._console_size()
+        session = self.engine.sessions.get(session_id)
+        if session is not None and (
+            session.cols != cols or session.rows != rows
+        ):
+            session.cols, session.rows = cols, rows
+            try:
+                screen.resize(rows, cols)
+            except Exception:  # noqa: BLE001
+                pass
+            self.engine.resize_session(session_id, cols, rows)
+        console = self.query_one("#console-log", RichLog)
+        console.clear()
+        for row in screen.buffer:
+            console.write(self._vt_row_text(row))
+        cursor = screen.cursor
+        if cursor is not None and not cursor.hidden:
+            console.write(" " * max(0, cursor.x) + "▊", scroll_end=True)
+
+    @staticmethod
+    def _vt_row_text(row: object) -> object:
+        """One pyte screen row (dict x->Char) -> styled Text."""
+        from typing import cast
+
+        from textual.content import Content
+
+        items = (
+            cast("dict[int, pyte.screens.Char]", row).items()
+            if hasattr(row, "items")
+            else []
+        )
+        cells = [char for _x, char in sorted(items)]
+        parts: list[tuple[str, str]] = []
+        current_style = ""
+        text = ""
+        for char in cells:
+            if not hasattr(char, "data"):
+                continue  # wide-char placeholder ints etc.
+            style_bits = []
+            if getattr(char, "bold", False):
+                style_bits.append("bold")
+            if getattr(char, "italics", False):
+                style_bits.append("italic")
+            if getattr(char, "underscore", False):
+                style_bits.append("underline")
+            if getattr(char, "reverse", False):
+                style_bits.append("reverse")
+            fg = getattr(char, "fg", "default")
+            bg = getattr(char, "bg", "default")
+            if fg and fg != "default":
+                style_bits.append(f"color({fg})")
+            if bg and bg != "default":
+                style_bits.append(f"on color({bg})")
+            style = " ".join(style_bits)
+            if style != current_style:
+                if text:
+                    parts.append((text, current_style))
+                text = char.data
+                current_style = style
+            else:
+                text += char.data
+        if text:
+            parts.append((text, current_style))
+        styled: list[tuple[str, str]] = [
+            (style, chunk) if style else ("", chunk) for chunk, style in parts
+        ]
+        return Content.assemble(
+            *[(style, chunk) if style else chunk for style, chunk in styled]
+        )
 
     # -- layout -----------------------------------------------------------
 
@@ -641,12 +769,28 @@ class TestRunnerApp(App[None]):
         )
         if show_console and interactive:
             self._console_session = node_id
-            console = self.query_one("#console-log", RichLog)
-            console.clear()
+            # Replay the raw byte stream into a fresh VT screen so
+            # cursor edits/colours are correct, then render once.
+            self._vt_screens.pop(node_id, None)
+            self._vt_streams.pop(node_id, None)
+            pair = self._vt_for(node_id)
+            sess = self.engine.sessions.get(node_id)
+            if pair is not None and sess is not None:
+                _screen, stream = pair
+                try:
+                    stream.feed(bytes(sess.raw_output))  # type: ignore[attr-defined]
+                except Exception:  # noqa: BLE001
+                    pass
+                self._render_vt(node_id)
+            else:
+                console = self.query_one("#console-log", RichLog)
+                console.clear()
+                node = self.engine.nodes.get(node_id)
+                if node is not None:
+                    for line in node.log:
+                        console.write(line)
             node = self.engine.nodes.get(node_id)
             if node is not None:
-                for line in node.log:
-                    console.write(line)
                 self._lines_seen[node_id] = len(node.log)
             return
         self._console_session = None
@@ -668,9 +812,9 @@ class TestRunnerApp(App[None]):
             if node_id.startswith("session:"):
                 session = self.engine.sessions.get(node_id)
                 if session and session.interactive:
-                    console = self.query_one("#console-log", RichLog)
-                    for line in fresh:
-                        console.write(line)
+                    # VT rendering happens on the tick from the raw
+                    # stream; nothing to write here per line.
+                    pass
                 else:
                     log = self.query_one("#log-pane", Log)
                     for line in fresh:
@@ -694,6 +838,11 @@ class TestRunnerApp(App[None]):
             if self._panes_dirty:
                 self._panes_dirty = False
                 self._update_tree_labels()
+            if self._vt_dirty:
+                dirty = list(self._vt_dirty)
+                self._vt_dirty.clear()
+                if self._selected in dirty:
+                    self._render_vt(self._selected)
             self._refresh_inspector()
             if self.engine.busy:
                 pending = [

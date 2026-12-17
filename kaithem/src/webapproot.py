@@ -69,18 +69,21 @@ messagebus.subscribe("/system/shutdown", devices.devices_host.close)
 #     cli = cliserver.WebAPI()
 
 
+@webapi.unauthenticated
 @quart_app.app.route("/favicon.ico")
 async def favicon():
-    fn = os.path.join(
+    fn = os.path.join(  # pragma: allow-unsafe-traversal -- favicon path comes from the admin-set core/favicon_ico setting
         directories.datadir,
         "static",
         settings_overrides.get_val("core/favicon_ico"),
     )
     if not os.path.exists(fn):
-        fn = os.path.join(
+        fn = os.path.join(  # pragma: allow-unsafe-traversal -- favicon path comes from the admin-set core/favicon_ico setting
             directories.vardir, settings_overrides.get_val("core/favicon_ico")
         )
-    return await send_file(fn, cache_timeout=3600 * 24)
+    return await send_file(
+        fn, cache_timeout=3600 * 24
+    )  # pragma: allow-unsafe-traversal -- favicon path comes from the admin-set core/favicon_ico setting
 
 
 settings_overrides.set_meta(
@@ -205,6 +208,7 @@ def tag_api(cmd, path):
 
 
 # docs, helpmenu, and license are just static pages.
+@webapi.unauthenticated
 @quart_app.app.route("/docs/<path:path>")
 def docs(path):
     path = path.split("/")
@@ -215,6 +219,7 @@ def docs(path):
     return pages.get_template("help/help.html").render()
 
 
+@webapi.unauthenticated
 @quart_app.app.route("/themetest")
 def themetest():
     return pages.get_template("help/themetest.html").render()
@@ -230,16 +235,19 @@ def about():
     return pages.get_template("help/about.html").render()
 
 
+@webapi.unauthenticated
 @quart_app.app.route("/changelog")
 def changelog():
     return pages.get_template("help/changes.html").render()
 
 
+@webapi.unauthenticated
 @quart_app.app.route("/helpmenu")
 def helpmenu():
     return pages.get_template("help/index.html").render()
 
 
+@webapi.unauthenticated
 @quart_app.app.route("/license")
 def license():
     return pages.get_template("help/license.html").render()

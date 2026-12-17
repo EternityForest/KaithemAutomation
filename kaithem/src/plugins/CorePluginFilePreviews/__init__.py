@@ -4,10 +4,15 @@ from typing import Any
 
 import quart
 
-from kaithem.api.web import add_file_resource_preview_plugin, quart_app
+from kaithem.api.web import (
+    add_file_resource_preview_plugin,
+    quart_app,
+    unauthenticated,
+)
 from kaithem.src.util import url
 
 
+@unauthenticated
 @quart_app.route("/file-preview-plugin/hls-player.html")
 async def serve_hls_player():
     return await quart.send_file(
@@ -67,12 +72,12 @@ def previewer(kw: dict[str, Any]) -> str | None:
     if "access_url" in kw:
         file_url = kw["access_url"]
     else:
-        file_url = f"/modules/module/{ url(module) }/getfileresource/{resource}?timestamp={kw.get('timestamp', 0)}"
+        file_url = f"/modules/module/{url(module)}/getfileresource/{resource}?timestamp={kw.get('timestamp', 0)}"
 
     if "thumbnail_url" in kw:
         thumb_url = kw["thumbnail_url"]
     else:
-        thumb_url = f"/modules/module/{ url(module) }/getfileresourcethumb/{resource}?timestamp={kw.get('timestamp', 0)}"
+        thumb_url = f"/modules/module/{url(module)}/getfileresourcethumb/{resource}?timestamp={kw.get('timestamp', 0)}"
 
     if resource.split(".")[-1] in thumbnailable or mime in thumbnailable_mime:
         if resource.split(".")[-1] not in video_ext:

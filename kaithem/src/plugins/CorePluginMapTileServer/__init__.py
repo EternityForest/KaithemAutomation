@@ -13,6 +13,7 @@ import quart
 from scullery import scheduling
 
 from kaithem.api import settings
+from kaithem.api.web import unauthenticated
 from kaithem.src import directories, pages, quart_app
 
 
@@ -231,6 +232,7 @@ async def get_tile(x, y, z, map="openstreetmap"):
             approximate_tile_cache_size += len(r)
 
 
+@unauthenticated
 @quart_app.app.route("/maptiles/tile/<z>/<x>/<y>")
 @quart_app.app.route("/maptiles/tile/<z>/<x>/<y>.png")
 async def serve_map_tile(z, x, y):
@@ -244,10 +246,14 @@ async def serve_map_tile(z, x, y):
 
     if pages.canUserDoThis("/users/maptiles.view", pages.getAcessingUser()):
         if os.path.exists(get_fn(x, y, z, map)):
-            return await quart.send_file(get_fn(x, y, z, map))
+            return await quart.send_file(
+                get_fn(x, y, z, map)
+            )  # pragma: allow-unsafe-traversal -- z/x/y are digit-validated and map is allow-listed above; get_fn builds cache paths
 
         if os.path.exists(get_avif_fn(x, y, z, map)):
-            img = PIL.Image.open(get_avif_fn(x, y, z, map))
+            img = PIL.Image.open(
+                get_avif_fn(x, y, z, map)
+            )  # pragma: allow-unsafe-traversal -- z/x/y are digit-validated and map is allow-listed above; get_fn builds cache paths
             b = io.BytesIO()
             img.save(b, format="png")
             return quart.Response(b.getvalue(), mimetype="image/png")
@@ -262,10 +268,13 @@ async def serve_map_tile(z, x, y):
                 mtime = os.path.getmtime(fn)
                 os.utime(fn, times=(time.time(), mtime))
 
-            return await quart.send_file(get_fn(x, y, z, map))
+            return await quart.send_file(
+                get_fn(x, y, z, map)
+            )  # pragma: allow-unsafe-traversal -- z/x/y are digit-validated and map is allow-listed above; get_fn builds cache paths
     raise RuntimeError("No Tile Found")
 
 
+@unauthenticated
 @quart_app.app.route("/maptiles/tilejson")
 async def serve_tilejson():
     """Serve TileJSON fragments for all configured layers."""

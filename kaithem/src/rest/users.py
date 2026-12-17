@@ -13,9 +13,11 @@ from __future__ import annotations
 import quart
 
 from kaithem.api import web
+from kaithem.api.web import unauthenticated
 from kaithem.src.quart_app import app
 
 
+@unauthenticated
 @app.route("/api/users/me", methods=["GET"])
 async def users_me():
     """Return the username the current request authenticates as.

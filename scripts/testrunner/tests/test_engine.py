@@ -58,6 +58,17 @@ def _write(tmp_path: Path, text: str = FAKE_TOML) -> Config:
     return Config(path)
 
 
+def _collect(lines: list[str]):  # noqa: ANN202 - test helper
+    def _listener(kind: str, node_id: str, line: object) -> None:
+        lines.append(
+            line.decode(errors="replace")
+            if isinstance(line, bytes)
+            else str(line)
+        )
+
+    return _listener
+
+
 def test_validation_unknown_key(tmp_path: Path) -> None:
     path = tmp_path / "tests.toml"
     path.write_text('[fixtures.a]\nbogus = "x"\n')
@@ -109,7 +120,7 @@ def test_fixture_order(tmp_path: Path) -> None:
 async def test_run_many_and_loop_fallback(tmp_path: Path) -> None:
     config = _write(tmp_path)
     lines: list[str] = []
-    engine = Engine(config, listener=lambda k, n, line: lines.append(line))
+    engine = Engine(config, listener=_collect(lines))
     assert await engine.run_groups(["echo"]) is True
     assert any("ran-groups" in line for line in lines)
     assert (tmp_path / "base.flag").exists()
@@ -198,7 +209,7 @@ run = { cmd = "echo as-root", sudo = "root" }
     engine = Engine(
         config,
         sudo_provider=provider,
-        listener=lambda k, n, line: lines.append(line),
+        listener=_collect(lines),
     )
     assert await engine.run_groups(["priv"]) is True
     assert any("as-root" in line for line in lines)
@@ -369,8 +380,12 @@ async def test_tui_actions_and_closed_trees(tmp_path: Path) -> None:
         await pilot.press("enter")
         await asyncio.sleep(0.6)
         await pilot.pause()
-        node = engine.nodes[session_id]
-        assert any("hello-console" in line for line in node.log)
+        app._tick()
+        await pilot.pause()
+        screen = app._vt_screens.get(session_id)
+        assert screen is not None
+        assert "hello-console" in "\n".join(screen.display)
+        assert b"hello-console" in bytes(session.raw_output)
         # Stop the session with s (tree must have focus, not the
         # console input the user was typing in).
         from textual.widgets import Tree
@@ -1054,4 +1069,140 @@ run = "sleep 30"
         app._refresh_buttons()
         await pilot.pause()
         assert any("Run group slow" in s for s in labels())
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_ready_wait_parallel_gate(tmp_path: Path) -> None:
+    """ready_wait polls in parallel with start; tests wait for both."""
+    import time as _time
+
+    (tmp_path / "serve.py").write_text(
+        "import time\n"
+        "time.sleep(1.5)\n"
+        "open('ready.flag', 'w').write('ok')\n"
+        "time.sleep(30)\n"
+    )
+    config = _write(
+        tmp_path,
+        """
+[fixtures.svc]
+start = "python3 serve.py"
+detect = "test -f ready.flag"
+ready_wait = "test -f ready.flag"
+detect_timeout = 20
+
+[testgroups.g]
+pattern = "t_*.py"
+run_one = "test -f ready.flag && echo ready-ok"
+depends = "svc"
+""",
+    )
+    engine = Engine(config)
+    began = _time.monotonic()
+    ok = await asyncio.wait_for(engine.run_groups(["g"]), timeout=30)
+    elapsed = _time.monotonic() - began
+    assert ok is True
+    # Gate waited for the flag (~1.5s) but not the full 30s sleep.
+    assert elapsed < 15
+    assert engine.nodes["fixture:svc"].detected.value == "running"
+    await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_ready_wait_runonly_and_timeout(tmp_path: Path) -> None:
+    """Run-only fixture: ready_wait gates after run; timeout fails."""
+    config = _write(
+        tmp_path,
+        """
+[fixtures.slowsetup]
+run = "sleep 1; touch done.flag"
+detect = "test -f done.flag"
+ready_wait = "test -f done.flag"
+detect_timeout = 20
+
+[testgroups.g]
+run = "echo ok"
+depends = "slowsetup"
+
+[fixtures.never]
+start = "sleep 30"
+detect = "false"
+ready_wait = "false"
+detect_timeout = 2
+
+[testgroups.h]
+run = "echo ok"
+depends = "never"
+""",
+    )
+    engine = Engine(config)
+    assert await asyncio.wait_for(engine.run_groups(["g"]), timeout=20) is True
+    assert await asyncio.wait_for(engine.run_groups(["h"]), timeout=20) is False
+    assert engine.nodes["group:h"].status.value == "blocked"
+    await engine.shutdown()
+
+
+def test_vt_row_text_styles() -> None:
+    import pyte
+    from testrunner.app import TestRunnerApp
+
+    screen = pyte.Screen(30, 3)
+    stream = pyte.ByteStream(screen)
+    stream.feed(b"plain \x1b[1mbold\x1b[0m \x1b[31mred\x1b[0m end")
+    row0 = screen.buffer[0]
+    text = TestRunnerApp._vt_row_text(row0)  # noqa: SLF001
+    plain = str(text)
+    assert "plain" in plain and "bold" in plain and "red" in plain
+    # Cursor addressing / overwrite semantics come from pyte itself.
+    stream.feed(b"\x1b[HOVER")
+    assert screen.display[0].startswith("OVER")
+
+
+@pytest.mark.asyncio
+async def test_vt_pilot_interactive(tmp_path: Path) -> None:
+    """Interactive session renders through pyte (ANSI-aware)."""
+    (tmp_path / "echoer.py").write_text(
+        "import sys\n"
+        "for line in sys.stdin:\n"
+        "    print('got:' + line.strip(), flush=True)\n"
+    )
+    config = _write(
+        tmp_path,
+        """
+[[actions]]
+name = "Echoer"
+cmd = "python3 -u echoer.py"
+interactive = true
+""",
+    )
+    from testrunner.app import TestRunnerApp
+    from textual.widgets import Input
+
+    engine = Engine(config)
+    app = TestRunnerApp(engine)
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        app._select_node("action:Echoer")
+        await pilot.press("r")
+        for _ in range(30):
+            await asyncio.sleep(0.2)
+            await pilot.pause()
+            if app._selected.startswith("session:"):
+                break
+        assert app._selected.startswith("session:")
+        session_id = app._selected
+        box = app.query_one("#console-input", Input)
+        box.focus()
+        box.value = "hello-vt"
+        await pilot.press("enter")
+        await asyncio.sleep(1.0)
+        await pilot.pause()
+        app._tick()
+        await pilot.pause()
+        screen = app._vt_screens.get(session_id)
+        assert screen is not None
+        joined = "\n".join(screen.display)
+        assert "got:hello-vt" in joined
+        await engine.stop_session(session_id)
         await engine.shutdown()

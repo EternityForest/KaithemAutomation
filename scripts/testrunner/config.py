@@ -34,6 +34,7 @@ FIXTURE_KEYS = {
     "timeout",
     "detect_timeout",
     "env",
+    "ready_wait",
 }
 GROUP_KEYS = {
     "runner",
@@ -85,6 +86,7 @@ class FixtureDef(TypedDict, total=False):
     timeout: float
     detect_timeout: float
     env: dict[str, str]
+    ready_wait: str  # shell probe polled in parallel until ready
 
 
 class GroupDef(TypedDict, total=False):
@@ -349,6 +351,10 @@ class Config:
         for key in ("run", "start", "detect", "teardown"):
             if key in fixture:
                 _validate_command(fixture[key], f"fixtures.{name}.{key}")
+        if "ready_wait" in fixture:
+            _validate_command(
+                fixture["ready_wait"], f"fixtures.{name}.ready_wait"
+            )
         if "start" in fixture and "detect" not in fixture:
             raise ConfigError(
                 f"[fixtures.{name}] start= requires detect= "

@@ -652,11 +652,15 @@ async def resource_metadata_page(module, resource):
         )
 
         if os.path.isdir(file_data_dir):
-            for j in os.listdir(file_data_dir):
+            for j in os.listdir(
+                file_data_dir
+            ):  # pragma: allow-unsafe-traversal -- entries come from listdir of a getModuleDir-rooted media folder
                 if j.endswith(
                     (".png", ".jpg", ".avif", ".png", ".gif", ".svg")
                 ):
-                    fn = os.path.join(file_data_dir, j)
+                    fn = os.path.join(
+                        file_data_dir, j
+                    )  # pragma: allow-unsafe-traversal -- entries come from listdir of a getModuleDir-rooted media folder
                     if os.path.isfile(fn):
                         builtin_img.append(
                             (
@@ -719,13 +723,13 @@ async def module_update(module):
             new_location = kwargs.get("location", None).strip() or None
 
             # Where it *would* be if it was an internal module
-            internal_location = os.path.join(
+            internal_location = os.path.join(  # pragma: allow-unsafe-traversal -- admin-only module relocation; destination is an admin-supplied absolute path
                 directories.vardir, "modules", "data", kwargs["name"]
             )
 
             # Where the ext location marker would be.
             # We don't yet know if it actually exists.
-            ext_location_marker = os.path.join(
+            ext_location_marker = os.path.join(  # pragma: allow-unsafe-traversal -- admin-only module relocation; destination is an admin-supplied absolute path
                 directories.moduledir,
                 "data",
                 f"__{util.url(module)}.location",
@@ -745,19 +749,23 @@ async def module_update(module):
                         raise ValueError(
                             f"Module {kwargs['name']} already exists as internal"
                         )
-                    shutil.copytree(
+                    shutil.copytree(  # pragma: allow-unsafe-traversal -- admin-only module relocation; destination is an admin-supplied absolute path
                         old_external_module_location, internal_location
                     )
                     # Delete the external module location marker
                     if os.path.isfile(ext_location_marker):
-                        os.remove(ext_location_marker)
+                        os.remove(
+                            ext_location_marker
+                        )  # pragma: allow-unsafe-traversal -- admin-only module relocation; destination is an admin-supplied absolute path
 
                     if module in external_module_locations:
                         del external_module_locations[module]
                 else:
                     # This means saving to an external module
                     if os.path.exists(new_location):
-                        if os.listdir(new_location):
+                        if os.listdir(
+                            new_location
+                        ):  # pragma: allow-unsafe-traversal -- admin-only module relocation; destination is an admin-supplied absolute path
                             raise ValueError(
                                 f"Module {kwargs['name']} already exists as external"
                             )
@@ -766,7 +774,7 @@ async def module_update(module):
                         old_external_module_location or internal_location
                     )
 
-                    shutil.copytree(
+                    shutil.copytree(  # pragma: allow-unsafe-traversal -- admin-only module relocation; destination is an admin-supplied absolute path
                         old_location,
                         new_location,
                     )
