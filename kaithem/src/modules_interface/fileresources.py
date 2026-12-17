@@ -35,7 +35,10 @@ async def scanfileresources(path: str):
 
     ret = []
     for module in modules:
-        base = _filedata_path(module, path)
+        try:
+            base = _filedata_path(module, path)
+        except Exception:
+            continue
         if os.path.isdir(base):
             for root, dirs, files in os.walk(base):
                 for f in files:

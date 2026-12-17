@@ -239,7 +239,7 @@ async def serve_map_tile(z, x, y):
     # These end up in a path, so nothing but plain digits is allowed.
     if not (z.isdigit() and x.isdigit() and y.isdigit()):
         quart.abort(404)
-    if map not in get_layers_config():
+    if map not in get_layers_config() and map not in DEFAULT_LAYERS:
         quart.abort(404)
 
     if pages.canUserDoThis("/users/maptiles.view", pages.getAcessingUser()):
