@@ -72,12 +72,6 @@ def _get_instance(
     return instance_resource_type.runtime_objects.get((module, resource))
 
 
-def _require_admin() -> tuple[quart.Response, int] | None:
-    if web.has_permission("system_admin"):
-        return None
-    return quart.jsonify({"error": "forbidden"}), 403
-
-
 def _error(message: str, status: int = 400):
     return quart.jsonify({"error": message}), status
 
@@ -231,10 +225,8 @@ async def _run_action(
 
 
 @api_bp.route("/app/<module>/<resource>", methods=["GET"])
+@web.admin_only_api()
 async def get_app(module: str, resource: str):
-    error = _require_admin()
-    if error is not None:
-        return error
     app = _get_app(module, resource)
     if app is None:
         return _error("not_found", 404)
@@ -242,10 +234,8 @@ async def get_app(module: str, resource: str):
 
 
 @api_bp.route("/app/<module>/<resource>/<action>", methods=["POST"])
+@web.admin_only_api()
 async def app_action(module: str, resource: str, action: str):
-    error = _require_admin()
-    if error is not None:
-        return error
     app = _get_app(module, resource)
     if app is None:
         return _error("not_found", 404)
@@ -262,10 +252,8 @@ async def app_action(module: str, resource: str, action: str):
 
 
 @api_bp.route("/instance/<module>/<resource>", methods=["GET"])
+@web.admin_only_api()
 async def get_instance(module: str, resource: str):
-    error = _require_admin()
-    if error is not None:
-        return error
     instance = _get_instance(module, resource)
     if instance is None:
         return _error("not_found", 404)
@@ -273,10 +261,8 @@ async def get_instance(module: str, resource: str):
 
 
 @api_bp.route("/instance/<module>/<resource>/<action>", methods=["POST"])
+@web.admin_only_api()
 async def instance_action(module: str, resource: str, action: str):
-    error = _require_admin()
-    if error is not None:
-        return error
     instance = _get_instance(module, resource)
     if instance is None:
         return _error("not_found", 404)
@@ -293,18 +279,14 @@ async def instance_action(module: str, resource: str, action: str):
 
 
 @api_bp.route("/templates", methods=["GET"])
+@web.admin_only_api()
 async def list_templates():
-    error = _require_admin()
-    if error is not None:
-        return error
     return quart.jsonify({"builtin": sorted(TEMPLATES)})
 
 
 @api_bp.route("/create", methods=["POST"])
+@web.admin_only_api()
 async def create_app():
-    error = _require_admin()
-    if error is not None:
-        return error
     try:
         body = await _read_body()
     except (ValueError, TypeError) as exc:
@@ -334,15 +316,13 @@ async def create_app():
 
 
 @api_bp.route("/env-options/<format>", methods=["GET"])
+@web.admin_only_api()
 async def env_options(format: str):
     """List the choices a ``[[env-config]]`` format offers.
 
     Formats without dynamic choices (``text``, ``file``, ``enum``) return
     an empty list; the enum's choices ship with the entry itself.
     """
-    error = _require_admin()
-    if error is not None:
-        return error
     if format not in ENV_FORMATS:
         return _error("unknown_format", 404)
     options = await asyncio.to_thread(list_options, format)

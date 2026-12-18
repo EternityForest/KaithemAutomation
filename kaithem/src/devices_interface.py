@@ -15,6 +15,7 @@ from quart import Response, redirect
 from quart.ctx import copy_current_request_context
 from scullery import units
 
+from kaithem.api import web
 from kaithem.src import (
     devices,
     messagebus,
@@ -55,12 +56,9 @@ def render_device_tag(obj, tag):
 
 
 @app.route("/devices")
+@web.admin_only_api()
 def devices_index():
     """Index page for web interface"""
-    try:
-        pages.require("system_admin")
-    except PermissionError:
-        return pages.loginredirect(pages.geturl())
     try:
         d = pages.get_template("devices/index.html").render(
             deviceData=devices.devices_host.get_devices(),
@@ -392,8 +390,8 @@ def delete_device(name, delete_conf_dir=False):
 
 
 @app.route("/udisks/mount", methods=["POST"])
+@web.admin_only_api()
 async def mount_device():
-    pages.require("system_admin")
     form = await quart.request.form
 
     dev = str(form.get("partition"))
@@ -401,7 +399,10 @@ async def mount_device():
 
     @copy_current_request_context
     def f():
-        subprocess.check_call(["udisksctl", "mount", "-b", dev])
+        subprocess.check_call(
+            ["udisksctl", "mount", "-b", dev]
+        )  # pragma: allow-unsafe-traversal -- system_admin only;
+        # dev is realpath of form value, argv list without shell
 
     await f()
 
@@ -418,7 +419,10 @@ async def unmount_device():
 
     @copy_current_request_context
     def f():
-        subprocess.check_call(["udisksctl", "unmount", "-b", dev])
+        subprocess.check_call(
+            ["udisksctl", "unmount", "-b", dev]
+        )  # pragma: allow-unsafe-traversal -- system_admin only;
+        # dev is realpath of form value, argv list without shell
 
     await f()
 

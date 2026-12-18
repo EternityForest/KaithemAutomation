@@ -1511,50 +1511,35 @@ def _persist_settings(
 # -- REST API ---------------------------------------------------------------
 
 
-def _check_admin() -> tuple[quart.Response, int] | None:
-    """A 403 response for non-admin API callers, else None."""
-    if web.has_permission("system_admin"):
-        return None
-    return quart.jsonify({"error": "forbidden"}), 403
-
-
 @api_bp.route("/devices", methods=["GET"])
+@web.admin_only_api()
 async def list_devices():
     """Every PortAudio input device, for the console's datalist."""
-    error = _check_admin()
-    if error is not None:
-        return error
     devices = await asyncio.to_thread(list_portaudio_devices)
     return quart.jsonify({"status": "ok", "devices": devices})
 
 
 @api_bp.route("/output-devices", methods=["GET"])
+@web.admin_only_api()
 async def list_output_devices():
     """Every PortAudio output device, for the console's datalist."""
-    error = _check_admin()
-    if error is not None:
-        return error
     devices = await asyncio.to_thread(list_portaudio_output_devices)
     return quart.jsonify({"status": "ok", "devices": devices})
 
 
 @api_bp.route("/shortcuts", methods=["GET"])
+@web.admin_only_api()
 async def list_shortcuts():
     """Every Chandler shortcut code that currently has a listener."""
-    error = _check_admin()
-    if error is not None:
-        return error
     from kaithem.src.chandler.global_actions import get_sc_codes
 
     return quart.jsonify({"status": "ok", "shortcuts": get_sc_codes()})
 
 
 @api_bp.route("/meta", methods=["GET"])
+@web.admin_only_api()
 async def api_meta():
     """Backends, limits, and TTS models, so the console has one source."""
-    error = _check_admin()
-    if error is not None:
-        return error
     tts_models = await asyncio.to_thread(list_tts_models)
     return quart.jsonify(
         {
@@ -1576,11 +1561,9 @@ async def api_meta():
 
 
 @api_bp.route("/<module>/<resource>/state", methods=["GET"])
+@web.admin_only_api()
 async def get_state(module: str, resource: str):
     """The current settings and live flags of one voice agent."""
-    error = _check_admin()
-    if error is not None:
-        return error
     runtime = _get_runtime(module, resource)
     if runtime is None:
         return quart.jsonify({"error": "not_found"}), 404
@@ -1588,11 +1571,9 @@ async def get_state(module: str, resource: str):
 
 
 @api_bp.route("/<module>/<resource>/config", methods=["POST"])
+@web.admin_only_api()
 async def set_config(module: str, resource: str):
     """Patch persisted settings and apply them to the live runtime."""
-    error = _check_admin()
-    if error is not None:
-        return error
     runtime = _get_runtime(module, resource)
     if runtime is None:
         return quart.jsonify({"error": "not_found"}), 404
@@ -1609,11 +1590,9 @@ async def set_config(module: str, resource: str):
 
 
 @api_bp.route("/<module>/<resource>/mute", methods=["POST"])
+@web.admin_only_api()
 async def set_mute(module: str, resource: str):
     """Turn transcription on or off for the running resource."""
-    error = _check_admin()
-    if error is not None:
-        return error
     runtime = _get_runtime(module, resource)
     if runtime is None:
         return quart.jsonify({"error": "not_found"}), 404
@@ -1625,11 +1604,9 @@ async def set_mute(module: str, resource: str):
 
 
 @api_bp.route("/<module>/<resource>/transcript", methods=["POST"])
+@web.admin_only_api()
 async def send_transcript(module: str, resource: str):
     """Process typed text as though the model had spoken it."""
-    error = _check_admin()
-    if error is not None:
-        return error
     runtime = _get_runtime(module, resource)
     if runtime is None:
         return quart.jsonify({"error": "not_found"}), 404

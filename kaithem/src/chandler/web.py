@@ -139,7 +139,9 @@ async def get_file_thumbnail():
     except Exception:
         t = None
     if t:
-        return await quart.send_file(t)
+        return await quart.send_file(
+            t
+        )  # pragma: allow-unsafe-traversal -- thumbnail path from vignette.get_thumbnail of media-allowlisted fn
     return await quart.send_file(
         os.path.join(directories.datadir, "static/img/1x1.png")
     )

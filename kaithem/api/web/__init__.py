@@ -6,10 +6,14 @@ import socket as _socket
 import threading as _threading
 import weakref as _weakref
 from collections.abc import Callable
+from functools import wraps as _wraps
+from inspect import iscoroutinefunction as _iscoroutinefunction
 from typing import Any
 
 import jinja2 as _jinja2
+import quart as _quart
 
+from kaithem.api.decorator_tags import authenticator
 from kaithem.src import directories as _directories
 from kaithem.src import pages as _pages
 from kaithem.src import theming
@@ -254,6 +258,102 @@ def require(permission: str):
     return _pages.require(permission)
 
 
+@authenticator
+def admin_only_page(permission: str = "system_admin"):
+    """Decorator factory: require ``permission``, login-redirect on failure.
+
+    Page-style counterpart of :func:`admin_only_api`.  On failure the
+    ``KaithemUserPermissionError`` propagates to the global handler in
+    ``quart_app``, which redirects to the login page and back — right
+    for browser pages, wrong for JSON APIs consumed by iframes/clients.
+
+    Usage::
+
+        @admin_only_page()
+        async def handler(...): ...
+
+        @admin_only_page("view_admin_info")
+        def handler(...): ...
+    """
+
+    def decorator(f):
+        if _iscoroutinefunction(f):
+
+            @_wraps(f)
+            async def wrapper(*args, **kwargs):
+                _pages.require(permission)
+                return await f(*args, **kwargs)
+
+        else:
+
+            @_wraps(f)
+            def wrapper(*args, **kwargs):
+                _pages.require(permission)
+                return f(*args, **kwargs)
+
+        return wrapper
+
+    return decorator
+
+
+@authenticator
+def admin_only_api(permission: str = "system_admin"):
+    """Decorator factory: require ``permission``, JSON error on failure.
+
+    API-style counterpart of :func:`admin_only_page`.  Unauthenticated
+    callers get ``401 {"error": "not_logged_in"}``; authenticated users
+    lacking the permission get ``403 {"error": "forbidden"}``.  Never
+    redirects, so iframe/API callers can render the failure themselves.
+
+    Usage::
+
+        @admin_only_api()
+        async def handler(...): ...
+
+        @admin_only_api("chandler_operator")
+        def handler(...): ...
+    """
+
+    def _deny():
+        if _pages.getAcessingUser() == "__guest__":
+            return _quart.jsonify({"error": "not_logged_in"}), 401
+        return _quart.jsonify({"error": "forbidden"}), 403
+
+    def decorator(f):
+        if _iscoroutinefunction(f):
+
+            @_wraps(f)
+            async def wrapper(*args, **kwargs):
+                try:
+                    _pages.require(permission)
+                except _pages.KaithemUserPermissionError:
+                    return _deny()
+                return await f(*args, **kwargs)
+
+        else:
+
+            @_wraps(f)
+            def wrapper(*args, **kwargs):
+                try:
+                    _pages.require(permission)
+                except _pages.KaithemUserPermissionError:
+                    return _deny()
+                return f(*args, **kwargs)
+
+        return wrapper
+
+    return decorator
+
+
 # Re-exported for convenience; defined in kaithem.api.decorator_tags so
 # quart_app can use it without an import cycle.
-from kaithem.api.decorator_tags import unauthenticated  # noqa: E402,F401
+from kaithem.api.decorator_tags import (  # noqa: E402,F401
+    admin_only,
+    authenticator,
+    no_untrusted,
+    public_endpoint,
+    returns_untrusted,
+    router,
+    sanitizer,
+    unauthenticated,
+)

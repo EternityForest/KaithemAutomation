@@ -45,15 +45,21 @@ async def scanfileresources(path: str):
                     ret.append(
                         {
                             "module": module,
-                            "path": os.path.join(root, f),
-                            "size": os.path.getsize(os.path.join(root, f)),
+                            "path": os.path.join(
+                                root, f
+                            ),  # pragma: allow-unsafe-traversal -- walk/listdir entries under the safe_join-validated base
+                            "size": os.path.getsize(
+                                os.path.join(root, f)
+                            ),  # pragma: allow-unsafe-traversal -- walk/listdir entries under the safe_join-validated base
                         }
                     )
                 for d in dirs:
                     ret.append(
                         {
                             "module": module,
-                            "path": os.path.join(root, d),
+                            "path": os.path.join(
+                                root, d
+                            ),  # pragma: allow-unsafe-traversal -- walk/listdir entries under the safe_join-validated base
                             "size": 0,
                             "is_dir": True,
                         }
@@ -79,14 +85,18 @@ async def listfileresourcesfolder(
     if recursive == "true":
         for root, dirs, walkfiles in os.walk(abs_dir):
             for i in walkfiles:
-                files.append(os.path.join(root, i))
+                files.append(
+                    os.path.join(root, i)
+                )  # pragma: allow-unsafe-traversal -- walk/listdir entries under the safe_join-validated base
     else:
         files = os.listdir(abs_dir)
 
     ret = []
 
     for i in files:
-        abs = i if os.path.isabs(i) else os.path.join(abs_dir, i)
+        abs = (
+            i if os.path.isabs(i) else os.path.join(abs_dir, i)
+        )  # pragma: allow-unsafe-traversal -- walk/listdir entries under the safe_join-validated base
 
         if os.path.isdir(abs):
             i = i + "/"

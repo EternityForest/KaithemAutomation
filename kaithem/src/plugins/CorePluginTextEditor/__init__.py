@@ -486,7 +486,9 @@ async def api_rename():
 
     def f():
         fn = _workspace_path(workspace, _rel_path(path))
-        new_fn = os.path.join(os.path.dirname(fn), new_name)
+        new_fn = os.path.join(
+            os.path.dirname(fn), new_name
+        )  # pragma: allow-unsafe-traversal -- validated workspace path / dirname of validated path
         if os.path.exists(new_fn):
             return quart.jsonify({"error": "exists"}), 400
         os.rename(fn, new_fn)
@@ -612,7 +614,9 @@ async def text_editor_ws():
 
     def _path_abs(p: str) -> str | None:
         """Resolve a subscribed path to an absolute path inside root."""
-        full = os.path.realpath(os.path.join(root, p))
+        full = os.path.realpath(
+            os.path.join(root, p)
+        )  # pragma: allow-unsafe-traversal -- validated workspace path / dirname of validated path
         if full != root and not full.startswith(root + os.sep):
             return None
         return full

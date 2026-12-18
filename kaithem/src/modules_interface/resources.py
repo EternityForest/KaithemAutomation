@@ -644,7 +644,7 @@ async def resource_metadata_page(module, resource):
     builtin_img.sort()
 
     for i in modules_state.ActiveModules.keys():
-        file_data_dir = os.path.join(
+        file_data_dir = os.path.join(  # pragma: allow-unsafe-traversal -- getModuleDir-rooted media folder
             modules_state.getModuleDir(i),
             "__filedata__",
             "media",

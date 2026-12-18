@@ -42,13 +42,6 @@ api_bp = Blueprint(
 )
 
 
-def _check_admin() -> tuple[quart.Response, int] | None:
-    """Return a deterministic 403 response for non-admin API callers."""
-    if web.has_permission("system_admin"):
-        return None
-    return quart.jsonify({"error": "forbidden"}), 403
-
-
 def _check_ws_admin() -> bool:
     return web.has_permission("system_admin", asgi=quart.websocket.scope)
 
@@ -69,10 +62,8 @@ def _ok(snapshot: dict) -> quart.Response:
 
 
 @api_bp.route("/snapshot", methods=["GET"])
+@web.admin_only_api()
 async def bluetooth_snapshot():
-    error = _check_admin()
-    if error is not None:
-        return error
     snapshot = await asyncio.to_thread(manager.snapshot)
     decorated = await asyncio.to_thread(supervisor.decorate_snapshot, snapshot)
     return quart.jsonify(
@@ -85,10 +76,8 @@ async def bluetooth_snapshot():
 
 
 @api_bp.route("/refresh", methods=["POST"])
+@web.admin_only_api()
 async def bluetooth_refresh():
-    error = _check_admin()
-    if error is not None:
-        return error
     try:
         snapshot = await asyncio.to_thread(manager.refresh)
     except BluezError as exc:
@@ -97,10 +86,8 @@ async def bluetooth_refresh():
 
 
 @api_bp.route("/discovering", methods=["POST"])
+@web.admin_only_api()
 async def bluetooth_set_discovering():
-    error = _check_admin()
-    if error is not None:
-        return error
     body = await quart.request.get_json(force=True, silent=True) or {}
     if not isinstance(body, dict) or not isinstance(
         body.get("discovering"), bool
@@ -119,6 +106,7 @@ async def bluetooth_set_discovering():
 
 
 @api_bp.route("/adapters/<path:identifier>/properties", methods=["POST"])
+@web.admin_only_api()
 async def bluetooth_set_adapter_properties(identifier: str):
     """Set writable adapter properties (Powered, Discoverable, etc.).
 
@@ -126,9 +114,6 @@ async def bluetooth_set_adapter_properties(identifier: str):
     body is a mapping of property names to values; ``Advertising`` is a
     pseudo-property handled through ``LEAdvertisingManager1``.
     """
-    error = _check_admin()
-    if error is not None:
-        return error
     body = await quart.request.get_json(force=True, silent=True) or {}
     if not isinstance(body, dict) or not body:
         return quart.jsonify({"error": "invalid_request"}), 400
@@ -142,10 +127,8 @@ async def bluetooth_set_adapter_properties(identifier: str):
 
 
 @api_bp.route("/devices/<address>/pair", methods=["POST"])
+@web.admin_only_api()
 async def bluetooth_pair(address: str):
-    error = _check_admin()
-    if error is not None:
-        return error
     try:
         snapshot = await asyncio.to_thread(manager.pair, address)
     except BluezError as exc:
@@ -154,10 +137,8 @@ async def bluetooth_pair(address: str):
 
 
 @api_bp.route("/devices/<address>/connect", methods=["POST"])
+@web.admin_only_api()
 async def bluetooth_connect(address: str):
-    error = _check_admin()
-    if error is not None:
-        return error
     try:
         snapshot = await asyncio.to_thread(manager.connect, address)
     except BluezError as exc:
@@ -166,10 +147,8 @@ async def bluetooth_connect(address: str):
 
 
 @api_bp.route("/devices/<address>/disconnect", methods=["POST"])
+@web.admin_only_api()
 async def bluetooth_disconnect(address: str):
-    error = _check_admin()
-    if error is not None:
-        return error
     try:
         snapshot = await asyncio.to_thread(manager.disconnect, address)
     except BluezError as exc:
@@ -178,10 +157,8 @@ async def bluetooth_disconnect(address: str):
 
 
 @api_bp.route("/devices/<address>/trust", methods=["POST"])
+@web.admin_only_api()
 async def bluetooth_set_trusted(address: str):
-    error = _check_admin()
-    if error is not None:
-        return error
     body = await quart.request.get_json(force=True, silent=True) or {}
     if not isinstance(body, dict) or not isinstance(body.get("trusted"), bool):
         return quart.jsonify({"error": "invalid_request"}), 400
@@ -195,10 +172,8 @@ async def bluetooth_set_trusted(address: str):
 
 
 @api_bp.route("/devices/<address>/config", methods=["GET"])
+@web.admin_only_api()
 async def bluetooth_get_device_config(address: str):
-    error = _check_admin()
-    if error is not None:
-        return error
     config = await asyncio.to_thread(supervisor.get_device_config, address)
     return quart.jsonify(
         {
@@ -209,11 +184,9 @@ async def bluetooth_get_device_config(address: str):
 
 
 @api_bp.route("/devices/<address>/config", methods=["POST"])
+@web.admin_only_api()
 async def bluetooth_set_device_config(address: str):
     """Apply a partial per-device config update (auto_connect/alerts/name)."""
-    error = _check_admin()
-    if error is not None:
-        return error
     body = await quart.request.get_json(force=True, silent=True) or {}
     if not isinstance(body, dict) or not body:
         return quart.jsonify({"error": "invalid_request"}), 400
@@ -234,20 +207,16 @@ async def bluetooth_set_device_config(address: str):
 
 
 @api_bp.route("/devices/<address>/config", methods=["DELETE"])
+@web.admin_only_api()
 async def bluetooth_delete_device_config(address: str):
-    error = _check_admin()
-    if error is not None:
-        return error
     await asyncio.to_thread(supervisor.remove_device, address)
     snapshot = await asyncio.to_thread(manager.snapshot)
     return _ok(snapshot)
 
 
 @api_bp.route("/devices/<address>/forget", methods=["POST"])
+@web.admin_only_api()
 async def bluetooth_forget(address: str):
-    error = _check_admin()
-    if error is not None:
-        return error
     try:
         snapshot = await asyncio.to_thread(manager.forget, address)
     except BluezError as exc:

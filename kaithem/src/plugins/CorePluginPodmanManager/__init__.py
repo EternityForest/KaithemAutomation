@@ -35,13 +35,6 @@ api_bp = Blueprint(
 )
 
 
-def _check_admin() -> tuple[quart.Response, int] | None:
-    """Return a deterministic 403 for non-admin API callers."""
-    if web.has_permission("system_admin"):
-        return None
-    return quart.jsonify({"error": "forbidden"}), 403
-
-
 def _error(message: str, status: int = 400) -> tuple[quart.Response, int]:
     return quart.jsonify({"error": message}), status
 
@@ -90,10 +83,8 @@ def _new_temp_path(prefix: str) -> str:
 
 
 @api_bp.route("/images", methods=["GET"])
+@web.admin_only_api()
 async def podman_list_images():
-    error = _check_admin()
-    if error is not None:
-        return error
     try:
         images = await asyncio.to_thread(podman_util.list_images)
     except Exception:
@@ -102,10 +93,8 @@ async def podman_list_images():
 
 
 @api_bp.route("/tag", methods=["POST"])
+@web.admin_only_api()
 async def podman_add_tag():
-    error = _check_admin()
-    if error is not None:
-        return error
     body = await quart.request.get_json(force=True, silent=True) or {}
     image = body.get("image")
     new_tag = body.get("new_tag")
@@ -123,10 +112,8 @@ async def podman_add_tag():
 
 
 @api_bp.route("/pull", methods=["POST"])
+@web.admin_only_api()
 async def podman_pull():
-    error = _check_admin()
-    if error is not None:
-        return error
     body = await quart.request.get_json(force=True, silent=True) or {}
     image = body.get("image")
     if not isinstance(image, str):
@@ -142,10 +129,8 @@ async def podman_pull():
 
 
 @api_bp.route("/remove", methods=["POST"])
+@web.admin_only_api()
 async def podman_remove():
-    error = _check_admin()
-    if error is not None:
-        return error
     body = await quart.request.get_json(force=True, silent=True) or {}
     image = body.get("image")
     if not isinstance(image, str):
@@ -161,10 +146,8 @@ async def podman_remove():
 
 
 @api_bp.route("/prune", methods=["POST"])
+@web.admin_only_api()
 async def podman_prune():
-    error = _check_admin()
-    if error is not None:
-        return error
     try:
         result = await asyncio.to_thread(podman_util.prune)
     except Exception:
@@ -173,10 +156,8 @@ async def podman_prune():
 
 
 @api_bp.route("/export", methods=["GET"])
+@web.admin_only_api()
 async def podman_export():
-    error = _check_admin()
-    if error is not None:
-        return error
     image = (quart.request.args.get("image") or "").strip()
     if not image:
         return _error("invalid_request")
@@ -217,11 +198,8 @@ async def podman_export():
 
 
 @api_bp.route("/import", methods=["POST"])
+@web.admin_only_api()
 async def podman_import():
-    error = _check_admin()
-    if error is not None:
-        return error
-
     await asyncio.to_thread(_sweep_stale_archives)
     descriptor, path = _new_temp_file("kaithem-import-")
     try:
@@ -243,8 +221,8 @@ quart_app.register_blueprint(api_bp)
 
 
 @quart_app.route("/podman")
+@web.admin_only_api()
 async def podman_page():
-    web.require("system_admin")
     return quart.redirect(
         "/static/vite/kaithem/src/plugins/CorePluginPodmanManager/index.html"
     )

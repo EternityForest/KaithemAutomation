@@ -209,7 +209,9 @@ async def files(path=""):
         pages.require("system_admin")
     except PermissionError:
         return pages.loginredirect(pages.geturl())
-    dir = os.path.join("/", path)
+    dir = os.path.join(
+        "/", path
+    )  # pragma: allow-unsafe-traversal -- admin file manager operates on the whole filesystem by design
 
     kwargs = dict(await quart.request.form)
     kwargs.update(quart.request.args)

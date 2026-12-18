@@ -31,9 +31,11 @@ import os
 import shutil
 import tempfile
 import threading
+from collections.abc import Mapping
 from typing import Any, override
 from urllib.parse import quote, urlencode
 
+import pydantic
 import quart
 import structlog
 from quart import Blueprint
@@ -229,8 +231,10 @@ def _normalize_state(module: str, resource: str, raw: Any) -> dict[str, Any]:
     return state
 
 
-def _default_state(data: dict[str, Any]) -> dict[str, Any]:
+def _default_state(data: dict[str, Any] | None) -> dict[str, Any]:
     """The start state stored in the resource, or ``{"type": "none"}``."""
+    if data is None:
+        return _coerce_state(None)
     return _coerce_state(data.get("default_state"))
 
 
@@ -249,10 +253,9 @@ def _coerce_state(raw: Any) -> dict[str, Any]:
         return _empty_state()
 
 
+@pydantic.validate_call
 def sanitize_bookmark_name(name: str) -> str:
     """Return a safe, non-empty bookmark key or raise ``ValueError``."""
-    if not isinstance(name, str):
-        raise ValueError("Bookmark name must be text")
     stripped = name.strip()
     if not stripped:
         raise ValueError("Bookmark name is empty")
@@ -265,7 +268,7 @@ def sanitize_bookmark_name(name: str) -> str:
     return stripped
 
 
-def _bookmarks(data: dict[str, Any]) -> dict[str, Any]:
+def _bookmarks(data: Mapping[str, Any]) -> dict[str, Any]:
     """The well-formed bookmarks stored in a resource, keyed by name."""
     raw = data.get("bookmarks", {})
     if not isinstance(raw, dict):
@@ -399,8 +402,8 @@ def _close_all_bookmark_listeners(module: str, resource: str | None = None):
 
 
 def _effective_state(
-    module: str, resource: str, data: dict[str, Any]
-) -> dict[str, Any]:
+    module: str, resource: str, data: dict[str, Any] | None
+) -> dict[str, Any] | None:
     """Current state if one was set, else the resource's default."""
     state = _current_states.get((module, resource))
     return dict(state) if state is not None else _default_state(data)
@@ -652,7 +655,9 @@ async def presentation_list_files(module: str, resource: str):
         for name in os.listdir(directory):
             if not name.lower().endswith(".pptx"):
                 continue
-            full = os.path.join(directory, name)
+            full = os.path.join(
+                directory, name
+            )  # pragma: allow-unsafe-traversal -- entry under _content_dir
             if not os.path.isfile(full):
                 continue
             stat = os.stat(full)
@@ -718,7 +723,7 @@ async def presentation_save_file(module: str, resource: str, filename: str):
 
     path = os.path.join(
         _ensure_content_dir(module, resource), safe_name
-    )  # pragma: allow-unsafe-traversal -- safe_name comes from sanitize_pptx_filename (bare .pptx name only)
+    )  # pragma: allow-unsafe-traversal --from sanitize_pptx_filename
     try:
         _atomic_write(path, data)
     except OSError:

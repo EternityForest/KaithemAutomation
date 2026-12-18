@@ -5,7 +5,6 @@ and on the real tree.  It must stay fast and import-free: these tests load
 it by path rather than importing Kaithem.
 """
 
-import importlib.util
 import sys
 from pathlib import Path
 
@@ -16,27 +15,21 @@ CHECKER = REPO / "scripts/check_route_security.py"
 
 
 def _load_checker():
-    spec = importlib.util.spec_from_file_location(
-        "check_route_security", CHECKER
-    )
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+    scripts_dir = str(REPO / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import route_taint
+
+    return route_taint
 
 
 checker = _load_checker()
+_analyzer = checker.Analyzer()
 
 
 def _check(source: str, name: str = "sample.py") -> list:
     path = REPO / "kaithem/src/tests" / name
-    path.write_text(source)
-    try:
-        helpers = checker.collect_auth_helpers([path])
-        return checker.check_file(path, "both", helpers)
-    finally:
-        path.unlink(missing_ok=True)
+    return _analyzer.check_source(source, path, "both")
 
 
 def _codes(findings) -> set[str]:
@@ -305,8 +298,270 @@ def handler():
     assert "KAITAUTH" in _codes(findings)
 
 
+# -- tag model ---------------------------------------------------------------
+
+
+def test_router_meta_decorator_makes_public_endpoint():
+    findings = _check(
+        """
+from kaithem.api.decorator_tags import router
+from kaithem.src import quart_app
+
+
+@router
+def my_route(path):
+    def deco(f):
+        return quart_app.route(path)(f)
+
+    return deco
+
+
+@my_route("/x")
+async def handler():
+    return "ok"
+"""
+    )
+    assert "KAITAUTH" in _codes(findings)
+
+
+def test_authenticator_meta_decorator_protects():
+    findings = _check(
+        """
+import functools
+from kaithem.api.decorator_tags import authenticator
+from kaithem.api.web import require
+from kaithem.src import quart_app
+
+
+@authenticator
+def logged_in(f):
+    @functools.wraps(f)
+    async def wrapper(*args, **kwargs):
+        require("system_admin")
+        return await f(*args, **kwargs)
+
+    return wrapper
+
+
+@quart_app.app.route("/x")
+@logged_in
+async def handler():
+    return "ok"
+"""
+    )
+    assert findings == []
+
+
+def test_authenticator_without_gate_is_flagged():
+    findings = _check(
+        """
+import functools
+from kaithem.api.decorator_tags import authenticator
+from kaithem.src import quart_app
+
+
+@authenticator
+def broken(f):
+    @functools.wraps(f)
+    async def wrapper(*args, **kwargs):
+        return await f(*args, **kwargs)
+
+    return wrapper
+
+
+@quart_app.app.route("/x")
+@broken
+async def handler():
+    return "ok"
+"""
+    )
+    assert "KAITTAG" in _codes(findings)
+
+
+def test_admin_only_params_untainted():
+    findings = _check(
+        """
+import os
+import quart
+from kaithem.api.decorator_tags import authenticator
+from kaithem.api.web import require
+from kaithem.src import quart_app
+
+
+@authenticator
+def logged_in(f):
+    async def wrapper(*args, **kwargs):
+        require("system_admin")
+        return await f(*args, **kwargs)
+
+    return wrapper
+
+
+@quart_app.app.route("/x/<path:path>")
+@logged_in
+async def handler(path):
+    return await quart.send_file(path)
+"""
+    )
+    assert "KAITRAVERSAL" not in _codes(findings)
+    assert "KAITAUTH" not in _codes(findings)
+
+
+def test_admin_only_misuse_flagged():
+    findings = _check(
+        """
+from kaithem.api.decorator_tags import admin_only
+from kaithem.src import quart_app
+
+
+@quart_app.app.route("/x")
+@admin_only
+async def handler():
+    return "ok"
+"""
+    )
+    assert "KAITTAG" in _codes(findings)
+
+
+def test_taint_through_assignment_and_fstring():
+    findings = _check(
+        """
+import quart
+from kaithem.src import quart_app
+
+@quart_app.app.route("/x")
+async def handler():
+    name = quart.request.args["file"]
+    target = f"/srv/{name}"
+    return await quart.send_file(target)
+"""
+    )
+    assert "KAITRAVERSAL" in _codes(findings)
+
+
+def test_taint_to_eval_is_kaintaint():
+    findings = _check(
+        """
+from kaithem.src import quart_app
+
+@quart_app.app.route("/x")
+async def handler(code):
+    return eval(code)
+"""
+    )
+    assert "KAITAINT" in _codes(findings)
+
+
+def test_sanitizer_cleans_taint():
+    findings = _check(
+        """
+import quart
+from kaithem.api.decorator_tags import sanitizer
+from kaithem.src import quart_app
+
+
+@sanitizer
+def clean(value):
+    return value
+
+
+@quart_app.app.route("/x/<path:path>")
+async def handler(path):
+    return await quart.send_file(clean(path))
+"""
+    )
+    assert "KAITRAVERSAL" not in _codes(findings)
+
+
+def test_returns_untrusted_source():
+    findings = _check(
+        """
+import quart
+from kaithem.api.decorator_tags import returns_untrusted
+from kaithem.src import quart_app
+
+
+@returns_untrusted
+def cookie_value():
+    return "x"
+
+
+@quart_app.app.route("/x")
+async def handler():
+    value = cookie_value()
+    return eval(value)
+"""
+    )
+    assert "KAITAINT" in _codes(findings)
+
+
+def test_cookie_getter_is_tainted_source():
+    findings = _check(
+        """
+import quart
+from kaithem.src import quart_app
+
+@quart_app.app.route("/x")
+async def handler():
+    value = quart.request.cookies.get("session")
+    return eval(value)
+"""
+    )
+    assert "KAITAINT" in _codes(findings)
+
+
+def test_branch_only_sanitize_still_flagged():
+    findings = _check(
+        """
+import quart
+from kaithem.src import fsutil, quart_app
+
+@quart_app.app.route("/x/<path:path>")
+async def handler(path, use_safe):
+    target = path
+    if use_safe:
+        target = fsutil.safe_join("/srv", path)
+    return await quart.send_file(target)
+"""
+    )
+    assert "KAITRAVERSAL" in _codes(findings)
+
+
+def test_admin_only_api_decorator_protects_and_untaints():
+    findings = _check(
+        """
+import quart
+from kaithem.api import web
+from kaithem.src import quart_app
+
+@quart_app.app.route("/x/<path:path>")
+@web.admin_only_api()
+async def handler(path):
+    return await quart.send_file(path)
+"""
+    )
+    assert "KAITAUTH" not in _codes(findings)
+    assert "KAITRAVERSAL" not in _codes(findings)
+
+
+def test_admin_only_page_decorator_protects():
+    findings = _check(
+        """
+import quart
+from kaithem.api import web
+from kaithem.src import quart_app
+
+@quart_app.app.route("/x")
+@web.admin_only_page("view_admin_info")
+async def handler():
+    return "ok"
+"""
+    )
+    assert "KAITAUTH" not in _codes(findings)
+
+
 def test_repo_tree_is_clean():
-    assert checker.main([]) == 0
+    assert _analyzer.run([]) == []
 
 
 if __name__ == "__main__":

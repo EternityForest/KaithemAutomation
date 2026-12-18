@@ -694,7 +694,7 @@ async def catch_all(
         except ValueError:
             quart.abort(404)
 
-        module_folder_root = os.path.join(
+        module_folder_root = os.path.join(  # pragma: allow-unsafe-traversal -- module folder root / listdir entries under safe_join-validated fp
             modules_state.getModuleDir(module), "__filedata__"
         )
 
@@ -728,9 +728,13 @@ async def catch_all(
                 entries = []
                 folders = []
                 for i in os.listdir(fp):
-                    fn = os.path.join(fp, i)
+                    fn = os.path.join(
+                        fp, i
+                    )  # pragma: allow-unsafe-traversal -- module folder root / listdir entries under safe_join-validated fp
 
-                    if os.path.isdir(os.path.join(fp, i)):
+                    if os.path.isdir(
+                        os.path.join(fp, i)
+                    ):  # pragma: allow-unsafe-traversal -- module folder root / listdir entries under safe_join-validated fp
                         i = i + "/"
                         folders.append(
                             (
@@ -780,7 +784,9 @@ async def catch_all(
                 x = await f()
 
                 if x:
-                    return await quart.send_file(x)
+                    return await quart.send_file(
+                        x
+                    )  # pragma: allow-unsafe-traversal -- x is thumbnail path for safe_join-validated fp
                 else:
                     return quart.Response(
                         '<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0"/>',
@@ -788,7 +794,9 @@ async def catch_all(
                     )
 
             else:
-                return await quart.send_file(fp)
+                return await quart.send_file(
+                    fp
+                )  # pragma: allow-unsafe-traversal -- fp is safe_join-validated above
 
     h.update(_headers(page))
     # Check HTTP Method
@@ -823,7 +831,9 @@ async def catch_all(
                     s.update(page.scope)
 
                     if page.code_obj:
-                        exec(page.code_obj, s, s)
+                        exec(
+                            page.code_obj, s, s
+                        )  # pragma: allow-unsafe-traversal -- user page code_obj is authored page code by design
 
                     r = page.template.render(**s)
 

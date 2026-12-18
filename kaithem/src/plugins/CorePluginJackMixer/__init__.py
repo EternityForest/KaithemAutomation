@@ -1730,7 +1730,7 @@ async def get_label_image(boardname: str, channel: int):
     def f():
         c = boards[boardname].channels[channel].get("label_image", "")
         m = boards[boardname].module
-        mf = os.path.join(
+        mf = os.path.join(  # pragma: allow-unsafe-traversal -- constant media dir under module dir
             modules_state.getModuleDir(m), "__filedata__", "media"
         )
 
