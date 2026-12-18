@@ -87,6 +87,11 @@ def list_rpm_packages() -> list[str]:
 
 
 def scan_py_path() -> dict[str, str]:
+    # In tests the var dir is wiped every run, so the snapshot would be
+    # written afresh each time anyway -- and hashing every sys.path dir
+    # (site-packages, even the repo root) starves plugin imports of the GIL.
+    if os.environ.get("KAITHEM_IS_TESTING"):
+        return {}
     op = {}
     for i in sys.path:
         if not i:
@@ -96,7 +101,9 @@ def scan_py_path() -> dict[str, str]:
         if not os.path.isdir(i):
             continue
         op[i] = bip39_hash(
-            code_hash.hash_dir(i, i).hexdigest(), num_words=6, separator="-"
+            code_hash.hash_dir(i, i, suffixes=(".py",)).hexdigest(),
+            num_words=6,
+            separator="-",
         )
     return op
 
@@ -185,6 +192,11 @@ def build_environment():
 
 
 def go():
+    # See scan_py_path: pointless in tests (var dir wiped each run) and the
+    # full build+snapshot write burns minutes of GIL under coverage,
+    # starving parallel plugin imports.
+    if os.environ.get("KAITHEM_IS_TESTING"):
+        return
     current_env = build_environment()
 
     ld = get_logdir()
@@ -213,7 +225,15 @@ def go():
         diff = jsonpatch.make_patch(old, current_env)
         if diff:
             with open(snapshot_fn, "w") as f:
-                f.write(yaml.dump(current_env, sort_keys=False))
+                # C dumper if available: pure-Python dump of thousands of
+                # apt entries is very slow under coverage.
+                f.write(
+                    yaml.dump(
+                        current_env,
+                        sort_keys=False,
+                        Dumper=getattr(yaml, "CSafeDumper", yaml.SafeDumper),
+                    )
+                )
 
             if old:
                 with open(log_fn, "a") as f:

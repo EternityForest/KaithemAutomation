@@ -10,13 +10,17 @@ from rich.syntax import Syntax
 
 _logger = structlog.get_logger(__name__)
 
+# Multiple watchdogs fire together when an import stalls; concurrent Rich
+# rendering from several threads corrupts shared state (observed segfault).
+_print_lock = threading.Lock()
 
-def watchdog(evt: threading.Event, fail_msg: str = ""):
+
+def watchdog(evt: threading.Event, fail_msg: str = "", timeout: float = 30):
     def f():
-        if not evt.wait(30):
+        if not evt.wait(timeout):
             print_thread_tracebacks(fail_msg)
 
-        if not evt.wait(30):
+        if not evt.wait(timeout):
             print_thread_tracebacks(fail_msg)
             os._exit(1)
 
@@ -28,6 +32,11 @@ def watchdog(evt: threading.Event, fail_msg: str = ""):
 def print_thread_tracebacks(reason: str = ""):
     """Print formatted tracebacks of all threads to
     help debug shutdown hangs."""
+    with _print_lock:
+        _print_thread_tracebacks_locked(reason)
+
+
+def _print_thread_tracebacks_locked(reason: str = ""):
     console = Console()
 
     console.print("\n")

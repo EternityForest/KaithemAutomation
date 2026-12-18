@@ -5,15 +5,34 @@ from typing import Any
 this_file_dir = os.path.dirname(os.path.realpath(__file__))
 src_dir = os.path.dirname(os.path.dirname(os.path.dirname(this_file_dir)))
 
+# Build outputs / caches that can be huge and are never the code whose
+# environment we want to fingerprint. Hashing them (e.g. when a sys.path
+# entry is the repo root) takes tens of seconds and starves the GIL.
+PRUNED_DIRS = {
+    "__pycache__",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "htmlcov",
+    "test-results",
+    "playwright-report",
+}
 
-def hash_dir(dir: str, root_dir: str, hash_obj: Any | None = None):
+
+def hash_dir(
+    dir: str,
+    root_dir: str,
+    hash_obj: Any | None = None,
+    suffixes: tuple[str, ...] | None = None,
+):
     if hash_obj is None:
         hash = hashlib.sha256()
     else:
         hash = hash_obj
     listdir = os.listdir(dir)
     for entry in sorted(listdir):
-        if "__pycache__" in entry:
+        if entry in PRUNED_DIRS:
             continue
         if entry.startswith("."):
             continue
@@ -23,8 +42,10 @@ def hash_dir(dir: str, root_dir: str, hash_obj: Any | None = None):
             continue
         elif os.path.isdir(fullpath):
             hash.update(entry.encode("utf-8") + b"\n")
-            hash_dir(fullpath, root_dir, hash)
+            hash_dir(fullpath, root_dir, hash, suffixes)
         else:
+            if suffixes is not None and not fullpath.endswith(suffixes):
+                continue
             relpath = os.path.relpath(fullpath, root_dir)
             hash.update(relpath.encode("utf-8") + b"\n")
             with open(fullpath, "rb") as f:

@@ -22,6 +22,36 @@ logger.setLevel(logging.INFO)
 plugins = {}
 evs: list[threading.Event] = []
 
+# Plugins that import each other (TextEditor -> LanguageServers ->
+# PydanticConversation -> openai/pydantic_ai). Importing them in parallel
+# threads serializes on the import lock anyway, but under coverage the
+# queue blows the watchdog. Load this chain first, sequentially, then fan
+# out the rest (already-imported modules return instantly).
+PRIORITY_PLUGINS = (
+    "kaithem.src.plugins.CorePluginPydanticConversation",
+    "kaithem.src.plugins.CorePluginLanguageServers",
+    "kaithem.src.plugins.CorePluginTextEditor",
+)
+
+
+def import_one(m: str):
+    """Import a single plugin in the calling thread (with watchdog)."""
+    wdt_evt = threading.Event()
+    watchdog(wdt_evt, f"Timed out importing {m}", timeout=90)
+    try:
+        t = time.monotonic()
+        plugins[m] = importlib.import_module(m)
+        logger.info(
+            f"Loaded {m} in {round((time.monotonic() - t) * 1000, 2)}ms"
+        )
+        wdt_evt.set()
+    except Exception:
+        logger.exception(f"Error loading plugin {m}")
+        messagebus.post_message(
+            "/system/notifications/errors",
+            f"Error loading plugin {m}\n" + traceback.format_exc(),
+        )
+
 
 def import_in_thread(m: str | importlib.machinery.ModuleSpec):
     e = threading.Event()
@@ -30,7 +60,10 @@ def import_in_thread(m: str | importlib.machinery.ModuleSpec):
 
     def f():
         wdt_evt = threading.Event()
-        watchdog(wdt_evt, f"Timed out importing {m}")
+        # Parallel imports serialize on the import lock when plugins import
+        # each other; allow well past the default so slow/cold-cache loads
+        # under coverage don't trip the warning (or the hard exit).
+        watchdog(wdt_evt, f"Timed out importing {m}", timeout=90)
 
         try:
             t = time.monotonic()
@@ -71,13 +104,23 @@ def import_in_thread(m: str | importlib.machinery.ModuleSpec):
 
 def load_plugins():
     try:
+        available = []
         for i in os.listdir(pathsetup.startupPluginsPath):
             if ("." not in i or i.endswith(".py")) and "__" not in i:
                 # Very important to use the full name, not just add it to path,
                 # or it would not know that it was the same module we might
                 # import elsewhere
+                available.append("kaithem.src.plugins." + i)
 
-                import_in_thread("kaithem.src.plugins." + i)
+        # Heavy cross-importing chain first, in this thread: parallel
+        # importer threads would just queue on its import lock.
+        for name in PRIORITY_PLUGINS:
+            if name in available:
+                available.remove(name)
+                import_one(name)
+
+        for name in available:
+            import_in_thread(name)
 
         # Search every module on the import path
         for i in sys.path:
