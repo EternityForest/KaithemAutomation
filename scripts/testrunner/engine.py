@@ -1798,7 +1798,9 @@ class Engine:
                     None, self._read_fd_once, session.master_fd
                 )
             except BlockingIOError:
-                await asyncio.sleep(0.05)
+                # Short poll: 50ms here added visible keystroke lag
+                # on top of the UI's repaint interval.
+                await asyncio.sleep(0.005)
                 continue
             except OSError:
                 break
@@ -1937,6 +1939,26 @@ class Engine:
             self._finish_session(session, code)
             return True
         return False
+
+    def remove_session(self, session_id: str) -> bool:
+        """Forget a finished session and its tree/log record.
+
+        Live sessions refuse: stop them first.  Frees the retained
+        raw PTY output and node log along with the bookkeeping
+        entries, so the TUI tree does not resurrect the leaf.
+        """
+        session = self.sessions.get(session_id)
+        if session is None or session.ended_at is None:
+            return False
+        reader = self._session_readers.pop(session_id, None)
+        if reader is not None:
+            reader.cancel()
+        self._pty_waiters.pop(session_id, None)
+        self._pty_procs.pop(session_id, None)
+        self._stat_baselines.pop(session_id, None)
+        self.sessions.pop(session_id, None)
+        self.nodes.pop(session_id, None)
+        return True
 
     def session_elapsed(self, session_id: str) -> float | None:
         session = self.sessions.get(session_id)

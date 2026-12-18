@@ -56,7 +56,7 @@ def render_device_tag(obj, tag):
 
 
 @app.route("/devices")
-@web.admin_only_api()
+@web.admin_only_page()
 def devices_index():
     """Index page for web interface"""
     try:

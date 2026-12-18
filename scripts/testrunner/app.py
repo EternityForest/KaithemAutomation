@@ -8,7 +8,8 @@ Layout:
 * Center     — log pane for the selected node (Dashboard = combined).
 * Right rail — Inspector: status/last/next action, plus action
                buttons (Run selected / Run group / Run all / Stop /
-               Teardown / Sudo password…).
+               Teardown / Sudo password…) and a clickable pending
+               count (opens a list of pending/blocked nodes).
 * Footer     — keybinds.
 
 Sudo: the password modal (``p``) captures it into RAM only; it is
@@ -21,12 +22,13 @@ import time
 import urllib.parse
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import override
+from typing import cast, override
 
 import pyte
 from textual import on
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.events import Click, Key, Paste
 from textual.screen import ModalScreen
 from textual.widgets import (
     Button,
@@ -43,7 +45,7 @@ from textual.widgets import (
 from textual.widgets._tree import TreeNode
 
 from .config import Config, command_text
-from .engine import DetectedState, Engine, NodeState, Status
+from .engine import DetectedState, Engine, NodeState, ProcStats, Status
 
 GLYPH = {
     Status.IDLE: "○",
@@ -86,6 +88,81 @@ def _fmt_bytes(count: int | None) -> str:
             return f"{value:.1f} {unit}"
         value /= 1024
     return f"{value:.1f} TiB"
+
+
+def _rich_color(color: str) -> str:
+    """pyte fg/bg value -> Rich style color spec.
+
+    pyte yields color names ("red"), bright names without the
+    underscore Rich wants ("brightred" -> "bright_red"), and
+    256/RGB colors as bare 6-hex-digit strings ("ff0000" ->
+    "#ff0000").  "default" is handled by the caller.
+    """
+    if len(color) == 6 and all(
+        char in "0123456789abcdefABCDEF" for char in color
+    ):
+        return f"#{color}"
+    if color.startswith("bright"):
+        return "bright_" + color[6:]
+    return color
+
+
+_NAMED_KEY_ANSI: dict[str, str] = {
+    "enter": "\r",
+    "backspace": "\x7f",
+    "tab": "\t",
+    "shift+tab": "\x1b[Z",
+    "escape": "\x1b",
+    "delete": "\x1b[3~",
+    "insert": "\x1b[2~",
+    "home": "\x1b[H",
+    "end": "\x1b[F",
+    "pageup": "\x1b[5~",
+    "pagedown": "\x1b[6~",
+    "up": "\x1b[A",
+    "down": "\x1b[B",
+    "right": "\x1b[C",
+    "left": "\x1b[D",
+    "f1": "\x1bOP",
+    "f2": "\x1bOQ",
+    "f3": "\x1bOR",
+    "f4": "\x1bOS",
+    "f5": "\x1b[15~",
+    "f6": "\x1b[17~",
+    "f7": "\x1b[18~",
+    "f8": "\x1b[19~",
+    "f9": "\x1b[20~",
+    "f10": "\x1b[21~",
+    "f11": "\x1b[23~",
+    "f12": "\x1b[24~",
+}
+
+
+def _key_to_ansi(event: Key) -> str | None:
+    """Map a Textual key event to the bytes a terminal would send."""
+    named = _NAMED_KEY_ANSI.get(event.key)
+    if named is not None:
+        return named
+    if event.key.startswith("ctrl+"):
+        name = event.key[5:]
+        if len(name) == 1 and name.isalpha():
+            return chr(ord(name.upper()) & 0x1F)
+        if name == "space":
+            return "\x00"
+        return None
+    if event.key.startswith("alt+"):
+        if event.character:
+            return "\x1b" + event.character
+        name = event.key[4:]
+        return "\x1b" + name if len(name) == 1 else None
+    character = event.character
+    if (
+        character is not None
+        and len(character) == 1
+        and character.isprintable()
+    ):
+        return character
+    return None
 
 
 class PasswordModal(ModalScreen[str | None]):
@@ -144,6 +221,75 @@ class ConfirmModal(ModalScreen[bool]):
         self.dismiss(False)
 
 
+class PendingModal(ModalScreen[None]):
+    """List exactly which nodes are pending/blocked, and why."""
+
+    BINDINGS = [("escape", "cancel", "Close")]
+
+    def __init__(self, pending: list[str], blocked: list[str]) -> None:
+        super().__init__(classes="pending-modal-screen")
+        self._pending = pending
+        self._blocked = blocked
+
+    @override
+    def compose(self) -> ComposeResult:
+        with Vertical(id="pending-box"):
+            yield Label("Pending actions")
+            with VerticalScroll(id="pending-list"):
+                yield Static(self._body_text(), id="pending-body")
+            yield Button("Close", id="pending-close")
+
+    def on_mount(self) -> None:
+        self.query_one("#pending-close", Button).focus()
+
+    def _body_text(self) -> str:
+        sections: list[str] = []
+        if self._pending:
+            sections.append(
+                f"⏳ Pending ({len(self._pending)})\n"
+                + "\n".join(self._pending)
+            )
+        if self._blocked:
+            sections.append(
+                f"⛔ Blocked ({len(self._blocked)})\n"
+                + "\n".join(self._blocked)
+            )
+        return "\n\n".join(sections) or "Nothing pending."
+
+    @on(Button.Pressed, "#pending-close")
+    def _close(self) -> None:
+        self.dismiss(None)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class TerminalLog(RichLog):
+    """Console RichLog that forwards all keyboard input to the PTY.
+
+    Clicking focuses the widget; while focused, every key (and paste)
+    is sent to the shown interactive session and stopped before it
+    can reach App bindings, so ``r``/``s``/``q`` type into the session
+    instead of driving the TUI.  Clicking the tree (or any other
+    widget) hands the keyboard back to the app.
+    """
+
+    def on_click(self, event: Click) -> None:
+        self.focus()
+
+    def on_key(self, event: Key) -> None:
+        app = cast("TestRunnerApp", self.app)
+        if app.forward_terminal_key(event):
+            event.stop()
+            event.prevent_default()
+
+    def on_paste(self, event: Paste) -> None:
+        app = cast("TestRunnerApp", self.app)
+        if app.forward_terminal_paste(event.text):
+            event.stop()
+            event.prevent_default()
+
+
 class TestRunnerApp(App[None]):
     """Dashboard TUI over an Engine instance."""
 
@@ -158,19 +304,27 @@ class TestRunnerApp(App[None]):
     #console-pane { height: 1fr; display: none; }
     #console-pane.visible { display: block; }
     #console-toolbar { height: 3; }
-    #console-input { height: 3; }
     #pages-pane { height: 1fr; display: none; }
     #pages-pane.visible { display: block; }
     #pw-box, #confirm-box {
         width: 60; height: auto; padding: 1 2;
         background: $surface; border: thick $primary;
     }
+    #pending-box {
+        width: 80; height: auto; max-height: 80%; padding: 1 2;
+        background: $surface; border: thick $primary;
+    }
+    #pending-list { height: auto; max-height: 20; }
+    .pending-modal-screen { align: center middle; }
+    #btn-pending { display: none; }
+    #btn-pending.visible { display: block; }
     """
 
     BINDINGS = [
         ("r", "run_selected", "Run selected test / launch action"),
         ("R", "run_all", "Run all tests"),
         ("s", "stop", "Stop test run / session"),
+        ("x", "remove_session", "Remove stopped session record"),
         ("t", "teardown", "Teardown fixtures"),
         ("d", "scan_fixtures", "Scan fixtures (detect)"),
         ("p", "password", "Sudo password…"),
@@ -195,6 +349,9 @@ class TestRunnerApp(App[None]):
         self._panes_dirty = False
         self._dyn_signature: tuple[tuple[str, str], ...] | None = None
         self._dyn_generation = 0
+        # node_id -> (monotonic stamp, stats); node_stats walks /proc,
+        # so the inspector reuses a result for ~5s (see _cached_stats).
+        self._stats_cache: dict[str, tuple[float, ProcStats | None]] = {}
         # VT100 terminal state per interactive session (pyte).
         self._vt_screens: dict[str, pyte.Screen] = {}
         self._vt_streams: dict[str, pyte.ByteStream] = {}
@@ -262,6 +419,9 @@ class TestRunnerApp(App[None]):
         self._dispatch_to_app(self._refresh_panes, node_id, line)
 
     def _refresh_state_only(self, node_id: str) -> None:
+        # Lifecycle transitions (start/stop/finish) invalidate the
+        # cached live-process stats for that node.
+        self._stats_cache.pop(node_id, None)
         self._update_tree_labels()
         self._refresh_inspector()
 
@@ -276,7 +436,8 @@ class TestRunnerApp(App[None]):
     # Interactive sessions are real PTYs; their byte stream is fed
     # through a pyte Screen so cursor movement, colours, line editing
     # (readline/vim/htop…) render correctly instead of raw escapes in
-    # a log widget. Rendering happens on the tick, not per chunk.
+    # a log widget. Rendering happens on a ~16ms timer when the
+    # stream is dirty, not per chunk.
 
     def _vt_for(
         self, session_id: str
@@ -334,15 +495,42 @@ class TestRunnerApp(App[None]):
             self.engine.resize_session(session_id, cols, rows)
         console = self.query_one("#console-log", RichLog)
         console.clear()
-        for row in screen.buffer:
-            console.write(self._vt_row_text(row))
+        # Index buffer by row number: pyte >= 0.8 buffer is a dict of
+        # row index -> row (iterating it yields int keys, not rows;
+        # indexing creates blank rows on demand); older buffers are
+        # lists indexed the same way.  The cursor is overlaid on its
+        # own row/column, not appended after the last row.
+        buffer = screen.buffer
         cursor = screen.cursor
-        if cursor is not None and not cursor.hidden:
-            console.write(" " * max(0, cursor.x) + "▊", scroll_end=True)
+        show_cursor = cursor is not None and not cursor.hidden
+        for y in range(screen.lines):
+            cursor_x = cursor.x if show_cursor and y == cursor.y else None
+            console.write(self._vt_row_text(buffer[y], cursor_x))
+
+    def _render_vt_dirty(self) -> None:
+        """Render the selected session's VT screen if it changed.
+
+        Runs on a fast (~16ms) interval and from the 0.5s tick, so
+        keystroke echo feels native instead of waiting for a tick.
+        """
+        if not self._vt_dirty:
+            return
+        try:
+            dirty = list(self._vt_dirty)
+            self._vt_dirty.clear()
+            if self._selected in dirty:
+                self._render_vt(self._selected)
+        except Exception:  # noqa: BLE001 - widgets mid-teardown
+            return
 
     @staticmethod
-    def _vt_row_text(row: object) -> object:
-        """One pyte screen row (dict x->Char) -> styled Text."""
+    def _vt_row_text(row: object, cursor_x: int | None = None) -> object:
+        """One pyte screen row (dict x->Char) -> styled Text.
+
+        When ``cursor_x`` is given, the cell at that column gets a
+        ``reverse`` style (the block cursor); a cursor past the last
+        written cell pads with spaces and a reversed space.
+        """
         from typing import cast
 
         from textual.content import Content
@@ -352,13 +540,14 @@ class TestRunnerApp(App[None]):
             if hasattr(row, "items")
             else []
         )
-        cells = [char for _x, char in sorted(items)]
         parts: list[tuple[str, str]] = []
         current_style = ""
         text = ""
-        for char in cells:
+        last_x = -1
+        for x, char in sorted(items):
             if not hasattr(char, "data"):
                 continue  # wide-char placeholder ints etc.
+            last_x = max(last_x, x)
             style_bits = []
             if getattr(char, "bold", False):
                 style_bits.append("bold")
@@ -366,14 +555,18 @@ class TestRunnerApp(App[None]):
                 style_bits.append("italic")
             if getattr(char, "underscore", False):
                 style_bits.append("underline")
+            if getattr(char, "strikethrough", False):
+                style_bits.append("strike")
             if getattr(char, "reverse", False):
                 style_bits.append("reverse")
             fg = getattr(char, "fg", "default")
             bg = getattr(char, "bg", "default")
             if fg and fg != "default":
-                style_bits.append(f"color({fg})")
+                style_bits.append(_rich_color(str(fg)))
             if bg and bg != "default":
-                style_bits.append(f"on color({bg})")
+                style_bits.append(f"on {_rich_color(str(bg))}")
+            if cursor_x is not None and x == cursor_x:
+                style_bits.append("reverse")
             style = " ".join(style_bits)
             if style != current_style:
                 if text:
@@ -384,11 +577,14 @@ class TestRunnerApp(App[None]):
                 text += char.data
         if text:
             parts.append((text, current_style))
-        styled: list[tuple[str, str]] = [
-            (style, chunk) if style else ("", chunk) for chunk, style in parts
-        ]
+        if cursor_x is not None and cursor_x > last_x:
+            pad = " " * (cursor_x - last_x - 1)
+            if pad:
+                parts.append((pad, ""))
+            parts.append((" ", "reverse"))
+        # Content.assemble tuples are (text, style).
         return Content.assemble(
-            *[(style, chunk) if style else chunk for style, chunk in styled]
+            *[(chunk, style) if style else chunk for chunk, style in parts]
         )
 
     # -- layout -----------------------------------------------------------
@@ -408,13 +604,8 @@ class TestRunnerApp(App[None]):
                     yield Button("Clear console", id="btn-clear-console")
                 yield Log(id="log-pane", highlight=True, max_lines=5000)
                 with Vertical(id="console-pane"):
-                    yield RichLog(
+                    yield TerminalLog(
                         id="console-log", highlight=False, max_lines=5000
-                    )
-                    yield Input(
-                        placeholder="type input + Enter to send to the "
-                        "session…",
-                        id="console-input",
                     )
                 with Vertical(id="pages-pane"):
                     yield Markdown(
@@ -425,6 +616,9 @@ class TestRunnerApp(App[None]):
                 yield Static("Inspector", id="insp-title")
                 yield VerticalScroll(Static("…", id="insp-body"))
                 yield Vertical(id="dyn-buttons")
+                yield Button(
+                    "⏳ 0 pending", id="btn-pending", name="dyn-pending"
+                )
                 yield Static("", id="insp-status")
         yield Footer()
 
@@ -437,6 +631,9 @@ class TestRunnerApp(App[None]):
         self._load_log("dashboard")
         self._refresh_inspector()
         self.set_interval(0.5, self._tick)
+        # VT repaint on its own fast timer: keystroke echo must not
+        # wait for the 0.5s inspector tick.
+        self.set_interval(0.016, self._render_vt_dirty)
         # Boot scan: show detected fixture reality immediately.
         self.run_worker(
             self.engine.scan_fixtures(),
@@ -838,29 +1035,20 @@ class TestRunnerApp(App[None]):
             if self._panes_dirty:
                 self._panes_dirty = False
                 self._update_tree_labels()
-            if self._vt_dirty:
-                dirty = list(self._vt_dirty)
-                self._vt_dirty.clear()
-                if self._selected in dirty:
-                    self._render_vt(self._selected)
+            self._render_vt_dirty()
             self._refresh_inspector()
-            if self.engine.busy:
-                pending = [
-                    n.label
-                    for n in self.engine.nodes.values()
-                    if n.status is Status.PENDING
-                ]
-                blocked = [
-                    n.label
-                    for n in self.engine.nodes.values()
-                    if n.status is Status.BLOCKED
-                ]
-                bits = ["● running…"]
+            pending, blocked = self._pending_nodes()
+            button = self.query_one("#btn-pending", Button)
+            if pending or blocked:
+                bits: list[str] = []
                 if pending:
                     bits.append(f"⏳ {len(pending)} pending")
                 if blocked:
                     bits.append(f"⛔ {len(blocked)} blocked")
-                self.query_one("#insp-status", Static).update("  ".join(bits))
+                button.label = "  ".join(bits)
+                button.set_class(True, "visible")
+            else:
+                button.set_class(False, "visible")
         except Exception:  # noqa: BLE001 - widgets mid-teardown
             return
         if self._selected.startswith("session:"):
@@ -872,6 +1060,35 @@ class TestRunnerApp(App[None]):
                     )
                 except Exception:  # noqa: BLE001
                     pass
+
+    # -- pending actions --------------------------------------------------
+
+    def _pending_nodes(
+        self,
+    ) -> tuple[list[NodeState], list[NodeState]]:
+        pending = [
+            n for n in self.engine.nodes.values() if n.status is Status.PENDING
+        ]
+        blocked = [
+            n for n in self.engine.nodes.values() if n.status is Status.BLOCKED
+        ]
+        return pending, blocked
+
+    @staticmethod
+    def _pending_line(node: NodeState, fallback: str) -> str:
+        reason = node.pending_reason or fallback
+        if node.label != node.node_id:
+            return f"• {node.label} ({node.node_id}) — {reason}"
+        return f"• {node.label} — {reason}"
+
+    def action_show_pending(self) -> None:
+        pending, blocked = self._pending_nodes()
+        self.push_screen(
+            PendingModal(
+                [self._pending_line(n, "waiting") for n in pending],
+                [self._pending_line(n, "dependency failed") for n in blocked],
+            )
+        )
 
     # -- inspector ------------------------------------------------------------
 
@@ -1010,6 +1227,14 @@ class TestRunnerApp(App[None]):
                         "error",
                     ),
                 ]
+            elif session is not None:
+                buttons = [
+                    (
+                        "dyn-remove-session",
+                        "🗑 Remove session record  (x)",
+                        "warning",
+                    ),
+                ]
         elif selected.startswith("page:"):
             buttons = []
         if selected != "dashboard" and not selected.startswith("page:"):
@@ -1073,6 +1298,8 @@ class TestRunnerApp(App[None]):
             )
         elif name == "dyn-stop-session":
             self.action_stop_session()
+        elif name == "dyn-remove-session":
+            self.action_remove_session()
         elif name == "dyn-fixture-start":
             self.action_fixture_start()
         elif name == "dyn-fixture-stop":
@@ -1085,6 +1312,8 @@ class TestRunnerApp(App[None]):
             self.action_password()
         elif name == "dyn-clear":
             self.action_clear_console()
+        elif name == "dyn-pending":
+            self.action_show_pending()
 
     def action_fixture_start(self) -> None:
         selected = self._selected
@@ -1171,6 +1400,25 @@ class TestRunnerApp(App[None]):
         ]
         return "\n".join(lines)
 
+    def _cached_stats(self, node_id: str) -> ProcStats | None:
+        """``node_stats`` throttled to ~5s per node.
+
+        A live-stats read walks every ``/proc`` entry for the
+        process tree; the inspector refresh runs on the 0.5s tick,
+        so without this cache the TUI re-walks /proc twice a second
+        for whichever node is selected.  Selection changes and
+        engine state events drop the cache entry (see
+        ``_select_node`` / ``_refresh_state_only``), so lifecycle
+        changes are still reflected immediately.
+        """
+        now = time.monotonic()
+        hit = self._stats_cache.get(node_id)
+        if hit is not None and now - hit[0] < 5.0:
+            return hit[1]
+        stats = self.engine.node_stats(node_id)
+        self._stats_cache[node_id] = (now, stats)
+        return stats
+
     def _node_summary(self, node: NodeState) -> str:
         first = node.node_id
         lines = [
@@ -1189,7 +1437,7 @@ class TestRunnerApp(App[None]):
             f"{node.exit_code if node.exit_code is not None else '—'}",
             "",
         ]
-        stats = self.engine.node_stats(node.node_id)
+        stats = self._cached_stats(node.node_id)
         if stats is not None:
             lines += [
                 "live processes:",
@@ -1258,11 +1506,18 @@ class TestRunnerApp(App[None]):
                 lines.append(f"started      {_fmt_time(session.started_wall)}")
                 lines.append(f"interactive  {session.interactive}")
                 lines.append(f"action       {session.action_id}")
-            lines += [
-                "",
-                "type in the console box below the log,",
-                "Enter sends a line. s stops this session.",
-            ]
+            if session is not None and session.ended_at is not None:
+                lines += [
+                    "",
+                    "x  remove this finished session record",
+                ]
+            else:
+                lines += [
+                    "",
+                    "click the terminal above and type — all keys",
+                    "go to the session. Click the tree to use",
+                    "app keys (s stops this session) again.",
+                ]
         elif first.startswith("test:"):
             _kind, group, _file = first.split(":", 2)
             grp = self.engine.config.groups[group]
@@ -1383,6 +1638,7 @@ class TestRunnerApp(App[None]):
 
     def _select_node(self, node_id: str) -> None:
         self._selected = node_id
+        self._stats_cache.pop(node_id, None)
         tree_node = self._tree_nodes.get(node_id)
         if tree_node is not None:
             self.query_one("#tree", Tree).move_cursor(tree_node)
@@ -1414,6 +1670,45 @@ class TestRunnerApp(App[None]):
             return
         self.action_stop()
 
+    def action_remove_session(self) -> None:
+        """Forget a finished session record (tree leaf + history)."""
+        selected = self._selected
+        session = self.engine.sessions.get(selected)
+        if session is None or session.ended_at is None:
+            return
+        parent_id = session.action_id
+
+        async def _confirm() -> None:
+            answer = await self.push_screen_wait(
+                ConfirmModal(
+                    "Remove this finished session record? "
+                    "Its output history will be discarded."
+                )
+            )
+            if not answer:
+                return
+            if not self.engine.remove_session(selected):
+                return
+            self._vt_screens.pop(selected, None)
+            self._vt_streams.pop(selected, None)
+            self._lines_seen.pop(selected, None)
+            self._stats_cache.pop(selected, None)
+            tree_node = self._tree_nodes.pop(selected, None)
+            self._session_nodes.pop(selected, None)
+            if tree_node is not None:
+                tree_node.remove()
+            self._select_node(
+                parent_id if parent_id in self._tree_nodes else "dashboard"
+            )
+            self.query_one("#tree", Tree).focus()
+
+        self.run_worker(
+            _confirm(),
+            name="remove-session",
+            exclusive=False,
+            thread=False,
+        )
+
     def action_scan_fixtures(self) -> None:
         async def _scan() -> None:
             await self.engine.scan_fixtures()
@@ -1422,17 +1717,39 @@ class TestRunnerApp(App[None]):
 
         self.run_worker(_scan(), name="scan", exclusive=False, thread=False)
 
-    @on(Input.Submitted, "#console-input")
-    def _on_console_input(self, event: Input.Submitted) -> None:
-        session_id = self._console_session or self._selected
-        if not session_id.startswith("session:"):
-            return
-        text = event.value
-        event.input.value = ""
-        sent = self.engine.write_session(session_id, text + "\n")
-        if not sent:
-            self._notify_error("session is not accepting input")
-        self.query_one("#console-input", Input).focus()
+    # -- terminal input ---------------------------------------------------
+    # TerminalLog forwards here while it has focus and an interactive
+    # session is shown.  Returning True means the input was captured
+    # (even if the particular key has no ANSI mapping).
+
+    def _live_console_session(self) -> str | None:
+        session_id = self._console_session
+        if session_id is None or self._selected != session_id:
+            return None
+        session = self.engine.sessions.get(session_id)
+        if (
+            session is None
+            or session.ended_at is not None
+            or not session.interactive
+        ):
+            return None
+        return session_id
+
+    def forward_terminal_key(self, event: Key) -> bool:
+        session_id = self._live_console_session()
+        if session_id is None:
+            return False
+        data = _key_to_ansi(event)
+        if data:
+            self.engine.write_session(session_id, data)
+        return True
+
+    def forward_terminal_paste(self, text: str) -> bool:
+        session_id = self._live_console_session()
+        if session_id is None or not text:
+            return False
+        self.engine.write_session(session_id, text)
+        return True
 
     def action_run_all(self) -> None:
         if self._selected.startswith("group:"):

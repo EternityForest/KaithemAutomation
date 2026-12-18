@@ -67,7 +67,10 @@ class JackMidiSender:
         import jack
 
         self._queue: queue.Queue[bytes] = queue.Queue()
-        self._client = jack.Client(client_name)
+        # no_start_server: fail fast rather than auto-starting a
+        # private jackd (which would not be the PipeWire server the
+        # app under test connects to via pw-jack).
+        self._client = jack.Client(client_name, no_start_server=True)
         p = self._client.midi_outports.register(port_name)
         assert isinstance(p, jack.OwnMidiPort)
         self._port = p

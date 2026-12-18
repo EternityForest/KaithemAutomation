@@ -370,12 +370,15 @@ async def test_tui_actions_and_closed_trees(tmp_path: Path) -> None:
         session_id = app._selected
         session = engine.sessions[session_id]
         assert session.interactive is True
-        # Type into the console and see the echo in the pane/node log.
-        from textual.widgets import Input
+        # Click the terminal (it captures the keyboard while focused)
+        # and type; the echo shows in the pane/node log.
+        from textual.widgets import RichLog
 
-        box = app.query_one("#console-input", Input)
-        box.focus()
-        box.value = "hello-console"
+        await pilot.click("#console-log")
+        await pilot.pause()
+        assert app.focused is not None and app.focused.id == "console-log"
+        for char in "hello-console":
+            await pilot.press(char)
         await pilot.press("enter")
         await asyncio.sleep(0.6)
         await pilot.pause()
@@ -385,8 +388,15 @@ async def test_tui_actions_and_closed_trees(tmp_path: Path) -> None:
         assert screen is not None
         assert "hello-console" in "\n".join(screen.display)
         assert b"hello-console" in bytes(session.raw_output)
+        # The rendered RichLog lines carry the text too (regression:
+        # pyte buffer iteration + Content.assemble tuple order).
+        console = app.query_one("#console-log", RichLog)
+        rendered = "\n".join(
+            str(console.render_line(y)) for y in range(console.size.height + 5)
+        )
+        assert "hello-console" in rendered
         # Stop the session with s (tree must have focus, not the
-        # console input the user was typing in).
+        # terminal capturing its keyboard).
         from textual.widgets import Tree
 
         app.query_one("#tree", Tree).focus()
@@ -504,6 +514,67 @@ depends = "slow"
         label = app._label("group:g")
         assert "pending" in label
         assert "fixtures" in label
+        await engine.stop()
+        await asyncio.sleep(0.5)
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_tui_pending_button_modal(tmp_path: Path) -> None:
+    config = _write(
+        tmp_path,
+        """
+[fixtures.slow]
+run = "sleep 30"
+
+[testgroups.g]
+pattern = "t_*.py"
+run_one = "echo %f"
+depends = "slow"
+""",
+    )
+    from testrunner.app import PendingModal, TestRunnerApp
+    from testrunner.engine import Status
+    from textual.widgets import Button, Static
+
+    engine = Engine(config)
+    app = TestRunnerApp(engine)
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        button = app.query_one("#btn-pending", Button)
+        assert not button.has_class("visible")
+        app._select_node("group:g")
+        await pilot.press("r")
+        for _ in range(25):
+            await asyncio.sleep(0.2)
+            await pilot.pause()
+            app._tick()  # noqa: SLF001 - flush the 0.5s interval now
+            await pilot.pause()
+            if button.has_class("visible"):
+                break
+        assert button.has_class("visible")
+        pending_count = sum(
+            n.status is Status.PENDING for n in engine.nodes.values()
+        )
+        assert pending_count >= 2
+        assert f"{pending_count} pending" in str(button.label)
+        # The vague running indicator is gone from both widgets.
+        assert "running…" not in str(button.label)
+        insp_status = app.query_one("#insp-status", Static)
+        assert "running…" not in str(insp_status.render())
+        assert "pending" not in str(insp_status.render())
+        await pilot.click("#btn-pending")
+        await pilot.pause()
+        assert isinstance(app.screen, PendingModal)
+        body = str(app.screen.query_one("#pending-body", Static).render())
+        assert f"Pending ({pending_count})" in body
+        assert "group:g" in body
+        assert "t_one.py" in body
+        assert "t_two.py" in body
+        assert "waiting for fixtures" in body
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not isinstance(app.screen, PendingModal)
         await engine.stop()
         await asyncio.sleep(0.5)
         await engine.shutdown()
@@ -1139,19 +1210,84 @@ depends = "never"
 
 
 def test_vt_row_text_styles() -> None:
-    import pyte
-    from testrunner.app import TestRunnerApp
+    from typing import cast
 
-    screen = pyte.Screen(30, 3)
+    import pyte
+    from rich.style import Style
+    from testrunner.app import TestRunnerApp, _key_to_ansi, _rich_color
+    from textual.content import Content
+    from textual.events import Key
+
+    screen = pyte.Screen(60, 3)
     stream = pyte.ByteStream(screen)
-    stream.feed(b"plain \x1b[1mbold\x1b[0m \x1b[31mred\x1b[0m end")
-    row0 = screen.buffer[0]
-    text = TestRunnerApp._vt_row_text(row0)  # noqa: SLF001
+    stream.feed(
+        b"plain \x1b[1mbold\x1b[0m "
+        b"\x1b[31mred\x1b[0m "
+        b"\x1b[91mbright\x1b[0m "
+        b"\x1b[38;5;196m256\x1b[0m "
+        b"\x1b[38;2;10;20;30mrgb\x1b[0m "
+        b"\x1b[3mital\x1b[0m "
+        b"\x1b[48;5;240mbg\x1b[0m end"
+    )
+    text = cast(Content, TestRunnerApp._vt_row_text(screen.buffer[0]))  # noqa: SLF001
     plain = str(text)
-    assert "plain" in plain and "bold" in plain and "red" in plain
+    # Regression: assemble tuples are (text, style) — the visible
+    # text is the program output, never the style specs.
+    assert plain.rstrip() == screen.display[0].rstrip()
+    assert "color(" not in plain
+    styles = {span.style for span in text.spans}
+    for style in styles:
+        Style.parse(str(style))  # every emitted spec must parse
+    assert {
+        "bold",
+        "red",
+        "bright_red",
+        "#ff0000",
+        "#0a141e",
+        "italic",
+        "on #585858",
+    } <= styles
+
+    def _span_at(content: Content, index: int) -> str:
+        for span in content.spans:
+            if span.start <= index < span.end:
+                return str(span.style)
+        return ""
+
+    # Cursor overlay: reverse-video at the cursor column, padding
+    # with a reversed space when past the last written cell.
+    cursor_text = cast(
+        Content,
+        TestRunnerApp._vt_row_text(screen.buffer[0], cursor_x=6),  # noqa: SLF001
+    )
+    assert str(cursor_text).rstrip() == plain.rstrip()
+    assert str(cursor_text)[6] == "b"
+    assert "reverse" in _span_at(cursor_text, 6)
+    past_text = cast(
+        Content,
+        TestRunnerApp._vt_row_text(screen.buffer[0], cursor_x=45),  # noqa: SLF001
+    )
+    past_plain = str(past_text)
+    assert len(past_plain) == 46 and past_plain[45] == " "
+    assert "reverse" in _span_at(past_text, 45)
     # Cursor addressing / overwrite semantics come from pyte itself.
     stream.feed(b"\x1b[HOVER")
     assert screen.display[0].startswith("OVER")
+    # pyte color translation + key mapping.
+    assert _rich_color("brightred") == "bright_red"
+    assert _rich_color("ff0000") == "#ff0000"
+    assert _rich_color("red") == "red"
+    assert _key_to_ansi(Key("enter", None)) == "\r"
+    assert _key_to_ansi(Key("backspace", None)) == "\x7f"
+    assert _key_to_ansi(Key("ctrl+c", None)) == "\x03"
+    assert _key_to_ansi(Key("ctrl+d", None)) == "\x04"
+    assert _key_to_ansi(Key("up", None)) == "\x1b[A"
+    assert _key_to_ansi(Key("f5", None)) == "\x1b[15~"
+    assert _key_to_ansi(Key("shift+tab", None)) == "\x1b[Z"
+    assert _key_to_ansi(Key("a", "a")) == "a"
+    assert _key_to_ansi(Key("R", "R")) == "R"
+    assert _key_to_ansi(Key("space", " ")) == " "
+    assert _key_to_ansi(Key("alt+x", "x")) == "\x1bx"
 
 
 @pytest.mark.asyncio
@@ -1172,7 +1308,7 @@ interactive = true
 """,
     )
     from testrunner.app import TestRunnerApp
-    from textual.widgets import Input
+    from textual.widgets import RichLog
 
     engine = Engine(config)
     app = TestRunnerApp(engine)
@@ -1187,18 +1323,53 @@ interactive = true
                 break
         assert app._selected.startswith("session:")
         session_id = app._selected
-        box = app.query_one("#console-input", Input)
-        box.focus()
-        box.value = "hello-vt"
+        # No Input bar: click the terminal so it captures the
+        # keyboard, then type into the session.
+        await pilot.click("#console-log")
+        await pilot.pause()
+        assert app.focused is not None and app.focused.id == "console-log"
+        for char in "hello-vt":
+            await pilot.press(char)
         await pilot.press("enter")
-        await asyncio.sleep(1.0)
+        screen = app._vt_screens.get(session_id)
+        assert screen is not None
+        console = app.query_one("#console-log", RichLog)
+
+        def rendered_text() -> str:
+            return "\n".join(
+                str(console.render_line(y))
+                for y in range(console.size.height + 5)
+            )
+
+        # Fast path: the RichLog repaints on its own ~16ms timer as
+        # output arrives — no _tick() call needed (regression: this
+        # waited for the 0.5s inspector tick).
+        for _ in range(60):
+            await asyncio.sleep(0.05)
+            await pilot.pause()
+            if "got:hello-vt" in rendered_text():
+                break
+        assert "got:hello-vt" in rendered_text()
+        joined = "\n".join(screen.display)
+        assert "got:hello-vt" in joined
+        # Cursor overlay sits on pyte's cursor row (regression: the
+        # cursor glyph was appended as a line below all rows).
+        cursor = screen.cursor
+        assert not cursor.hidden
+        cursor_row = console.render_line(cursor.y)
+        assert any(getattr(seg.style, "reverse", False) for seg in cursor_row)
+        # While the terminal has focus, app keys go to the session:
+        # "s" is typed (echoer replies got:s), not Stop-session.
+        await pilot.press("s")
+        await pilot.press("enter")
+        await asyncio.sleep(0.8)
         await pilot.pause()
         app._tick()
         await pilot.pause()
-        screen = app._vt_screens.get(session_id)
-        assert screen is not None
         joined = "\n".join(screen.display)
-        assert "got:hello-vt" in joined
+        assert "got:s" in joined
+        assert engine.sessions[session_id].ended_at is None
+        assert list(engine.sessions) == [session_id]
         await engine.stop_session(session_id)
         await engine.shutdown()
 
@@ -1366,3 +1537,157 @@ depends = "child"
     assert engine.nodes["fixture:child"].detected is DetectedState.STOPPED
     assert linked.exists() is False
     await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_engine_remove_session(tmp_path: Path) -> None:
+    (tmp_path / "echoer.py").write_text(
+        "import sys\n"
+        "for line in sys.stdin:\n"
+        "    print(line.strip(), flush=True)\n"
+    )
+    config = _write(
+        tmp_path,
+        """
+[[actions]]
+name = "Echoer"
+cmd = "python3 -u echoer.py"
+interactive = true
+""",
+    )
+    engine = Engine(config)
+    session = await engine.launch_action("action:Echoer")
+    sid = session.session_id
+    # Live sessions refuse removal.
+    assert engine.remove_session(sid) is False
+    assert sid in engine.sessions and sid in engine.nodes
+    assert await engine.stop_session(sid) is True
+    assert engine.sessions[sid].ended_at is not None
+    assert engine.remove_session(sid) is True
+    assert sid not in engine.sessions
+    assert sid not in engine.nodes
+    # Already-removed / unknown sessions refuse too.
+    assert engine.remove_session(sid) is False
+    assert engine.remove_session("session:999") is False
+    await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_tui_stats_cache_throttle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "echoer.py").write_text(
+        "import sys\n"
+        "for line in sys.stdin:\n"
+        "    print(line.strip(), flush=True)\n"
+    )
+    config = _write(
+        tmp_path,
+        """
+[[actions]]
+name = "Echoer"
+cmd = "python3 -u echoer.py"
+interactive = true
+""",
+    )
+    engine = Engine(config)
+    session = await engine.launch_action("action:Echoer")
+    sid = session.session_id
+    calls = 0
+    orig = engine.node_stats
+
+    def counting(node_id: str) -> object:
+        nonlocal calls
+        calls += 1
+        return orig(node_id)
+
+    monkeypatch.setattr(engine, "node_stats", counting)
+    from testrunner.app import TestRunnerApp
+
+    app = TestRunnerApp(engine)
+    first = app._cached_stats(sid)  # noqa: SLF001
+    assert first is not None
+    assert app._cached_stats(sid) is first  # noqa: SLF001
+    assert calls == 1
+    # Backdate beyond the ~5s TTL -> recompute.
+    stamp, cached = app._stats_cache[sid]  # noqa: SLF001
+    app._stats_cache[sid] = (stamp - 6.0, cached)  # noqa: SLF001
+    app._cached_stats(sid)  # noqa: SLF001
+    assert calls == 2
+    # State-change invalidation -> recompute immediately.
+    app._refresh_state_only(sid)  # noqa: SLF001
+    app._cached_stats(sid)  # noqa: SLF001
+    assert calls == 3
+    engine.listener = None
+    await engine.stop_session(sid)
+    await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_tui_remove_stopped_session(tmp_path: Path) -> None:
+    (tmp_path / "echoer.py").write_text(
+        "import sys\n"
+        "for line in sys.stdin:\n"
+        "    print(line.strip(), flush=True)\n"
+    )
+    config = _write(
+        tmp_path,
+        """
+[[actions]]
+name = "Echoer"
+cmd = "python3 -u echoer.py"
+interactive = true
+""",
+    )
+    from testrunner.app import ConfirmModal, TestRunnerApp
+    from textual.widgets import Button
+
+    engine = Engine(config)
+    app = TestRunnerApp(engine)
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        app._select_node("action:Echoer")
+        await pilot.press("r")
+        for _ in range(40):
+            await asyncio.sleep(0.2)
+            await pilot.pause()
+            if app._selected.startswith("session:"):
+                break
+        assert app._selected.startswith("session:")
+        sid = app._selected
+
+        def button_named(name: str) -> Button | None:
+            for button in app.query("#dyn-buttons Button").results(Button):
+                if button.name == name:
+                    return button
+            return None
+
+        app._tick()  # noqa: SLF001
+        await pilot.pause()
+        # Live: Stop shown, no Remove; engine refuses live removal.
+        assert button_named("dyn-stop-session") is not None
+        assert button_named("dyn-remove-session") is None
+        assert engine.remove_session(sid) is False
+        await engine.stop_session(sid)
+        app._tick()  # noqa: SLF001
+        await pilot.pause()
+        remove_button = button_named("dyn-remove-session")
+        assert remove_button is not None
+        await pilot.click(remove_button)
+        await pilot.pause()
+        assert isinstance(app.screen, ConfirmModal)
+        await pilot.click("#confirm-yes")
+        await pilot.pause()
+        assert sid not in engine.sessions
+        assert sid not in engine.nodes
+        assert sid not in app._tree_nodes  # noqa: SLF001
+        assert sid not in app._session_nodes  # noqa: SLF001
+        assert app._selected == "action:Echoer"
+        # The leaf must not resurrect on later ticks.
+        app._tick()  # noqa: SLF001
+        await pilot.pause()
+        await asyncio.sleep(0.6)
+        app._tick()  # noqa: SLF001
+        await pilot.pause()
+        assert sid not in app._tree_nodes  # noqa: SLF001
+        await engine.shutdown()

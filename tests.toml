@@ -124,8 +124,8 @@ parallel = false
 [testgroups.pytest]
 runner = "docker compose -f docker/docker-compose.yaml exec -T kaithem-dev"
 pattern = "kaithem/src/tests/test_*.py"
-run_one = "%r uv run coverage run --append -m pytest -vs --report-log /dev/shm/kaithem-reports/pytest-%sessionid.jsonl %f"
-run_many = "%r uv run coverage run --append -m pytest -vs --report-log /dev/shm/kaithem-reports/pytest-%sessionid.jsonl"
+run_one = "%r pw-jack uv run coverage run --append -m pytest -vs --report-log /dev/shm/kaithem-reports/pytest-%sessionid.jsonl %f"
+run_many = "%r pw-jack uv run coverage run --append -m pytest -vs --report-log /dev/shm/kaithem-reports/pytest-%sessionid.jsonl"
 reportlog_file = "/dev/shm/kaithem-reports/pytest-%sessionid.jsonl"
 cleanup = "rm -f /dev/shm/kaithem-reports/pytest-%sessionid.jsonl"
 depends = "devcontainer"

@@ -11,18 +11,18 @@
 
 @font-face {
     font-family: "AtkinsonHyperlegible";
-    src: url("../AtkinsonHyperlegible/AtkinsonHyperlegibleNext-VariableFont_wght.woff2")
+    src: url("./AtkinsonHyperlegible/AtkinsonHyperlegibleNext-VariableFont_wght.woff2")
 }
 
 @font-face {
     font-family: "AtkinsonHyperlegible";
-    src: url("../AtkinsonHyperlegible/AtkinsonHyperlegibleNext-VariableFont_wght.woff2");
+    src: url("./AtkinsonHyperlegible/AtkinsonHyperlegibleNext-VariableFont_wght.woff2");
     font-weight: bold
 }
 
 @font-face {
     font-family: "AtkinsonHyperlegible";
-    src: url("../AtkinsonHyperlegible/AtkinsonHyperlegibleNext-Italic-VariableFont_wght.woff2");
+    src: url("./AtkinsonHyperlegible/AtkinsonHyperlegibleNext-Italic-VariableFont_wght.woff2");
     font-style: italic;
 }
 
