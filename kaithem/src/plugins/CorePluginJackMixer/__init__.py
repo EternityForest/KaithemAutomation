@@ -12,7 +12,7 @@ import threading
 import time
 import traceback
 import uuid
-from typing import Any
+from typing import Any, override
 
 import quart
 import structlog
@@ -1151,30 +1151,6 @@ class ChannelStrip(Pipeline, BaseChannel):
             self.board.api.send(["mute", self.name, self.mute])
 
 
-def checkIfProcessRunning(processName):
-    """
-    Check if there is any running process that contains the given name processName.
-    """
-    try:
-        import psutil
-    except Exception:
-        return False
-
-    # Iterate over the all the running process
-    for proc in psutil.process_iter():
-        try:
-            # Check if process name contains the given name string.
-            if processName.lower() in proc.name().lower():
-                return True
-        except (
-            psutil.NoSuchProcess,
-            psutil.AccessDenied,
-            psutil.ZombieProcess,
-        ):
-            pass
-    return False
-
-
 lastAutoReload = [0]
 
 actionLockout = {}
@@ -1183,8 +1159,12 @@ actionLockout = {}
 class MixingBoard:
     def __init__(self, module: str, resource: str, data=None, *args, **kwargs):
         class WrappedLink(widgets.APIWidget):
-            def on_new_subscriber(s, user, cid, **kw):
-                self.sendState()
+            @override
+            def on_new_subscriber(s, user, connection_id, **kw):
+                def f():
+                    self.sendState()
+
+                workers.do(f)
 
         self.module = module
         self.resource = resource
@@ -1218,16 +1198,12 @@ class MixingBoard:
         self.channelAlerts = {}
         self.lock = threading.RLock()
         self.channelStatus = {}
-        self.running = checkIfProcessRunning(
-            "pipewire"
-        ) or checkIfProcessRunning("jackd")
-
-        def f(t, v):
-            self.running = True
-            self.reload()
-
-        messagebus.subscribe("/system/jack/started", f)
-        self.reloader = f
+        # Purely a started/stopped latch, cleared in stop().  We do not try to
+        # detect the audio server from here: process name checks fail in
+        # containers with their own PID namespace, and jacktools already
+        # creates/recreates its own JACK client and reconnects airwires as
+        # needed if the server is missing or restarts.
+        self.running = True
         self.loadedPreset = "default"
 
         if "default" in self.resourcedata["presets"]:
@@ -1247,16 +1223,23 @@ class MixingBoard:
             return
 
         # This could iterationerror, just ignore it and move on for now
-        for name, i in self.channelObjects.items():
+        for name, i in list(self.channelObjects.items()):
             if i.created_time < (time.time() - 60):
                 if not i.check_ports():
                     logging.error(
                         f"Ports for {name} not found, remaking channel"
                     )
-                    if not actionLockout.get(name, 0) > time.time() - 10:
-                        actionLockout[name] = time.time()
-                        self._createChannel(name, self.channels[name])
-                        actionLockout.pop(name, None)
+                    self.reloadChannel(name)
+
+        # A channel with no live object never gets looked at above, so if it
+        # failed to load (audio server was not up yet, etc) it would stay dead
+        # forever.  Keep retrying it.
+        for name in list(self.channels):
+            if self.channels[name].get("type", "audio") != "audio":
+                continue
+            if name not in self.channelObjects:
+                logging.error(f"Channel {name} not running, remaking channel")
+                self.reloadChannel(name)
 
     def _loadData(self, x):
         # Raise an error if it can't be serialized
@@ -1383,15 +1366,6 @@ class MixingBoard:
         for i in self.channels:
             self.pushStatus(i)
         self.pushStatus(name, "loading")
-
-        if not self.running:
-            if not (
-                checkIfProcessRunning("pipewire")
-                or checkIfProcessRunning("jackd")
-            ):
-                return
-            else:
-                self.running = True
 
         if "type" not in data or data["type"] == "audio":
             backup = []
@@ -1527,6 +1501,10 @@ class MixingBoard:
             self.api.send(["loadedPreset", self.loadedPreset])
 
     def reloadChannel(self, name):
+        # It may have been deleted since the caller looked
+        if name not in self.channels:
+            return
+
         # disallow spamming
         if not actionLockout.get(name, 0) > time.time() - 10:
             actionLockout[name] = time.time()

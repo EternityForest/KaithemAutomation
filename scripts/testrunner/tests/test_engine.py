@@ -282,16 +282,14 @@ def test_action_validation(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_scan_and_detected_states(tmp_path: Path) -> None:
-    from testrunner.engine import DetectedState
-
+async def test_scan_and_fixture_states(tmp_path: Path) -> None:
     config = _write(tmp_path)
     engine = Engine(config)
     results = await engine.scan_fixtures(["base"])
-    assert results["base"] is DetectedState.STOPPED
-    assert engine.nodes["fixture:base"].detected is DetectedState.STOPPED
+    assert results["base"] is Status.STOPPED
+    assert engine.nodes["fixture:base"].status is Status.STOPPED
     await engine.ensure_fixtures(["base"])
-    assert engine.nodes["fixture:base"].detected is DetectedState.RUNNING
+    assert engine.nodes["fixture:base"].status is Status.RUNNING
     # Teardown whose detect still passes -> failed to stop.
     config2 = _write(
         tmp_path,
@@ -305,9 +303,7 @@ teardown = "true"
     engine2 = Engine(config2)
     await engine2.ensure_fixtures(["stuck"])
     assert await engine2.teardown_fixtures(["stuck"]) is False
-    assert (
-        engine2.nodes["fixture:stuck"].detected is DetectedState.FAILED_TO_STOP
-    )
+    assert engine2.nodes["fixture:stuck"].status is Status.FAILED
     await engine.shutdown()
     await engine2.shutdown()
 
@@ -439,7 +435,7 @@ def test_base_env_defaults(tmp_path: Path, monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_pending_instant_and_blocked(tmp_path: Path) -> None:
+async def test_pending_instant_and_failed(tmp_path: Path) -> None:
     from testrunner.engine import Status
 
     config = _write(
@@ -457,10 +453,12 @@ depends = "slow"
     engine = Engine(config)
     task = asyncio.create_task(engine.run_groups(["g"]))
     await asyncio.sleep(0.4)
-    # Instant feedback while the fixture is still coming up.
-    assert engine.nodes["group:g"].status is Status.PENDING
+    # Instant feedback while the fixture is still coming up: the
+    # fixture is starting, the tests are waiting on it.
+    assert engine.nodes["fixture:slow"].status is Status.STARTING
+    assert engine.nodes["group:g"].status is Status.WAITING
     assert "fixtures" in (engine.nodes["group:g"].pending_reason or "")
-    assert engine.nodes["test:g:t_one.py"].status is Status.PENDING
+    assert engine.nodes["test:g:t_one.py"].status is Status.WAITING
     assert await asyncio.wait_for(task, timeout=15) is True
     assert engine.nodes["group:g"].pending_reason is None
 
@@ -478,9 +476,9 @@ depends = "bad"
     )
     engine2 = Engine(config2)
     assert await engine2.run_groups(["g"]) is False
-    assert engine2.nodes["group:g"].status is Status.BLOCKED
+    assert engine2.nodes["group:g"].status is Status.FAILED
     assert "fixture failed" in (engine2.nodes["group:g"].pending_reason or "")
-    assert engine2.nodes["test:g:t_one.py"].status is Status.BLOCKED
+    assert engine2.nodes["test:g:t_one.py"].status is Status.FAILED
     await engine.shutdown()
     await engine2.shutdown()
 
@@ -510,9 +508,9 @@ depends = "slow"
         await pilot.press("r")
         await asyncio.sleep(0.4)
         await pilot.pause()
-        assert engine.nodes["group:g"].status is Status.PENDING
+        assert engine.nodes["group:g"].status is Status.WAITING
         label = app._label("group:g")
-        assert "pending" in label
+        assert "waiting" in label
         assert "fixtures" in label
         await engine.stop()
         await asyncio.sleep(0.5)
@@ -553,21 +551,21 @@ depends = "slow"
             if button.has_class("visible"):
                 break
         assert button.has_class("visible")
-        pending_count = sum(
-            n.status is Status.PENDING for n in engine.nodes.values()
+        waiting_count = sum(
+            n.status is Status.WAITING for n in engine.nodes.values()
         )
-        assert pending_count >= 2
-        assert f"{pending_count} pending" in str(button.label)
+        assert waiting_count >= 2
+        assert f"{waiting_count} waiting" in str(button.label)
         # The vague running indicator is gone from both widgets.
         assert "running…" not in str(button.label)
         insp_status = app.query_one("#insp-status", Static)
         assert "running…" not in str(insp_status.render())
-        assert "pending" not in str(insp_status.render())
+        assert "waiting" not in str(insp_status.render())
         await pilot.click("#btn-pending")
         await pilot.pause()
         assert isinstance(app.screen, PendingModal)
         body = str(app.screen.query_one("#pending-body", Static).render())
-        assert f"Pending ({pending_count})" in body
+        assert f"Waiting ({waiting_count})" in body
         assert "group:g" in body
         assert "t_one.py" in body
         assert "t_two.py" in body
@@ -743,18 +741,321 @@ def test_proc_stats_aggregation() -> None:
 
 @pytest.mark.asyncio
 async def test_last_disk_write_recorded(tmp_path: Path) -> None:
+    """Accumulated disk write survives a short-lived process tree."""
+    (tmp_path / "writer.py").write_text(
+        "import time\n"
+        "open('wrote.bin', 'wb').write(b'x' * 100000)\n"
+        "time.sleep(1.5)\n"
+    )
     config = _write(
         tmp_path,
         """
 [testgroups.writer]
-run = "python3 -c \\"open('wrote.bin','wb').write(b'x'*100000)\\""
+run = "python3 writer.py"
 """,
     )
     engine = Engine(config)
     assert await engine.run_groups(["writer"]) is True
     node = engine.nodes["group:writer"]
     assert node.last_disk_write is not None
-    assert node.last_disk_write > 0 or node.last_disk_write == 0
+    assert node.last_disk_write > 0
+    # No sockets opened: net totals are known-zero, not unknown.
+    assert node.last_net_total == 0
+    assert node.last_net_external == 0
+    await engine.shutdown()
+
+
+def test_parse_ss_loopback_split() -> None:
+    from testrunner.engine import parse_ss
+
+    def conn(
+        local: str, peer: str, pid: int | None, sent: int, recv: int
+    ) -> str:
+        line = f"ESTAB 0 0 {local} {peer}"
+        if pid is not None:
+            line += f' users:(("svc",pid={pid},fd=3))'
+        return f"{line}\n\t bytes_sent:{sent} bytes_received:{recv}\n"
+
+    text = (
+        "State Recv-Q Send-Q Local:Port Peer:Port\n"
+        + conn("127.0.0.1:5432", "127.0.0.1:41000", None, 1200, 800)
+        + conn("10.0.0.5:443", "93.184.216.34:51234", None, 5000, 9000)
+        + "LISTEN 0 128 0.0.0.0:8080 0.0.0.0:*\n"
+        + "\t bytes_sent:0 bytes_received:0\n"
+        + conn("[::1]:9000", "[::1]:41001", None, 70, 30)
+        + conn("192.168.1.9:22", "192.168.1.20:60000", 4242, 11, 22)
+    )
+    # Only sockets with an owning pid are attributed.
+    assert [s.pid for s in parse_ss(text)] == [4242]
+
+    owned = (
+        conn("127.0.0.1:5432", "127.0.0.1:41000", 11, 1200, 800)
+        + conn("10.0.0.5:443", "93.184.216.34:51234", 12, 5000, 9000)
+        + conn("192.168.1.9:22", "192.168.1.20:60000", 4242, 11, 22)
+    )
+    stats = parse_ss(owned)
+    assert len(stats) == 3
+    loop, wan, lan = stats
+    assert (loop.pid, loop.bytes_sent, loop.bytes_received) == (11, 1200, 800)
+    assert loop.external is False
+    assert (wan.pid, wan.bytes_sent, wan.bytes_received) == (12, 5000, 9000)
+    assert wan.external is True
+    assert (lan.pid, lan.bytes_sent, lan.bytes_received) == (4242, 11, 22)
+    assert lan.external is True
+
+
+def test_sample_node_accumulates(tmp_path: Path) -> None:
+    """First tick counts full counters; later ticks add only deltas."""
+    from testrunner.engine import SocketStat, _Metrics
+
+    engine = Engine(_write(tmp_path))
+    node_id = "group:sample"
+    engine._metrics[node_id] = _Metrics()
+    pid = os.getpid()
+    parents = {pid: 0}
+    loop = SocketStat(pid=pid, local="127.0.0.1:1", peer="127.0.0.1:2")
+    wan = SocketStat(pid=pid, local="10.0.0.5:3", peer="1.1.1.1:4")
+    wan.external = True
+    loop.bytes_sent, loop.bytes_received = 100, 50
+    wan.bytes_sent, wan.bytes_received = 10, 5
+    engine._sample_node(node_id, pid, parents, [loop, wan])
+    metrics = engine._metrics[node_id]
+    assert metrics.net_total == 165
+    assert metrics.net_external == 15
+    disk_first = metrics.disk
+    # Same counters again: no new bytes.
+    engine._sample_node(node_id, pid, parents, [loop, wan])
+    assert metrics.net_total == 165
+    assert metrics.net_external == 15
+    assert metrics.disk >= disk_first
+    # Counters advance: only the delta is added.
+    loop.bytes_sent += 40
+    wan.bytes_received += 60
+    engine._sample_node(node_id, pid, parents, [loop, wan])
+    assert metrics.net_total == 265
+    assert metrics.net_external == 75
+    assert metrics.procs == 1
+    engine._metrics.pop(node_id)
+
+
+@pytest.mark.asyncio
+async def test_no_detect_inline_fixture_considered_started(
+    tmp_path: Path,
+) -> None:
+    """No detect=: RUNNING once run= completes, across scans."""
+    from testrunner.engine import Status
+
+    config = _write(
+        tmp_path,
+        """
+[fixtures.setup]
+run = "echo ran >> runs.txt; touch setup.done"
+ready_wait = "test -f setup.done"
+teardown = "rm -f setup.done"
+
+[testgroups.g]
+run = "echo ok"
+depends = "setup"
+""",
+    )
+    engine = Engine(config)
+    assert await engine.run_groups(["g"]) is True
+    # run= completed and the ready_wait gate passed: started.
+    assert engine.nodes["fixture:setup"].status is Status.RUNNING
+    # A scan has nothing to probe and must not clobber RUNNING
+    # back to UNKNOWN.
+    results = await engine.scan_fixtures(["setup"])
+    assert results["setup"] is Status.RUNNING
+    assert len((tmp_path / "runs.txt").read_text().splitlines()) == 1
+    # Reuse: already started, so run= is not re-executed.
+    assert await engine.run_groups(["g"], reuse_fixtures=True) is True
+    assert len((tmp_path / "runs.txt").read_text().splitlines()) == 1
+    # Teardown ends the started state.
+    assert await engine.teardown_fixtures(["setup"]) is True
+    assert engine.nodes["fixture:setup"].status is Status.UNKNOWN
+    results = await engine.scan_fixtures(["setup"])
+    assert results["setup"] is Status.UNKNOWN
+    await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_inline_detect_scan_and_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Inline fixture with detect= (bt-style bluetoothctl probe)."""
+    from testrunner.engine import Status
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "bluetoothctl"
+    stub.write_text("#!/bin/sh\ncat controllers.txt 2>/dev/null || true\n")
+    stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    (tmp_path / "env.json").write_text(
+        '{"host_address": "AA:BB:CC:DD:EE:01",'
+        ' "target_address": "AA:BB:CC:DD:EE:02"}\n'
+    )
+    (tmp_path / "detect.sh").write_text(
+        """#!/bin/bash
+controllers="$(bluetoothctl list 2>/dev/null)" || exit 1
+addresses="$(python3 - <<'PYEOF'
+import json
+d = json.load(open("env.json"))
+print(d["host_address"])
+print(d["target_address"])
+PYEOF
+)" || exit 1
+host_address="$(sed -n 1p <<<"$addresses")"
+target_address="$(sed -n 2p <<<"$addresses")"
+grep -qi "$host_address" <<<"$controllers" &&
+    grep -qi "$target_address" <<<"$controllers"
+"""
+    )
+    config = _write(
+        tmp_path,
+        """
+[fixtures.fakebt]
+run = "echo ran >> runs.txt"
+detect = "bash detect.sh"
+teardown = "rm -f controllers.txt"
+
+[testgroups.g]
+run = "echo ok"
+depends = "fakebt"
+""",
+    )
+    engine = Engine(config)
+    # No controllers listed yet: detect probes STOPPED (not UNKNOWN).
+    results = await engine.scan_fixtures(["fakebt"])
+    assert results["fakebt"] is Status.STOPPED
+    # Both fake controllers appear in bluetoothctl list: started.
+    (tmp_path / "controllers.txt").write_text(
+        "Controller AA:BB:CC:DD:EE:01 host\n"
+        "Controller aa:bb:cc:dd:ee:02 target\n"
+    )
+    results = await engine.scan_fixtures(["fakebt"])
+    assert results["fakebt"] is Status.RUNNING
+    # Reuse recognises it as started without re-running setup.
+    await engine.ensure_fixtures(["fakebt"], reuse_running=True)
+    assert not (tmp_path / "runs.txt").exists()
+    # Teardown removes the controllers and is verified by detect=.
+    assert await engine.teardown_fixtures(["fakebt"]) is True
+    assert engine.nodes["fixture:fakebt"].status is Status.STOPPED
+    await engine.shutdown()
+
+
+def test_real_bt_fixture_detect_uses_bluetoothctl() -> None:
+    text = (Path(__file__).resolve().parents[3] / "tests.toml").read_text()
+    bt_section = text.split("[fixtures.bt]")[1].split("[fixtures.")[0]
+    assert "detect =" in bt_section
+    assert "bluetoothctl list" in bt_section
+    assert "host_address" in bt_section
+    assert "target_address" in bt_section
+
+
+@pytest.mark.asyncio
+async def test_run_many_test_node_live_stats(tmp_path: Path) -> None:
+    """run_many: a RUNNING test file shares the group child's stats."""
+    from testrunner.engine import Status
+
+    (tmp_path / "busy.py").write_text(
+        "import time\nt = time.time()\nwhile time.time() - t < 20:\n    pass\n"
+    )
+    config = _write(
+        tmp_path,
+        """
+[testgroups.g]
+pattern = "t_*.py"
+run_many = "python3 busy.py"
+run_one = "python3 busy.py"
+""",
+    )
+    engine = Engine(config)
+    task = asyncio.create_task(engine.run_groups(["g"]))
+    for _ in range(100):
+        if engine._child_owner == "group:g":  # noqa: SLF001
+            break
+        await asyncio.sleep(0.05)
+    assert engine._child_owner == "group:g"  # noqa: SLF001
+    tid = "test:g:t_one.py"
+    # Not RUNNING yet (no report watcher here): no stats.
+    assert engine.node_stats(tid) is None
+    # As the report watcher would mark it mid-run:
+    engine.nodes[tid].status = Status.RUNNING
+    first = engine.node_stats(tid)
+    assert first is not None and first.processes >= 1
+    await asyncio.sleep(1.2)
+    second = engine.node_stats(tid)
+    assert second is not None
+    assert second.cpu_seconds >= first.cpu_seconds
+    await engine.stop()
+    assert await asyncio.wait_for(task, timeout=10) is False
+    await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_group_stats_not_attributed_fixture_child(
+    tmp_path: Path,
+) -> None:
+    """A waiting group gets no stats from a fixture's run= child."""
+    (tmp_path / "busy.py").write_text(
+        "import time\nt = time.time()\nwhile time.time() - t < 20:\n    pass\n"
+    )
+    config = _write(
+        tmp_path,
+        """
+[fixtures.slow]
+run = "python3 busy.py"
+
+[testgroups.g]
+run = "echo ok"
+depends = "slow"
+""",
+    )
+    engine = Engine(config)
+    task = asyncio.create_task(engine.run_groups(["g"]))
+    for _ in range(100):
+        if engine._child_owner == "fixture:slow":  # noqa: SLF001
+            break
+        await asyncio.sleep(0.05)
+    assert engine._child_owner == "fixture:slow"  # noqa: SLF001
+    # Inline fixture: live stats via its own foreground child.
+    assert engine.node_stats("fixture:slow") is not None
+    # Group is only waiting on the fixture: no stats attributed.
+    assert engine.node_stats("group:g") is None
+    await engine.stop()
+    assert await asyncio.wait_for(task, timeout=10) is False
+    await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_sampler_proc_metrics_not_gated_by_ss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CPU/RAM update on the /proc tick even if ss is slow."""
+    import testrunner.engine as engine_module
+    from testrunner.engine import _Metrics
+
+    engine = Engine(_write(tmp_path))
+    node_id = "group:echo"
+    engine._metrics[node_id] = _Metrics()  # noqa: SLF001
+    engine._stat_roots[node_id] = os.getpid()  # noqa: SLF001
+
+    async def slow_sockets() -> list[object]:
+        await asyncio.sleep(3)
+        return []
+
+    monkeypatch.setattr(engine_module, "sample_sockets", slow_sockets)
+    engine._ensure_sampler()  # noqa: SLF001
+    # Poll inside the ss stub's 3s: /proc metrics must go live on
+    # the sampler's first tick, without waiting for ss.
+    for _ in range(40):
+        if engine._metrics[node_id].procs >= 1:  # noqa: SLF001
+            break
+        await asyncio.sleep(0.05)
+    metrics = engine._metrics[node_id]  # noqa: SLF001
+    assert metrics.procs >= 1
+    assert metrics.rss > 0
     await engine.shutdown()
 
 
@@ -879,10 +1180,10 @@ async def test_sticky_failure_teardown_pass(tmp_path: Path) -> None:
     ]
     for line in events:
         engine._handle_report_line("echo", line, seen, tallies)
-    # Mid-run: failing file is FAILED (sticky), clean file is still
-    # PENDING (never prematurely PASSED).
+    # Mid-run: failing file is FAILED (sticky), clean file is RUNNING
+    # (never prematurely PASSED).
     assert engine.nodes["test:echo:t_one.py"].status is Status.FAILED
-    assert engine.nodes["test:echo:t_two.py"].status is Status.PENDING
+    assert engine.nodes["test:echo:t_two.py"].status is Status.RUNNING
     # Log names the failing test.
     log_text = "\n".join(engine.nodes["test:echo:t_one.py"].log)
     assert "test_boom" in log_text
@@ -941,7 +1242,7 @@ reportlog_file = "{report}"
 
 @pytest.mark.asyncio
 async def test_single_fixture_start_stop(tmp_path: Path) -> None:
-    from testrunner.engine import DetectedState
+    from testrunner.engine import Status
 
     config = _write(
         tmp_path,
@@ -954,10 +1255,10 @@ teardown = "rm -f only.flag"
     )
     engine = Engine(config)
     await engine.start_fixture("only")
-    assert engine.nodes["fixture:only"].detected is DetectedState.RUNNING
+    assert engine.nodes["fixture:only"].status is Status.RUNNING
     assert (tmp_path / "only.flag").exists()
     assert await engine.stop_fixture("only") is True
-    assert engine.nodes["fixture:only"].detected is DetectedState.STOPPED
+    assert engine.nodes["fixture:only"].status is Status.STOPPED
     assert not (tmp_path / "only.flag").exists()
     await engine.shutdown()
 
@@ -1144,6 +1445,8 @@ async def test_ready_wait_parallel_gate(tmp_path: Path) -> None:
     """ready_wait polls in parallel with start; tests wait for both."""
     import time as _time
 
+    from testrunner.engine import Status
+
     (tmp_path / "serve.py").write_text(
         "import time\n"
         "time.sleep(1.5)\n"
@@ -1172,13 +1475,15 @@ depends = "svc"
     assert ok is True
     # Gate waited for the flag (~1.5s) but not the full 30s sleep.
     assert elapsed < 15
-    assert engine.nodes["fixture:svc"].detected.value == "running"
+    assert engine.nodes["fixture:svc"].status is Status.RUNNING
     await engine.shutdown()
 
 
 @pytest.mark.asyncio
 async def test_ready_wait_runonly_and_timeout(tmp_path: Path) -> None:
     """Run-only fixture: ready_wait gates after run; timeout fails."""
+    from testrunner.engine import Status
+
     config = _write(
         tmp_path,
         """
@@ -1205,7 +1510,7 @@ depends = "never"
     engine = Engine(config)
     assert await asyncio.wait_for(engine.run_groups(["g"]), timeout=20) is True
     assert await asyncio.wait_for(engine.run_groups(["h"]), timeout=20) is False
-    assert engine.nodes["group:h"].status.value == "blocked"
+    assert engine.nodes["group:h"].status is Status.FAILED
     await engine.shutdown()
 
 
@@ -1377,7 +1682,7 @@ interactive = true
 @pytest.mark.asyncio
 async def test_fixture_log_tail_on_early_exit(tmp_path: Path) -> None:
     """Dead-on-start fixture: its log_file tail lands in the node log."""
-    from testrunner.engine import DetectedState
+    from testrunner.engine import Status
 
     (tmp_path / "crash.py").write_text(
         "import sys\n"
@@ -1401,10 +1706,10 @@ depends = "svc"
     engine = Engine(config)
     assert await engine.run_groups(["g"]) is False
     node = engine.nodes["fixture:svc"]
-    assert node.detected is DetectedState.FAILED
+    assert node.status is Status.FAILED
     log_text = "\n".join(node.log)
     assert "boom-marker" in log_text
-    assert engine.nodes["group:g"].status.value == "blocked"
+    assert engine.nodes["group:g"].status is Status.FAILED
     await engine.shutdown()
 
 
@@ -1489,11 +1794,12 @@ def test_fixture_run_xor_background(tmp_path: Path) -> None:
         Config(path)
 
 
-def test_detect_forbidden_on_inline(tmp_path: Path) -> None:
+def test_detect_allowed_on_inline(tmp_path: Path) -> None:
     path = tmp_path / "tests.toml"
+    # detect= on an inline fixture probes whatever run= left
+    # behind (e.g. the Bluetooth fixture's fake controllers).
     path.write_text('[fixtures.a]\nrun = "true"\ndetect = "true"\n')
-    with pytest.raises(ConfigError, match="detect= is only for background"):
-        Config(path)
+    Config(path)  # no error
     # teardown without detect on an inline fixture stays legal.
     path.write_text('[fixtures.a]\nrun = "true"\nteardown = "true"\n')
     Config(path)  # no error
@@ -1502,7 +1808,7 @@ def test_detect_forbidden_on_inline(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_start_stop_rescans_all(tmp_path: Path) -> None:
     """Stopping one fixture re-probes others that depend on it."""
-    from testrunner.engine import DetectedState
+    from testrunner.engine import Status
 
     linked = tmp_path / "linked.flag"
     config = _write(
@@ -1525,16 +1831,16 @@ depends = "child"
     )
     engine = Engine(config)
     await engine.start_fixture("base")
-    assert engine.nodes["fixture:base"].detected is DetectedState.RUNNING
+    assert engine.nodes["fixture:base"].status is Status.RUNNING
     # Child was never started by hand; mark its flag externally and
     # confirm a later rescan (triggered by stopping base) flips it.
     (tmp_path / "child.flag").touch()
     await engine.scan_fixtures(["child"])
-    assert engine.nodes["fixture:child"].detected is DetectedState.RUNNING
+    assert engine.nodes["fixture:child"].status is Status.RUNNING
     await engine.stop_fixture("base")
-    assert engine.nodes["fixture:base"].detected is DetectedState.STOPPED
+    assert engine.nodes["fixture:base"].status is Status.STOPPED
     # Rescan-after-stop saw base.flag gone -> child now stopped too.
-    assert engine.nodes["fixture:child"].detected is DetectedState.STOPPED
+    assert engine.nodes["fixture:child"].status is Status.STOPPED
     assert linked.exists() is False
     await engine.shutdown()
 
@@ -1690,4 +1996,735 @@ interactive = true
         app._tick()  # noqa: SLF001
         await pilot.pause()
         assert sid not in app._tree_nodes  # noqa: SLF001
+        await engine.shutdown()
+
+
+# -- [env] / include ----------------------------------------------------
+
+
+def test_env_eval_applies_to_commands(tmp_path: Path, monkeypatch) -> None:
+    """[env] values are shell-evaluated into os.environ at load."""
+    for key in ("RR_FOO", "RR_BAR"):
+        monkeypatch.delenv(key, raising=False)
+    config = _write(
+        tmp_path,
+        """
+[env]
+RR_FOO = "echo val-$(echo inner)"
+RR_BAR = "echo $RR_FOO-suffix"
+
+[testgroups.g]
+run = "echo got=$RR_FOO/$RR_BAR"
+
+[testgroups.local]
+run = "echo got=$RR_FOO"
+env = { RR_FOO = "localonly" }
+""",
+    )
+    assert config.global_env == {
+        "RR_FOO": "val-inner",
+        "RR_BAR": "val-inner-suffix",
+    }
+    assert os.environ["RR_FOO"] == "val-inner"
+    assert os.environ["RR_BAR"] == "val-inner-suffix"
+
+
+@pytest.mark.asyncio
+async def test_env_reaches_spawns_and_local_env_wins(
+    tmp_path: Path, monkeypatch
+) -> None:
+    for key in ("RR_FOO", "RR_BAR"):
+        monkeypatch.delenv(key, raising=False)
+    config = _write(
+        tmp_path,
+        """
+[env]
+RR_FOO = "echo val-$(echo inner)"
+RR_BAR = "echo $RR_FOO-suffix"
+
+[testgroups.g]
+run = "echo got=$RR_FOO/$RR_BAR"
+
+[testgroups.local]
+run = "echo got=$RR_FOO"
+env = { RR_FOO = "localonly" }
+""",
+    )
+    lines: list[str] = []
+    engine = Engine(config, listener=_collect(lines))
+    assert await engine.run_groups(["g"]) is True
+    assert "got=val-inner/val-inner-suffix" in lines
+    lines.clear()
+    # Per-group env still overrides the global [env] value.
+    assert await engine.run_groups(["local"]) is True
+    assert "got=localonly" in lines
+    await engine.shutdown()
+
+
+def test_env_failures(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("RR_BAD", raising=False)
+    path = tmp_path / "tests.toml"
+    path.write_text('[env]\nRR_BAD = "echo oops >&2; exit 3"\n')
+    with pytest.raises(ConfigError, match="command failed"):
+        Config(path)
+    path.write_text('[env]\n"9BAD" = "echo x"\n')
+    with pytest.raises(ConfigError, match="invalid variable name"):
+        Config(path)
+    path.write_text("[env]\nRR_NUM = 3\n")
+    with pytest.raises(ConfigError, match="shell command"):
+        Config(path)
+
+
+def test_include_glob_deep_merge(tmp_path: Path, monkeypatch) -> None:
+    """Globs merge deep in sorted order; list concat; main wins."""
+    for key in ("RR_MAIN", "RR_DEPTH"):
+        monkeypatch.delenv(key, raising=False)
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "c.toml").write_text(
+        '[fixtures.a]\ntimeout = 9\n[env]\nRR_DEPTH = "echo deep"\n'
+    )
+    (sub / "a.toml").write_text(
+        'include = ["c.toml"]\n'
+        '[fixtures.a]\nrun = "echo a"\ndetect_timeout = 5\n'
+        '[[actions]]\nname = "A"\ncmd = "true"\n'
+    )
+    (sub / "b.toml").write_text(
+        'run_all = ["gb"]\n'
+        '[fixtures.b]\nrun = "echo b"\n'
+        '[testgroups.gb]\nrun = "true"\n'
+        '[[actions]]\nname = "B"\ncmd = "true"\n'
+    )
+    path = tmp_path / "tests.toml"
+    path.write_text(
+        'include = ["sub/*.toml"]\n'
+        'run_all = ["ga"]\n'
+        '[env]\nRR_MAIN = "echo mainval"\n'
+        '[fixtures.a]\ndepends = "b"\ntimeout = 42\n'
+        '[testgroups.ga]\nrun = "true"\n'
+    )
+    config = Config(path)
+    # Deep merge: included nested include (c) + a.toml + main wins.
+    fixture_a = config.fixtures["a"]
+    assert fixture_a["run"] == "echo a"
+    assert fixture_a["detect_timeout"] == 5
+    assert fixture_a["timeout"] == 42
+    assert fixture_a["depends"] == ["b"]
+    assert config.fixtures["b"]["run"] == "echo b"
+    # Lists concatenate, glob order a/b; run_all included-then-main.
+    assert [a["name"] for a in config.actions] == ["A", "B"]
+    assert config.run_all == ["gb", "ga"]
+    assert config.global_env["RR_DEPTH"] == "deep"
+    assert config.global_env["RR_MAIN"] == "mainval"
+
+
+def test_include_cycle_and_no_match(tmp_path: Path) -> None:
+    (tmp_path / "x.toml").write_text('include = ["y.toml"]\n')
+    (tmp_path / "y.toml").write_text('include = ["x.toml"]\n')
+    with pytest.raises(ConfigError, match="include cycle"):
+        Config(tmp_path / "x.toml")
+    path = tmp_path / "tests.toml"
+    path.write_text('include = ["nope/*.toml"]\n')
+    with pytest.raises(ConfigError, match="matched no files"):
+        Config(path)
+    path.write_text("include = 3\n")
+    with pytest.raises(ConfigError, match="include must be"):
+        Config(path)
+
+
+# -- STOPPING / force-stop / death detection -----------------------------
+
+
+async def _wait_status(
+    engine: Engine, node_id: str, wanted: object, timeout: float = 10.0
+) -> None:
+    """Poll until node reaches wanted status (or any if None)."""
+    import time as _time
+
+    deadline = _time.monotonic() + timeout
+    while _time.monotonic() < deadline:
+        if engine.nodes[node_id].status is wanted:
+            return
+        await asyncio.sleep(0.1)
+    raise AssertionError(
+        f"{node_id} stuck at {engine.nodes[node_id].status}, want {wanted}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_hung_inline_fixture_request_then_force_stop(
+    tmp_path: Path,
+) -> None:
+    """STARTING inline fixture: TERM ignored -> STOPPING -> KILL."""
+    from testrunner.engine import Status
+
+    config = _write(
+        tmp_path,
+        """
+[fixtures.hung]
+run = "trap '' TERM; while true; do sleep 1; done"
+
+[testgroups.g]
+run = "echo never"
+depends = "hung"
+""",
+    )
+    engine = Engine(config)
+    try:
+        task = asyncio.create_task(engine.run_groups(["g"]))
+        await _wait_status(engine, "fixture:hung", Status.STARTING)
+        assert engine.direct_pid("fixture:hung") is not None
+        assert await engine.request_stop_fixture("hung") is True
+        # signal sent, process still alive ignoring TERM
+        assert engine.nodes["fixture:hung"].status is Status.STOPPING
+        await asyncio.sleep(0.5)
+        assert engine.nodes["fixture:hung"].status is Status.STOPPING
+        assert await engine.force_stop_fixture("hung") is True
+        assert await asyncio.wait_for(task, timeout=10) is False
+        # A requested stop settles STOPPED, never FAILED, and the
+        # lock is free for the next operation.
+        assert engine.nodes["fixture:hung"].status is Status.STOPPED
+        assert engine.nodes["group:g"].status is Status.STOPPED
+        assert engine.busy is False
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_hung_background_fixture_force_stop(tmp_path: Path) -> None:
+    """STARTING background fixture (detect never passes): kill -9."""
+    from testrunner.engine import RunError, Status
+
+    config = _write(
+        tmp_path,
+        """
+[fixtures.hungbg]
+background = "trap '' TERM; while true; do sleep 1; done"
+detect = "false"
+detect_timeout = 60
+
+[testgroups.g]
+run = "echo never"
+depends = "hungbg"
+""",
+    )
+    engine = Engine(config)
+    try:
+        task = asyncio.create_task(engine.ensure_fixtures(["hungbg"]))
+        await _wait_status(engine, "fixture:hungbg", Status.STARTING)
+        assert "hungbg" in engine._bg  # noqa: SLF001
+        assert await engine.force_stop_fixture("hungbg") is True
+        assert engine.nodes["fixture:hungbg"].status is Status.STOPPING
+        with pytest.raises(RunError, match="stopped"):
+            await asyncio.wait_for(task, timeout=10)
+        assert engine.nodes["fixture:hungbg"].status is Status.STOPPED
+        assert "hungbg" not in engine._bg  # noqa: SLF001
+        assert engine.busy is False
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_ready_background_death_detected_by_watcher(
+    tmp_path: Path,
+) -> None:
+    """A ready bg process killed externally must not stay RUNNING."""
+    import signal as _signal
+
+    from testrunner.engine import Status
+
+    config = _write(
+        tmp_path,
+        """
+[fixtures.svc]
+background = "sleep 30"
+detect = "true"
+""",
+    )
+    engine = Engine(config)
+    try:
+        await engine.ensure_fixtures(["svc"])
+        assert engine.nodes["fixture:svc"].status is Status.RUNNING
+        proc = engine._bg["svc"]  # noqa: SLF001
+        os.killpg(os.getpgid(proc.pid), _signal.SIGKILL)
+        await _wait_status(engine, "fixture:svc", Status.FAILED)
+        assert "svc" not in engine._bg  # noqa: SLF001
+        log_text = "\n".join(engine.nodes["fixture:svc"].log)
+        assert "process exited" in log_text
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_spawn_failure_does_not_strand_starting(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A bring-up raising before spawn settles FAILED, not STARTING."""
+    from testrunner.engine import Status
+
+    config = _write(
+        tmp_path,
+        """
+[fixtures.svc]
+background = "sleep 30"
+detect = "false"
+""",
+    )
+    engine = Engine(config)
+
+    async def _boom(*args: object, **kwargs: object) -> None:
+        raise OSError("no bash")
+
+    monkeypatch.setattr(engine, "_spawn", _boom)
+    with pytest.raises(OSError, match="no bash"):
+        await engine.ensure_fixtures(["svc"])
+    assert engine.nodes["fixture:svc"].status is Status.FAILED
+    await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_tui_hung_fixture_stop_and_force_buttons(
+    tmp_path: Path,
+) -> None:
+    """STARTING fixture with a direct proc: Stop + Force-stop buttons.
+
+    In STOPPING only Force-stop remains; label shows stopping.
+    """
+    from testrunner.app import TestRunnerApp
+    from testrunner.engine import Status
+
+    config = _write(
+        tmp_path,
+        """
+[fixtures.hung]
+run = "trap '' TERM; while true; do sleep 1; done"
+
+[testgroups.g]
+run = "echo never"
+depends = "hung"
+""",
+    )
+    engine = Engine(config)
+    app = TestRunnerApp(engine)
+    try:
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause()
+            app._select_node("fixture:hung")
+            await pilot.press("r")
+            await _wait_status(engine, "fixture:hung", Status.STARTING)
+            await pilot.pause()
+            names = {bid for bid, _label, _v in app._context_buttons()}
+            assert "dyn-fixture-stop-request" in names
+            assert "dyn-fixture-force-stop" in names
+            app.action_fixture_request_stop()
+            await _wait_status(engine, "fixture:hung", Status.STOPPING)
+            await pilot.pause()
+            assert "stopping" in app._label("fixture:hung")
+            names = {bid for bid, _label, _v in app._context_buttons()}
+            assert "dyn-fixture-force-stop" in names
+            assert "dyn-fixture-stop-request" not in names
+            assert await engine.force_stop_fixture("hung") is True
+            # Settled by the bring-up owner (STOPPED), then the
+            # post-start rescan settles this no-detect inline
+            # fixture to UNKNOWN.
+            for _ in range(50):
+                if engine.nodes["fixture:hung"].status is Status.UNKNOWN:
+                    break
+                await asyncio.sleep(0.1)
+            assert engine.nodes["fixture:hung"].status is Status.UNKNOWN
+            await engine.shutdown()
+    finally:
+        await engine.shutdown()
+
+
+def test_ported_makefile_actions_and_env(monkeypatch) -> None:
+    """Root tests.toml: [env] ported vars + included Makefile actions."""
+    root = Path(__file__).resolve().parents[3]
+    for key in ("ROOT_DIR", "DOCKER_BUILD_DIR", "KAITHEM_VERSION"):
+        monkeypatch.delenv(key, raising=False)
+    config = Config(root / "tests.toml")
+    assert config.global_env["ROOT_DIR"] == str(root)
+    assert config.global_env["DOCKER_BUILD_DIR"] == str(root / "docker-build")
+    assert config.global_env["KAITHEM_VERSION"]
+    by_name = {a["name"]: a for a in config.actions}
+    for expected in (
+        "Build docs",
+        "Build project",
+        "Build production docker images",
+        "Check route security",
+        "Set up virtual Bluetooth",
+        "Run Kaithem sandbox",
+        "Kiosk in docker",
+    ):
+        assert expected in by_name, expected
+    production = by_name["Build production docker images"]
+    assert "${DOCKER_BUILD_DIR}" in str(production["cmd"])
+    assert "${KAITHEM_VERSION}" in str(production["cmd"])
+    assert by_name["Run Kaithem sandbox"].get("interactive") is True
+    assert by_name["Kiosk in docker"].get("interactive") is True
+    # Build project is DRY: parallel preconditions own the steps,
+    # its cmd is only the remaining sequential tail.
+    build_project = by_name["Build project"]
+    assert build_project.get("preconditions") == [
+        "Build docs",
+        "Build builtin kegs",
+        "Build Vite",
+    ]
+    build_cmd = str(build_project.get("cmd", ""))
+    assert "uv_pinned_build.sh" in build_cmd
+    assert "sphinx-build" not in build_cmd
+
+
+# -- action includes=/preconditions= composition -------------------------
+
+
+def test_action_ref_resolution(tmp_path: Path) -> None:
+    path = tmp_path / "tests.toml"
+    path.write_text(
+        '[[actions]]\nname = "Step"\ncmd = "true"\n'
+        '[[actions]]\nname = "Main"\ncategory = "Build"\n'
+        'includes = ["Step", "action:Step"]\n'
+        'preconditions = ["Step"]\n'
+    )
+    config = Config(path)
+    step = config.resolve_action_ref("Step")
+    assert step["name"] == "Step"
+    assert config.resolve_action_ref("action:Step") is step
+    main = config.actions[1]
+    assert "cmd" not in main  # includes-only: no own command needed
+    # Category/Name form disambiguates.
+    path.write_text(
+        '[[actions]]\nname = "Step"\ncategory = "A"\ncmd = "true"\n'
+        '[[actions]]\nname = "Step"\ncategory = "B"\ncmd = "true"\n'
+        '[[actions]]\nname = "Main"\nincludes = ["B/Step"]\n'
+    )
+    config = Config(path)
+    assert config.resolve_action_ref("B/Step")["category"] == "B"
+    with pytest.raises(ConfigError, match="ambiguous action ref"):
+        config.resolve_action_ref("Step")
+
+
+def test_action_ref_validation(tmp_path: Path) -> None:
+    path = tmp_path / "tests.toml"
+    cases = (
+        # (toml, match)
+        (
+            '[[actions]]\nname = "M"\nincludes = ["Nope"]\n',
+            "unknown action ref",
+        ),
+        (
+            '[[actions]]\nname = "A"\nincludes = ["B"]\n'
+            '[[actions]]\nname = "B"\npreconditions = ["A"]\ncmd = "true"\n',
+            "action dependency cycle",
+        ),
+        (
+            '[[actions]]\nname = "A"\ncmd = "true"\nincludes = ["A"]\n',
+            "action dependency cycle",
+        ),
+        (
+            '[[actions]]\nname = "A"\ncmd = "true"\ninteractive = true\n'
+            'includes = ["B"]\n[[actions]]\nname = "B"\ncmd = "true"\n',
+            "interactive= cannot be combined",
+        ),
+        (
+            '[[actions]]\nname = "A"\npreconditions = ["B"]\n'
+            '[[actions]]\nname = "B"\ncmd = "true"\n',
+            "cmd= or run= is required",
+        ),
+    )
+    for text, match in cases:
+        path.write_text(text)
+        with pytest.raises(ConfigError, match=match):
+            Config(path)
+
+
+async def _wait_session_ended(session, timeout: float = 15.0) -> None:
+    import time as _time
+
+    deadline = _time.monotonic() + timeout
+    while _time.monotonic() < deadline:
+        if session.ended_at is not None:
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"session {session.session_id} never ended")
+
+
+@pytest.mark.asyncio
+async def test_includes_sequential_streamed_and_abort(tmp_path: Path) -> None:
+    """includes= steps stream into the one session log, in order."""
+    from testrunner.engine import Status
+
+    config = _write(
+        tmp_path,
+        """
+[[actions]]
+name = "Step A"
+cmd = "echo out-a1; sleep 0.2; echo out-a2"
+
+[[actions]]
+name = "Main"
+includes = ["Step A"]
+cmd = "echo out-main"
+
+[[actions]]
+name = "Fail Step"
+cmd = "echo step-out; exit 3"
+
+[[actions]]
+name = "Main Fail"
+includes = ["Fail Step"]
+cmd = "touch main-ran.txt"
+""",
+    )
+    engine = Engine(config)
+    try:
+        session = await engine.launch_action("action:Main")
+        await _wait_session_ended(session)
+        assert session.exit_code == 0
+        log = list(engine.nodes[session.session_id].log)
+        positions = [log.index(x) for x in ("out-a1", "out-a2", "out-main")]
+        assert positions == sorted(positions)
+        assert engine.nodes[session.session_id].status is Status.PASSED
+
+        failed = await engine.launch_action("action:Main Fail")
+        await _wait_session_ended(failed)
+        assert failed.exit_code == 3
+        assert engine.nodes[failed.session_id].status is Status.FAILED
+        assert not (tmp_path / "main-ran.txt").exists()
+        assert "step-out" in engine.nodes[failed.session_id].log
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_preconditions_parallel_capture_and_failure_dump(
+    tmp_path: Path,
+) -> None:
+    """preconditions= run concurrently; output hidden unless failed."""
+    (tmp_path / "rendezvous.py").write_text(
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "me, other = sys.argv[1], sys.argv[2]\n"
+        "Path(me).touch()\n"
+        "for _ in range(100):\n"
+        "    if Path(other).exists(): break\n"
+        "    time.sleep(0.05)\n"
+        "else:\n"
+        "    raise SystemExit(9)\n"
+        "print(f'{me}-output')\n"
+    )
+    (tmp_path / "bad.py").write_text(
+        "print('secret-fail-output')\nraise SystemExit(4)\n"
+    )
+    config = _write(
+        tmp_path,
+        """
+[[actions]]
+name = "Pre One"
+cmd = "python3 rendezvous.py p1.started p2.started"
+
+[[actions]]
+name = "Pre Two"
+cmd = "python3 rendezvous.py p2.started p1.started"
+
+[[actions]]
+name = "Main"
+preconditions = ["Pre One", "Pre Two"]
+cmd = "echo main-out"
+
+[[actions]]
+name = "Bad Pre"
+cmd = "python3 bad.py"
+
+[[actions]]
+name = "Slow Pre"
+cmd = "sleep 0.7; echo slow-output-hidden; touch slow.done"
+
+[[actions]]
+name = "Main Bad"
+preconditions = ["Bad Pre", "Slow Pre"]
+cmd = "touch main-bad-ran.txt"
+""",
+    )
+    engine = Engine(config)
+    try:
+        # Rendezvous: each precondition waits for the other's start
+        # file, which only completes when both run concurrently.
+        session = await engine.launch_action("action:Main")
+        await _wait_session_ended(session, timeout=20)
+        assert session.exit_code == 0
+        log = list(engine.nodes[session.session_id].log)
+        for label in ("Pre One", "Pre Two"):
+            assert f"[precondition {label}] started" in log
+            assert f"[precondition {label}] completed (exit 0)" in log
+        # Captured output stays out of the log on success.
+        assert "p1.started-output" not in log
+        assert "p2.started-output" not in log
+        assert "main-out" in log
+
+        failed = await engine.launch_action("action:Main Bad")
+        await _wait_session_ended(failed, timeout=20)
+        assert failed.exit_code == 4
+        flog = list(engine.nodes[failed.session_id].log)
+        # The failing precondition's whole output is merged in...
+        assert "secret-fail-output" in flog
+        assert "[precondition Bad Pre] output (exit 4):" in flog
+        # ...the slow sibling was still awaited to completion...
+        assert "[precondition Slow Pre] completed (exit 0)" in flog
+        assert (tmp_path / "slow.done").exists()
+        # ...but its captured output stays hidden, main never ran.
+        assert "slow-output-hidden" not in flog
+        assert not (tmp_path / "main-bad-ran.txt").exists()
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_nested_composition(tmp_path: Path) -> None:
+    """An included action's own preconditions/includes compose too."""
+    config = _write(
+        tmp_path,
+        """
+[[actions]]
+name = "Inner Pre"
+cmd = "echo inner-pre-output"
+
+[[actions]]
+name = "Inner Step"
+cmd = "echo inner-out"
+
+[[actions]]
+name = "Mid"
+preconditions = ["Inner Pre"]
+includes = ["Inner Step"]
+cmd = "echo mid-out"
+
+[[actions]]
+name = "Outer"
+includes = ["Mid"]
+cmd = "echo outer-out"
+""",
+    )
+    engine = Engine(config)
+    try:
+        session = await engine.launch_action("action:Outer")
+        await _wait_session_ended(session)
+        assert session.exit_code == 0
+        log = list(engine.nodes[session.session_id].log)
+        assert "[precondition Inner Pre] completed (exit 0)" in log
+        assert "inner-pre-output" not in log  # captured, succeeded
+        positions = [
+            log.index(x) for x in ("inner-out", "mid-out", "outer-out")
+        ]
+        assert positions == sorted(positions)
+        assert (
+            log.index("[precondition Inner Pre] completed (exit 0)")
+            < (positions[0])
+        )
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_stop_and_force_cancel_all_session_steps(
+    tmp_path: Path,
+) -> None:
+    """stop_session/force-stop cancel every parallel step task."""
+    from testrunner.engine import Status
+
+    config = _write(
+        tmp_path,
+        """
+[[actions]]
+name = "Sleep One"
+cmd = "sleep 30"
+
+[[actions]]
+name = "Sleep Two"
+cmd = "sleep 30"
+
+[[actions]]
+name = "Trap One"
+cmd = "trap '' TERM; while true; do sleep 1; done"
+
+[[actions]]
+name = "Trap Two"
+cmd = "trap '' TERM; while true; do sleep 1; done"
+
+[[actions]]
+name = "Gentle Main"
+preconditions = ["Sleep One", "Sleep Two"]
+cmd = "echo never-gentle"
+
+[[actions]]
+name = "Force Main"
+preconditions = ["Trap One", "Trap Two"]
+cmd = "echo never-force"
+""",
+    )
+    engine = Engine(config)
+    try:
+        # Gentle stop: SIGTERM to every step group ends the session.
+        gentle = await engine.launch_action("action:Gentle Main")
+        for _ in range(100):
+            if len(gentle.procs) >= 2:
+                break
+            await asyncio.sleep(0.05)
+        assert len(gentle.procs) >= 2
+        assert engine.has_direct_proc(gentle.session_id) is True
+        assert await engine.stop_session(gentle.session_id) is True
+        await _wait_session_ended(gentle, timeout=10)
+        assert gentle.exit_code is not None and gentle.exit_code < 0
+        assert gentle.procs == set()
+        assert engine.nodes[gentle.session_id].status is Status.STOPPED
+        assert "never-gentle" not in engine.nodes[gentle.session_id].log
+
+        # Force-stop: TERM-ignoring steps are SIGKILLed, task cancelled.
+        forced = await engine.launch_action("action:Force Main")
+        for _ in range(100):
+            if len(forced.procs) >= 2:
+                break
+            await asyncio.sleep(0.05)
+        assert len(forced.procs) >= 2
+        assert await engine.force_stop_node(forced.session_id) is True
+        await _wait_session_ended(forced, timeout=10)
+        assert forced.exit_code == -9
+        assert forced.procs == set()
+        assert engine.nodes[forced.session_id].status is Status.STOPPED
+        assert "never-force" not in engine.nodes[forced.session_id].log
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_tui_composite_action_summary(tmp_path: Path) -> None:
+    """Inspector handles cmd-less composites and lists their refs."""
+    from testrunner.app import TestRunnerApp
+
+    config = _write(
+        tmp_path,
+        """
+[[actions]]
+name = "Step"
+cmd = "echo step"
+
+[[actions]]
+name = "Main"
+includes = ["Step"]
+preconditions = ["Step"]
+""",
+    )
+    engine = Engine(config)
+    app = TestRunnerApp(engine)
+    try:
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause()
+            app._select_node("action:Main")
+            await pilot.pause()
+            summary = app._node_summary(engine.nodes["action:Main"])
+            assert "includes" in summary
+            assert "preconditions" in summary
+            assert "composite only" in summary
+            await engine.shutdown()
+    finally:
         await engine.shutdown()

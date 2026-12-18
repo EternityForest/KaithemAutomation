@@ -74,14 +74,28 @@ def _cmd_list(engine: Engine) -> int:
                 f"{category}/{action['name']}" if category else action["name"]
             )
             mode = "interactive" if action.get("interactive") else "pipe"
-            mark = " [sudo]" if command_sudo(action["cmd"]) else ""
-            print(f"  {where}  [{mode}]  $ {command_text(action['cmd'])}{mark}")
+            command = action.get("cmd")
+            if command is not None:
+                mark = " [sudo]" if command_sudo(command) else ""
+                print(f"  {where}  [{mode}]  $ {command_text(command)}{mark}")
+            else:
+                print(f"  {where}  [{mode}]  (composite, no own cmd)")
+            for key in ("preconditions", "includes"):
+                refs = action.get(key, [])
+                if refs:
+                    print(f"      {key}: {', '.join(refs)}")
             if action.get("description"):
                 print(f"      {action['description']}")
     if config.pages:
         print("\nPages:")
         for page in config.pages:
             print(f"  {page['page']}  ->  {page['path']}")
+    if config.global_env:
+        # Names only: evaluated values may be derived from secrets.
+        print(
+            "Environment ([env], shell-evaluated at load): "
+            + ", ".join(config.global_env)
+        )
     print(f"\nrun_all: {', '.join(config.run_all) or '(all groups)'}")
     return EXIT_OK
 

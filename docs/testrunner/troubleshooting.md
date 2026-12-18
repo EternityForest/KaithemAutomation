@@ -28,6 +28,19 @@ the image's, so run `uv sync --group test` on the host once
 after pulling changes that add test dependencies. (And the flag
 spelling is `--report-log`, with a hyphen.)
 
+## A fixture is stuck in "starting"
+
+The bring-up is holding the run lock, so the normal teardown
+path cannot rescue it. Select the fixture: if the runner owns
+its process, the inspector shows **Stop fixture** (SIGTERM) and
+**Force-stop fixture** (kill -9) — force-stop escalates when a
+process ignores SIGTERM, and only appears while the node is
+`starting`/`stopping` with a direct process. The node shows
+`stopping` between the signal and the exit. With no direct
+process (server started outside the runner), fix and re-run
+its `teardown=` instead, or kill the server by hand and press
+`d` to re-scan.
+
 ## A fixture node says "failed to stop"
 
 `detect=` still passes after `teardown=`. Open the fixture's

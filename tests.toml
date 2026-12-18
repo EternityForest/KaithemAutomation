@@ -12,6 +12,24 @@
 
 run_all = ["playwright", "pytest", "coverage-html", "playwright-clean"]
 
+# Extra fragments deep-merged under this file (globs relative to
+# this file, sorted; this file wins on scalar conflicts). The
+# Makefile-ported build/run actions live in tests.d/ so the root
+# file stays focused on fixtures and test groups.
+include = ["tests.d/makefile.toml"]
+
+# Global environment: each value is a shell command evaluated with
+# bash -c at load (cwd = repo root, earlier entries visible to
+# later ones); its stdout is put in os.environ for every command
+# the runner spawns. Ports of the Makefile's exported variables.
+# (KAITHEM_UID/GROUP/USER, IMAGE_PREFIX=localhost:5000/ and the
+# uv link mode are engine defaults in engine._base_env and only
+# fill gaps, so shell exports still win for those.)
+[env]
+ROOT_DIR = "pwd"
+DOCKER_BUILD_DIR = "echo $ROOT_DIR/docker-build"
+KAITHEM_VERSION = "python3 -c 'import tomllib; print(tomllib.load(open(\"pyproject.toml\", \"rb\"))[\"project\"][\"version\"])'"
+
 # ---------------------------------------------------------------- fixtures
 
 [fixtures.devcontainer]
@@ -41,8 +59,18 @@ teardown = "docker compose -f docker/docker-compose.yaml stop kaithem"
 [fixtures.bt]
 # Virtual Bluetooth controllers (sudo). run= is setup, teardown= is the
 # matching undo; ready_wait= checks the setup script's runtime marker.
+# detect= asks the Bluetooth CLI: the fake fixture is up only while
+# bluetoothctl lists both controller addresses recorded by setup in
+# env.json (a stale env.json after an external kill is not enough).
 depends = []
 run = { cmd = "bash scripts/virtual-bluetooth-teardown.sh; bash scripts/virtual-bluetooth-setup.sh", sudo = "root" }
+detect = """
+bt_env_json="${KAITHEM_BT_RUNTIME_DIR:-/tmp/kaithem-bt}/env.json"
+host_address="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["host_address"])' "$bt_env_json" 2>/dev/null)" || exit 1
+target_address="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["target_address"])' "$bt_env_json" 2>/dev/null)" || exit 1
+controllers="$(bluetoothctl list 2>/dev/null)" || exit 1
+grep -qi "$host_address" <<<"$controllers" && grep -qi "$target_address" <<<"$controllers"
+"""
 ready_wait = "test -f ${KAITHEM_BT_RUNTIME_DIR:-/tmp/kaithem-bt}/env.json"
 teardown = { cmd = "bash scripts/virtual-bluetooth-teardown.sh", sudo = "root" }
 
@@ -108,10 +136,10 @@ teardown = "docker compose -f docker/docker-compose.yaml exec -T kaithem sh -c '
 [testgroups.playwright]
 runner = "docker compose -f docker/docker-compose.yaml run --rm --remove-orphans --env KAITHEM_REPORTLOG_FILE --env KAITHEM_TEST_SESSIONID playwright npx playwright"
 pattern = "playwright/test-*.spec.ts"
-run_one = "%r test %f --reporter=./playwright/status-reporter.ts --workers 1"
+run_one = "%r test %f --reporter=./playwright/status-reporter.ts,line --workers 1"
 # ${PLAYWRIGHT_RUN_ONLY} is expanded by bash (Makefile exported it, or
 # set it in your shell before `make dev-run-all-tests`).
-run_many = "%r test ${PLAYWRIGHT_RUN_ONLY} --reporter=./playwright/status-reporter.ts,html --workers 1 --max-failures 5"
+run_many = "%r test ${PLAYWRIGHT_RUN_ONLY} --reporter=./playwright/status-reporter.ts,html,line --workers 1 --max-failures 5"
 reportlog_file = "/dev/shm/kaithem-reports/playwright-%sessionid.jsonl"
 cleanup = "rm -f /dev/shm/kaithem-reports/playwright-%sessionid.jsonl"
 depends = ["appserver", "bt"]
@@ -141,8 +169,8 @@ exclusive = true
 [testgroups.playwright-clean]
 runner = "docker compose -f docker/docker-compose.yaml run --rm --remove-orphans --env KAITHEM_REPORTLOG_FILE --env KAITHEM_TEST_SESSIONID playwright npx playwright"
 pattern = "playwright/test-*.spec.ts"
-run_one = "%r test %f --reporter=./playwright/status-reporter.ts --workers 1"
-run_many = "%r test --reporter=./playwright/status-reporter.ts,html --workers 1 --max-failures 3"
+run_one = "%r test %f --reporter=./playwright/status-reporter.ts,line --workers 1"
+run_many = "%r test --reporter=./playwright/status-reporter.ts,html,line --workers 1 --max-failures 3"
 reportlog_file = "/dev/shm/kaithem-reports/playwright-clean-%sessionid.jsonl"
 cleanup = "rm -f /dev/shm/kaithem-reports/playwright-clean-%sessionid.jsonl"
 depends = "appserver-clean"
@@ -153,8 +181,8 @@ parallel = false
 [testgroups.playwright-prod]
 runner = "docker compose -f docker/docker-compose.yaml run --rm --remove-orphans --env KAITHEM_REPORTLOG_FILE --env KAITHEM_TEST_SESSIONID playwright npx playwright"
 pattern = "playwright/test-*.spec.ts"
-run_one = "%r test %f --reporter=./playwright/status-reporter.ts --workers 1"
-run_many = "%r test --reporter=./playwright/status-reporter.ts,html --workers 1 --max-failures 1"
+run_one = "%r test %f --reporter=./playwright/status-reporter.ts,line --workers 1"
+run_many = "%r test --reporter=./playwright/status-reporter.ts,html,line --workers 1 --max-failures 1"
 reportlog_file = "/dev/shm/kaithem-reports/playwright-prod-%sessionid.jsonl"
 cleanup = "rm -f /dev/shm/kaithem-reports/playwright-prod-%sessionid.jsonl"
 depends = "appserver-prod"
@@ -164,7 +192,7 @@ parallel = false
 
 [testgroups.playwright-bluetooth]
 runner = "docker compose -f docker/docker-compose.yaml run --rm --remove-orphans --env KAITHEM_REPORTLOG_FILE --env KAITHEM_TEST_SESSIONID playwright npx playwright"
-run_one = "%r test playwright/test-bluetooth-console.spec.ts --reporter=./playwright/status-reporter.ts --workers 1"
+run_one = "%r test playwright/test-bluetooth-console.spec.ts --reporter=./playwright/status-reporter.ts,line --workers 1"
 reportlog_file = "/dev/shm/kaithem-reports/playwright-bluetooth-%sessionid.jsonl"
 cleanup = "rm -f /dev/shm/kaithem-reports/playwright-bluetooth-%sessionid.jsonl"
 depends = ["appserver-host", "bt"]

@@ -24,6 +24,7 @@ import json
 import os
 import pty
 import pwd
+import re
 import signal
 import struct
 import termios
@@ -52,6 +53,7 @@ DETECT_INTERVAL = 0.5
 STOP_GRACE = 5.0
 MAX_LOG_LINES = 10000
 SUDO_MAX_ATTEMPTS = 3
+SAMPLE_INTERVAL = 0.5  # live process-tree metrics cadence (seconds)
 
 
 class SudoPasswordProvider(Protocol):
@@ -63,24 +65,37 @@ class SudoPasswordProvider(Protocol):
 
 
 class Status(StrEnum):
-    IDLE = "idle"
-    PENDING = "pending"  # queued: waiting on fixtures / earlier groups
-    BLOCKED = "blocked"  # was queued, but a dependency failed
+    """One lifecycle vocabulary for every node in the tree.
+
+    UNKNOWN   could be running; we cannot (or do not) detect it
+    STOPPED   definitively known to be stopped, and not requested
+    STARTING  coming up: waiting on detect= or ready_wait=
+    STOPPING  stop requested; signal sent, process not yet gone
+    PENDING   queued up, will run next
+    WAITING   waiting on something else (fixtures / an earlier group)
+    RUNNING   actively executing right now
+    PASSED    finished successfully
+    FAILED    this failed, or a dependency failed so it never ran
+    SKIPPED   finished without running (all tests skipped)
+    """
+
+    UNKNOWN = "unknown"
+    STOPPED = "stopped"
+    STARTING = "starting"
+    STOPPING = "stopping"
+    PENDING = "pending"
+    WAITING = "waiting"
     RUNNING = "running"
     PASSED = "passed"
     FAILED = "failed"
-    STOPPED = "stopped"
     SKIPPED = "skipped"
 
 
-class DetectedState(StrEnum):
-    """Reality according to a fixture's detect= probe (not our child)."""
-
-    UNKNOWN = "unknown"  # never probed
-    RUNNING = "running"  # detect passes right now
-    STOPPED = "stopped"  # detect fails right now
-    FAILED_TO_STOP = "failed to stop"  # teardown ran, detect still passes
-    FAILED = "failed"  # start ran, detect still fails / proc died
+# States owned by an in-flight operation; a background scan must not
+# clobber them.
+TRANSIENT_STATUSES = frozenset(
+    {Status.STARTING, Status.STOPPING, Status.PENDING, Status.WAITING}
+)
 
 
 @dataclass
@@ -90,13 +105,14 @@ class NodeState:
     node_id: str  # "dashboard", "fixture:<name>", "test:<group>:<file>",
     #               "group:<name>", "action:<path>", "session:<n>"
     label: str
-    status: Status = Status.IDLE
-    pending_reason: str | None = None  # why PENDING/BLOCKED, if queued
-    detected: DetectedState = DetectedState.UNKNOWN
+    status: Status = Status.STOPPED
+    pending_reason: str | None = None  # why queued/waiting/failed
     last_ran: float | None = None
     last_passed: float | None = None
     last_exit: float | None = None  # for action sessions: when it ended
     last_disk_write: int | None = None  # bytes written by last process tree
+    last_net_total: int | None = None  # bytes sent+recv by last process tree
+    last_net_external: int | None = None  # ...excluding loopback
     failures: list[str] = field(default_factory=list)  # failing tests
     duration: float | None = None
     exit_code: int | None = None
@@ -111,6 +127,12 @@ class ActionSession:
     action_id: str  # "action:<category>/<name>"
     label: str
     proc: asyncio.subprocess.Process | None = None
+    # Pipe/composite runner task and its live step processes
+    # (preconditions run several at once). PTY sessions use
+    # master_fd instead and leave both empty.
+    task: asyncio.Task[None] | None = None
+    procs: set[asyncio.subprocess.Process] = field(default_factory=set)
+    cancel_code: int = -signal.SIGTERM  # exit code when cancelled
     master_fd: int | None = None
     started_at: float = 0.0  # monotonic
     started_wall: float = 0.0
@@ -128,6 +150,8 @@ class ActionSession:
 
     @property
     def running(self) -> bool:
+        if self.task is not None:
+            return not self.task.done()
         if self.proc is not None:
             return self.proc.returncode is None
         return self.master_fd is not None and self.ended_at is None
@@ -154,7 +178,119 @@ class ProcStats:
     cpu_seconds: float = 0.0  # utime+stime summed over the tree
     rss_bytes: int = 0
     write_bytes: int = 0  # /proc/<pid>/io write_bytes (actual disk)
+    net_total: int = 0  # bytes sent+received over TCP (ss -tinp)
+    net_external: int = 0  # ...of which not loopback (LAN/WAN)
     processes: int = 0
+
+
+@dataclass
+class SocketStat:
+    """One TCP socket from ``ss -tinp``, attributed to a pid."""
+
+    pid: int
+    local: str  # "host:port" as ss prints it
+    peer: str
+    bytes_sent: int = 0
+    bytes_received: int = 0
+    external: bool = False  # neither endpoint is loopback
+
+
+_SS_PID = re.compile(r"pid=(\d+)")
+_SS_SENT = re.compile(r"bytes_sent:(\d+)")
+_SS_RECV = re.compile(r"bytes_received:(\d+)")
+
+
+def _addr_host(addr: str) -> str:
+    """Host part of an ``ss`` address ("1.2.3.4:80", "[::1]:80")."""
+    if addr.startswith("["):
+        end = addr.find("]")
+        return addr[1:end] if end > 0 else addr
+    host, _sep, _port = addr.rpartition(":")
+    return host or addr
+
+
+def _is_loopback(addr: str) -> bool:
+    host = _addr_host(addr)
+    if host in ("::1", "localhost", "ip6-localhost"):
+        return True
+    return host.startswith("127.")
+
+
+def parse_ss(text: str) -> list[SocketStat]:
+    """Parse ``ss -tinp`` output into per-socket byte counters.
+
+    Each connection line is followed by a tab-indented info line
+    carrying ``bytes_sent:``/``bytes_received:``.  Sockets with no
+    owning pid (kernel, other users without root) are skipped.
+    """
+    stats: list[SocketStat] = []
+    current: SocketStat | None = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if raw[:1].isspace():
+            if current is None:
+                continue
+            sent = _SS_SENT.search(line)
+            recv = _SS_RECV.search(line)
+            if sent:
+                current.bytes_sent = int(sent.group(1))
+            if recv:
+                current.bytes_received = int(recv.group(1))
+            continue
+        fields = line.split()
+        if len(fields) < 5:
+            continue
+        pid_match = _SS_PID.search(line)
+        if pid_match is None:
+            current = None  # header or unowned socket
+            continue
+        local, peer = fields[3], fields[4]
+        current = SocketStat(
+            pid=int(pid_match.group(1)),
+            local=local,
+            peer=peer,
+            external=not _is_loopback(local) and not _is_loopback(peer),
+        )
+        stats.append(current)
+    return stats
+
+
+async def sample_sockets() -> list[SocketStat]:
+    """Run ``ss -tinp`` once; empty list if ss is unavailable."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ss",
+            "-tinp",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+    except (FileNotFoundError, OSError):
+        return []
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+    except TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return []
+    return parse_ss(out.decode(errors="replace"))
+
+
+@dataclass
+class _Metrics:
+    """Accumulated per-node process-tree totals between samples."""
+
+    disk: int = 0
+    net_total: int = 0
+    net_external: int = 0
+    cpu: float = 0.0
+    rss: int = 0
+    procs: int = 0
+    disk_seen: dict[int, int] = field(default_factory=dict)
+    net_seen: dict[tuple[int, str, str], tuple[int, int]] = field(
+        default_factory=dict
+    )
 
 
 def _read_proc_pids() -> dict[int, int]:
@@ -182,9 +318,8 @@ def _read_proc_pids() -> dict[int, int]:
     return parents
 
 
-def descendant_pids(root_pid: int) -> set[int]:
-    """Root pid plus all transitive children."""
-    parents = _read_proc_pids()
+def _descendants_from(parents: dict[int, int], root_pid: int) -> set[int]:
+    """Root pid plus all transitive children, from a /proc snapshot."""
     children: dict[int, list[int]] = {}
     for pid, ppid in parents.items():
         children.setdefault(ppid, []).append(pid)
@@ -197,6 +332,11 @@ def descendant_pids(root_pid: int) -> set[int]:
         seen.add(pid)
         stack.extend(children.get(pid, []))
     return seen
+
+
+def descendant_pids(root_pid: int) -> set[int]:
+    """Root pid plus all transitive children."""
+    return _descendants_from(_read_proc_pids(), root_pid)
 
 
 def pid_stats(pid: int) -> ProcStats:
@@ -319,8 +459,17 @@ class Engine:
         self.nodes: dict[str, NodeState] = {}
         self._lock = asyncio.Lock()
         self._child: asyncio.subprocess.Process | None = None
+        # node_id owning _child (fixture/group/test running a
+        # foreground command); distinguishes a fixture's inline
+        # run=/teardown= from a test run for stop/force-stop.
+        self._child_owner: str | None = None
         self._bg: dict[str, asyncio.subprocess.Process] = {}
+        self._bg_watchers: dict[str, asyncio.Task[None]] = {}
         self._bg_fresh: set[str] = set()
+        # Node ids with a stop request in flight: their owner
+        # loop settles them STOPPED (not FAILED) when the process
+        # actually exits.
+        self._stop_requested: set[str] = set()
         self._sudo_password: str | None = None
         self._stopped = False
         self.sessions: dict[str, ActionSession] = {}
@@ -330,8 +479,11 @@ class Engine:
         self._pty_waiters: dict[str, asyncio.Task[int]] = {}
         self._run_counter = 0
         self._current_sessionid = ""
-        # node_id -> (root pid to watch, write_bytes at start)
-        self._stat_baselines: dict[str, tuple[int, int]] = {}
+        # node_id -> root pid whose whole tree we sample for stats.
+        self._stat_roots: dict[str, int] = {}
+        # node_id -> accumulated totals between sampler ticks.
+        self._metrics: dict[str, _Metrics] = {}
+        self._sampler_task: asyncio.Task[None] | None = None
         self._build_nodes()
 
     # -- node/state bookkeeping ----------------------------------------
@@ -340,7 +492,9 @@ class Engine:
         self.nodes["dashboard"] = NodeState("dashboard", "Dashboard")
         for name in self.config.fixtures:
             self.nodes[f"fixture:{name}"] = NodeState(
-                f"fixture:{name}", f"fixture:{name}"
+                f"fixture:{name}",
+                f"fixture:{name}",
+                status=Status.UNKNOWN,
             )
         for group_name, group in self.config.groups.items():
             gid = f"group:{group_name}"
@@ -366,44 +520,170 @@ class Engine:
             self.listener(kind, node_id, line)
 
     def _begin(self, node: NodeState) -> float:
+        """Mark a node as actively executing; bank its prior metrics."""
+        self._bank_metrics(node.node_id)
+        self._metrics.pop(node.node_id, None)
+        self._stat_roots.pop(node.node_id, None)
         node.status = Status.RUNNING
         node.pending_reason = None
         node.exit_code = None
+        return time.monotonic()
+
+    def _begin_fixture(self, node: NodeState, reason: str) -> float:
+        """A fixture is coming up: not running yet, and not queued."""
+        self._bank_metrics(node.node_id)
+        self._metrics.pop(node.node_id, None)
+        self._stat_roots.pop(node.node_id, None)
+        # A fresh bring-up clears any stop request from a prior one.
+        self._stop_requested.discard(node.node_id)
+        node.status = Status.STARTING
+        node.pending_reason = reason
+        node.exit_code = None
+        self._emit("state", node.node_id, f"[starting: {reason}]")
         return time.monotonic()
 
     def _note_process(self, node_id: str, pid: int | None) -> None:
         """Remember a node's process root for live/last-run stats."""
         if pid is None:
             return
-        baseline = pid_stats(pid).write_bytes
-        self._stat_baselines[node_id] = (pid, baseline)
+        self._stat_roots[node_id] = pid
+        metrics = self._metrics.get(node_id)
+        if metrics is None:
+            metrics = _Metrics()
+            self._metrics[node_id] = metrics
+        # Baseline the root only: children start near zero and are
+        # counted in full the first time the sampler sees them.
+        metrics.disk_seen[pid] = pid_stats(pid).write_bytes
+        self._ensure_sampler()
 
-    def _record_disk_write(self, node: NodeState) -> None:
-        entry = self._stat_baselines.pop(node.node_id, None)
-        if entry is None:
+    def _bank_metrics(self, node_id: str) -> None:
+        """Fold accumulated metrics into the node's last-run totals."""
+        metrics = self._metrics.pop(node_id, None)
+        node = self.nodes.get(node_id)
+        if metrics is None or node is None:
             return
-        pid, baseline = entry
-        current = stats_for_root(pid).write_bytes
-        node.last_disk_write = max(0, current - baseline)
+        node.last_disk_write = metrics.disk
+        node.last_net_total = metrics.net_total
+        node.last_net_external = metrics.net_external
+
+    def _accumulated(self, node_id: str) -> ProcStats | None:
+        """Accumulated live totals, once the sampler has seen the tree."""
+        metrics = self._metrics.get(node_id)
+        if metrics is None or metrics.procs == 0:
+            return None
+        return ProcStats(
+            cpu_seconds=metrics.cpu,
+            rss_bytes=metrics.rss,
+            write_bytes=metrics.disk,
+            net_total=metrics.net_total,
+            net_external=metrics.net_external,
+            processes=metrics.procs,
+        )
+
+    def _ensure_sampler(self) -> None:
+        if self._sampler_task is None or self._sampler_task.done():
+            self._sampler_task = asyncio.create_task(self._sample_loop())
+
+    async def _sample_loop(self) -> None:
+        """Accumulate disk/net totals for every tracked process tree."""
+        while True:
+            await asyncio.sleep(SAMPLE_INTERVAL)
+            roots = dict(self._stat_roots)
+            if not roots:
+                continue
+            try:
+                parents = _read_proc_pids()
+                # /proc metrics first: ``ss`` can take seconds (or
+                # hit its timeout), and CPU/RAM/disk must not wait
+                # on it — only the net counters do.
+                proc_pids: dict[str, set[int]] = {}
+                for node_id, root_pid in roots.items():
+                    proc_pids[node_id] = self._sample_proc(
+                        node_id, root_pid, parents
+                    )
+                sockets = await sample_sockets()
+                for node_id, pids in proc_pids.items():
+                    if pids:
+                        self._sample_net(node_id, pids, sockets)
+            except Exception:
+                # A bad tick must never stop live metrics.
+                continue
+
+    def _sample_node(
+        self,
+        node_id: str,
+        root_pid: int,
+        parents: dict[int, int],
+        sockets: list[SocketStat],
+    ) -> None:
+        """Add one tick's deltas for a node's process tree."""
+        pids = self._sample_proc(node_id, root_pid, parents)
+        if pids:
+            self._sample_net(node_id, pids, sockets)
+
+    def _sample_proc(
+        self,
+        node_id: str,
+        root_pid: int,
+        parents: dict[int, int],
+    ) -> set[int]:
+        """Update CPU/RAM/disk totals for a node's tree.
+
+        Returns the tree's pids (empty if the node is untracked or
+        its root is gone), for the caller's net pass.
+        """
+        metrics = self._metrics.get(node_id)
+        if metrics is None:
+            return set()
+        pids = _descendants_from(parents, root_pid)
+        if not pids:
+            return set()
+        disk_live: dict[int, int] = {}
+        cpu = 0.0
+        rss = 0
+        for pid in pids:
+            one = pid_stats(pid)
+            disk_live[pid] = one.write_bytes
+            cpu += one.cpu_seconds
+            rss += one.rss_bytes
+        for pid, current in disk_live.items():
+            # A pid we have never seen starts near zero: count it all.
+            metrics.disk += max(0, current - metrics.disk_seen.get(pid, 0))
+        metrics.disk_seen = disk_live
+        metrics.cpu = cpu
+        metrics.rss = rss
+        metrics.procs = len(pids)
+        return pids
+
+    def _sample_net(
+        self,
+        node_id: str,
+        pids: set[int],
+        sockets: list[SocketStat],
+    ) -> None:
+        """Fold one ``ss`` snapshot into a node's net totals."""
+        metrics = self._metrics.get(node_id)
+        if metrics is None:
+            return
+        net_live: dict[tuple[int, str, str], tuple[int, int]] = {}
+        for sock in sockets:
+            if sock.pid not in pids:
+                continue
+            key = (sock.pid, sock.local, sock.peer)
+            net_live[key] = (sock.bytes_sent, sock.bytes_received)
+            sent, recv = sock.bytes_sent, sock.bytes_received
+            previous = metrics.net_seen.get(key)
+            if previous is not None:
+                sent -= previous[0]
+                recv -= previous[1]
+            delta = max(0, sent) + max(0, recv)
+            metrics.net_total += delta
+            if sock.external:
+                metrics.net_external += delta
+        metrics.net_seen = net_live
 
     def node_stats(self, node_id: str) -> ProcStats | None:
         """Live stats for whatever processes are bound to a node."""
-        if node_id.startswith("fixture:"):
-            name = node_id.split(":", 1)[1]
-            proc = self._bg.get(name)
-            if proc is not None:
-                return stats_for_root(proc.pid)
-            return None
-        if node_id.startswith("session:"):
-            session = self.sessions.get(node_id)
-            if session is None:
-                return None
-            if session.master_fd is not None:
-                pid = self._pty_procs.get(node_id)
-                return stats_for_root(pid) if pid else None
-            if session.proc is not None:
-                return stats_for_root(session.proc.pid)
-            return None
         if node_id.startswith("action:"):
             live = [
                 s
@@ -419,17 +699,58 @@ class Engine:
                     combined.cpu_seconds += one.cpu_seconds
                     combined.rss_bytes += one.rss_bytes
                     combined.write_bytes += one.write_bytes
+                    combined.net_total += one.net_total
+                    combined.net_external += one.net_external
                     combined.processes += one.processes
             return combined
-        if node_id.startswith(("group:", "test:")):
-            entry = self._stat_baselines.get(node_id)
-            if entry is not None:
-                return stats_for_root(entry[0])
-            # While running, the foreground child belongs to the
-            # currently-running node; attribute it to the group.
-            if self._child is not None and node_id.startswith("group:"):
-                return stats_for_root(self._child.pid)
+        accumulated = self._accumulated(node_id)
+        if accumulated is not None:
+            return accumulated
+        if node_id.startswith("fixture:"):
+            name = node_id.split(":", 1)[1]
+            proc = self._bg.get(name)
+            if proc is not None:
+                return stats_for_root(proc.pid)
+            # No owned background proc: an inline run=/teardown=
+            # may still be the foreground child (fallback below).
+        if node_id.startswith("session:"):
+            session = self.sessions.get(node_id)
+            if session is None:
+                return None
+            if session.master_fd is not None:
+                pid = self._pty_procs.get(node_id)
+                return stats_for_root(pid) if pid else None
+            if session.proc is not None:
+                return stats_for_root(session.proc.pid)
             return None
+        # Direct /proc fallback for the foreground child, used
+        # when the sampler has not ticked for this node yet (or
+        # the process is tracked under a sibling node). The
+        # child is attributed to its owner only, plus — for a
+        # whole-group run — to the group's test files that the
+        # report watcher has marked RUNNING. Previously any
+        # child was attributed to the group (even a fixture's),
+        # and test files in run_many runs got no stats at all.
+        child = self._child
+        owner = self._child_owner
+        if child is None or child.returncode is not None or owner is None:
+            return None
+        if owner == node_id:
+            return stats_for_root(child.pid)
+        if node_id.startswith("group:"):
+            group = node_id.split(":", 1)[1]
+            if owner.startswith(f"test:{group}:"):
+                return self._accumulated(owner) or stats_for_root(child.pid)
+        if node_id.startswith("test:"):
+            parts = node_id.split(":", 2)
+            node = self.nodes.get(node_id)
+            if (
+                len(parts) == 3
+                and owner == f"group:{parts[1]}"
+                and node is not None
+                and node.status is Status.RUNNING
+            ):
+                return self._accumulated(owner) or stats_for_root(child.pid)
         return None
 
     def _mark_pending(self, node: NodeState, reason: str) -> None:
@@ -437,14 +758,102 @@ class Engine:
         node.pending_reason = reason
         self._emit("state", node.node_id, f"[pending: {reason}]")
 
-    def _mark_blocked(self, node: NodeState, reason: str) -> None:
-        node.status = Status.BLOCKED
+    def _mark_waiting(self, node: NodeState, reason: str) -> None:
+        node.status = Status.WAITING
         node.pending_reason = reason
-        self._emit("state", node.node_id, f"[blocked: {reason}]")
+        self._emit("state", node.node_id, f"[waiting: {reason}]")
 
-    def _clear_pending(self, node: NodeState) -> None:
-        if node.status in (Status.PENDING, Status.BLOCKED):
-            node.status = Status.IDLE
+    def _mark_failed(self, node: NodeState, reason: str) -> None:
+        node.status = Status.FAILED
+        node.pending_reason = reason
+        self._emit("state", node.node_id, f"[failed: {reason}]")
+
+    def _mark_stopping(self, node: NodeState, reason: str) -> None:
+        """Stop signal sent; the owning loop settles us on exit."""
+        node.status = Status.STOPPING
+        node.pending_reason = reason
+        self._emit("state", node.node_id, f"[stopping: {reason}]")
+
+    def direct_pid(self, node_id: str) -> int | None:
+        """Pid of the direct subprocess owned for this node.
+
+        Fixtures: the background= process, or the foreground
+        child when this fixture's inline run=/teardown= is the
+        command executing. Sessions: any live step process (or
+        the PTY pid). Groups/tests: the foreground child while
+        owned. Returns None when we own no live process for the
+        node (e.g. a detect-only fixture started externally, or
+        the gap between fixture steps) -- then there is nothing
+        to signal by pid, and no force-stop is offered. For
+        composite sessions this is one representative pid; the
+        stop paths signal every live step (see _signal_node).
+        """
+        if node_id.startswith("session:"):
+            session = self.sessions.get(node_id)
+            if session is None or session.ended_at is not None:
+                return None
+            if session.master_fd is not None:
+                return self._pty_procs.get(node_id)
+            for proc in session.procs:
+                if proc.returncode is None:
+                    return proc.pid
+            if session.proc is not None and session.proc.returncode is None:
+                return session.proc.pid
+            return None
+        if node_id.startswith("fixture:"):
+            name = node_id.split(":", 1)[1]
+            proc = self._bg.get(name)
+            if proc is not None and proc.returncode is None:
+                return proc.pid
+        if (
+            self._child is not None
+            and self._child_owner == node_id
+            and self._child.returncode is None
+        ):
+            return self._child.pid
+        return None
+
+    def has_direct_proc(self, node_id: str) -> bool:
+        """True if a live direct subprocess exists for this node.
+
+        Composite sessions count their runner task too: between
+        steps no process may be live for an instant, but the
+        session is still stoppable (and force-stoppable).
+        """
+        if node_id.startswith("session:"):
+            session = self.sessions.get(node_id)
+            if session is None or session.ended_at is not None:
+                return False
+            if session.task is not None and not session.task.done():
+                return True
+        pid = self.direct_pid(node_id)
+        if pid is None:
+            return False
+        if node_id.startswith("session:"):
+            session = self.sessions.get(node_id)
+            if session is not None and session.master_fd is not None:
+                # PTY pid: no Process object to poll; probe it.
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return False
+                except PermissionError:
+                    return True
+        return True
+
+    @staticmethod
+    def _signal_group(pid: int, sig: signal.Signals) -> bool:
+        """Signal a process group by root pid. False if gone."""
+        try:
+            os.killpg(os.getpgid(pid), sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            return False
+        return True
+
+    def _clear_queued(self, node: NodeState) -> None:
+        """Drop a queue marker that no longer applies."""
+        if node.status in (Status.PENDING, Status.WAITING):
+            node.status = Status.STOPPED
         node.pending_reason = None
 
     def _intended_nodes(
@@ -475,47 +884,100 @@ class Engine:
             if node.status is not Status.RUNNING:
                 self._mark_pending(node, f"needed by {', '.join(group_names)}")
         for node in self._intended_nodes(group_names, selected_files):
-            self._mark_pending(node, "waiting for fixtures")
+            self._mark_waiting(node, "waiting for fixtures")
 
-    def _mark_run_blocked(
+    def _promote_group(
+        self,
+        group_name: str,
+        selected_files: dict[str, list[str]],
+    ) -> None:
+        """This group is next: its queued nodes become pending."""
+        for node in self._intended_nodes([group_name], selected_files):
+            if node.status is Status.WAITING:
+                self._mark_pending(node, "queued to run")
+
+    def _mark_run_failed(
         self,
         group_names: list[str],
         selected_files: dict[str, list[str]],
         reason: str,
     ) -> None:
         for node in self._intended_nodes(group_names, selected_files):
-            self._mark_blocked(node, reason)
+            if node.status in (Status.PENDING, Status.WAITING):
+                self._mark_failed(node, reason)
 
-    def _mark_groups_blocked(
-        self,
-        group_names: list[str],
-        selected_files: dict[str, list[str]],
-        reason: str,
-    ) -> None:
-        self._mark_run_blocked(group_names, selected_files, reason)
-
-    def _clear_leftover_pending(
+    def _mark_groups_stopped(
         self,
         group_names: list[str],
         selected_files: dict[str, list[str]],
     ) -> None:
         for node in self._intended_nodes(group_names, selected_files):
-            if node.status is Status.PENDING:
-                self._clear_pending(node)
+            self._clear_queued(node)
 
-    def _finish(self, node: NodeState, started: float, exit_code: int) -> None:
-        self._record_disk_write(node)
+    def _mark_groups_failed(
+        self,
+        group_names: list[str],
+        selected_files: dict[str, list[str]],
+        reason: str,
+    ) -> None:
+        self._mark_run_failed(group_names, selected_files, reason)
+
+    def _clear_leftover_queued(
+        self,
+        group_names: list[str],
+        selected_files: dict[str, list[str]],
+    ) -> None:
+        for node in self._intended_nodes(group_names, selected_files):
+            self._clear_queued(node)
+
+    def _finish(
+        self,
+        node: NodeState,
+        started: float,
+        exit_code: int,
+        status: Status | None = None,
+    ) -> None:
+        self._bank_metrics(node.node_id)
+        self._stat_roots.pop(node.node_id, None)
         node.duration = time.monotonic() - started
         node.last_ran = time.time()
         node.exit_code = exit_code
         node.pending_reason = None
-        if self._stopped:
-            node.status = Status.STOPPED
-        elif exit_code == 0:
-            node.status = Status.PASSED
+        if status is None:
+            if self._stopped:
+                status = Status.STOPPED
+            elif exit_code == 0:
+                status = Status.PASSED
+            else:
+                status = Status.FAILED
+        node.status = status
+        if status in (Status.PASSED, Status.RUNNING):
             node.last_passed = node.last_ran
-        else:
-            node.status = Status.FAILED
+
+    def _finish_fixture(
+        self,
+        node: NodeState,
+        started: float,
+        exit_code: int,
+        status: Status,
+        stamp: bool = True,
+    ) -> None:
+        """Settle a fixture into a resting state (it has no pass/fail).
+
+        ``stamp=False`` keeps the previous last-ran time: a teardown
+        is not the fixture running.
+        """
+        self._bank_metrics(node.node_id)
+        self._stat_roots.pop(node.node_id, None)
+        node.duration = time.monotonic() - started
+        node.exit_code = exit_code
+        node.pending_reason = None
+        node.status = status
+        if stamp:
+            node.last_ran = time.time()
+            if status is Status.RUNNING:
+                node.last_passed = node.last_ran
+        self._emit("state", node.node_id, f"[{status}]")
 
     @property
     def busy(self) -> bool:
@@ -597,14 +1059,22 @@ class Engine:
         return password
 
     async def _spawn(
-        self, command: str, node_id: str, env: dict[str, str] | None, sudo: bool
+        self,
+        command: str,
+        node_id: str,
+        env: dict[str, str] | None,
+        sudo: bool,
+        announce: bool = True,
     ) -> asyncio.subprocess.Process:
         merged = self._base_env()
         if env:
             merged.update(env)
-        self._emit(
-            "line", node_id, f"$ {command}" + ("  [sudo]" if sudo else "")
-        )
+        if announce:
+            self._emit(
+                "line",
+                node_id,
+                f"$ {command}" + ("  [sudo]" if sudo else ""),
+            )
         argv: list[str]
         password: str | None = None
         if sudo:
@@ -615,7 +1085,7 @@ class Engine:
             # pipes/redirects in the TOML string work. The password
             # is written to the child's stdin pipe only, never
             # through argv and never logged.
-            if self._sudo_password is None:
+            if announce and self._sudo_password is None:
                 self._emit(
                     "line",
                     node_id,
@@ -654,9 +1124,16 @@ class Engine:
         return proc
 
     async def _drain(
-        self, proc: asyncio.subprocess.Process, node_id: str
+        self,
+        proc: asyncio.subprocess.Process,
+        node_id: str,
+        sink: Callable[[str], None] | None = None,
     ) -> None:
-        """Stream child output into the node log, chunk by chunk.
+        """Stream child output line by line (chunked reads).
+
+        Lines go to the node log via ``_emit``, or to ``sink``
+        when capturing (precondition output is withheld unless
+        that precondition fails).
 
         Deliberately NOT readline(): asyncio caps lines at 64KiB
         (LimitOverrunError kills this task mid-run and the child then
@@ -665,6 +1142,13 @@ class Engine:
         line-length limit; we split on newlines ourselves and flush
         any partial tail at EOF.
         """
+
+        def send(line: str) -> None:
+            if sink is not None:
+                sink(line)
+            else:
+                self._emit("line", node_id, line)
+
         assert proc.stdout is not None
         buffer = ""
         while True:
@@ -674,9 +1158,9 @@ class Engine:
             buffer += chunk.decode(errors="replace")
             while "\n" in buffer:
                 line, buffer = buffer.split("\n", 1)
-                self._emit("line", node_id, line.rstrip("\r"))
+                send(line.rstrip("\r"))
         if buffer:
-            self._emit("line", node_id, buffer.rstrip("\r"))
+            send(buffer.rstrip("\r"))
 
     async def _wait_for_exit(
         self, proc: asyncio.subprocess.Process, timeout: float
@@ -698,13 +1182,16 @@ class Engine:
         sudo: bool,
         timeout: float,
         attempts: int = 1,
+        track: bool = True,
     ) -> int:
         """Run one foreground command, streaming output. Returns exit."""
         last_code = 1
         for attempt in range(attempts):
             proc = await self._spawn(command, node_id, env, sudo)
             self._child = proc
-            self._note_process(node_id, proc.pid)
+            self._child_owner = node_id
+            if track:
+                self._note_process(node_id, proc.pid)
             try:
                 drain = asyncio.create_task(self._drain(proc, node_id))
                 # NOTE: proc.wait() also waits for pipe EOF in
@@ -738,7 +1225,13 @@ class Engine:
             finally:
                 if self._child is proc:
                     self._child = None
-            if last_code == 0 or not sudo or self._stopped:
+                    self._child_owner = None
+            if (
+                last_code == 0
+                or not sudo
+                or self._stopped
+                or node_id in self._stop_requested
+            ):
                 return last_code
             # sudo auth failure (1 with "[sudo] incorrect password"
             # is not visible to us; bash/sudo exit 1): offer retry.
@@ -748,11 +1241,16 @@ class Engine:
                 await self._get_sudo_password()
         return last_code
 
-    async def _kill_group(self, proc: asyncio.subprocess.Process) -> None:
+    async def _kill_group(
+        self,
+        proc: asyncio.subprocess.Process,
+        immediate: bool = False,
+    ) -> None:
         if proc.returncode is not None:
             return
+        first = signal.SIGKILL if immediate else signal.SIGTERM
         try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            os.killpg(os.getpgid(proc.pid), first)
         except (ProcessLookupError, PermissionError):
             return
         if await self._wait_for_exit(proc, STOP_GRACE) is not None:
@@ -766,12 +1264,122 @@ class Engine:
         """Stop the currently running foreground command, if any."""
         self._stopped = True
         for node in self.nodes.values():
-            if node.status is Status.PENDING:
+            if node.status in (Status.PENDING, Status.WAITING):
                 node.status = Status.STOPPED
                 node.pending_reason = None
         proc = self._child
         if proc is not None:
+            owner = self._child_owner
+            if owner is not None and owner in self.nodes:
+                self._stop_requested.add(owner)
+                self._mark_stopping(
+                    self.nodes[owner], "stop requested (SIGTERM sent)"
+                )
             await self._kill_group(proc)
+
+    # -- lock-free stop / force-stop by direct pid ----------------------
+    # A fixture bring-up holds _lock for its whole duration, so
+    # stop_fixture()/teardown (which take _lock) can never rescue
+    # a hung STARTING fixture. These paths never take _lock: they
+    # mark the node STOPPING, signal the direct process group,
+    # and let the owning loop -- which observes the exit -- settle
+    # the node STOPPED. Only nodes with a direct subprocess can
+    # be signalled this way; detect-only fixtures have nothing to
+    # kill by pid and must go through their teardown= instead.
+
+    async def request_stop_fixture(self, name: str) -> bool:
+        """SIGTERM a fixture's direct process without the lock."""
+        if name not in self.config.fixtures:
+            raise RunError(f"unknown fixture: {name}")
+        return await self._signal_node(
+            f"fixture:{name}", signal.SIGTERM, force=False
+        )
+
+    async def force_stop_fixture(self, name: str) -> bool:
+        """SIGKILL a fixture's direct process without the lock."""
+        if name not in self.config.fixtures:
+            raise RunError(f"unknown fixture: {name}")
+        return await self._signal_node(
+            f"fixture:{name}", signal.SIGKILL, force=True
+        )
+
+    async def force_stop_node(self, node_id: str) -> bool:
+        """SIGKILL the direct process owned by any node."""
+        return await self._signal_node(node_id, signal.SIGKILL, force=True)
+
+    async def _signal_node(
+        self, node_id: str, sig: signal.Signals, force: bool
+    ) -> bool:
+        node = self.nodes.get(node_id)
+        if node is None:
+            return False
+        if node_id.startswith("session:"):
+            return self._signal_session(node, node_id, sig, force)
+        pid = self.direct_pid(node_id)
+        if pid is None:
+            return False
+        self._stop_requested.add(node_id)
+        if not node_id.startswith("session:"):
+            # Stopping a fixture/test run aborts the wider run
+            # (groups settle STOPPED, not FAILED); sessions stop
+            # independently and never set the global flag.
+            self._stopped = True
+        verb = "force stop requested" if force else "stop requested"
+        self._mark_stopping(node, f"{verb} ({sig.name} sent)")
+        self._emit("line", node_id, f"[{verb}: {sig.name} to pid {pid}]")
+        return self._signal_group(pid, sig)
+
+    def _signal_session(
+        self,
+        node: NodeState,
+        node_id: str,
+        sig: signal.Signals,
+        force: bool,
+    ) -> bool:
+        """Signal every live step of a session (composite-aware).
+
+        Force-stop additionally cancels the runner task so no
+        further steps start; the runner settles the session
+        with ``session.cancel_code``. PTY sessions have no
+        runner task: killing the PTY pid ends them via their
+        waiter as before.
+        """
+        session = self.sessions.get(node_id)
+        if session is None or session.ended_at is not None:
+            return False
+        pids: list[int] = []
+        if session.master_fd is not None:
+            pty_pid = self._pty_procs.get(node_id)
+            if pty_pid is not None:
+                pids.append(pty_pid)
+        for proc in list(session.procs):
+            if proc.returncode is None:
+                pids.append(proc.pid)
+        if (
+            session.proc is not None
+            and session.proc.returncode is None
+            and session.proc.pid not in pids
+        ):
+            pids.append(session.proc.pid)
+        task_alive = session.task is not None and not session.task.done()
+        if not pids and not task_alive:
+            return False
+        self._stop_requested.add(node_id)
+        if force:
+            session.cancel_code = -int(sig)
+        verb = "force stop requested" if force else "stop requested"
+        self._mark_stopping(node, f"{verb} ({sig.name} sent)")
+        sent = False
+        for pid in pids:
+            sent = self._signal_group(pid, sig) or sent
+        self._emit(
+            "line",
+            node_id,
+            f"[{verb}: {sig.name} to {len(pids)} process group(s)]",
+        )
+        if force and task_alive and session.task is not None:
+            session.task.cancel()
+        return sent or task_alive
 
     # -- fixture lifecycle --------------------------------------------------
 
@@ -805,45 +1413,85 @@ class Engine:
             return False
         return code == 0
 
-    def _set_detected(self, name: str, state: DetectedState) -> None:
-        node = self.nodes[f"fixture:{name}"]
-        if node.detected != state:
-            node.detected = state
-            self._emit("state", node.node_id, f"[detected: {state}]")
-
     def _is_background(self, name: str) -> bool:
         return "background" in self.config.fixtures[name]
 
-    async def _probe_detect(self, name: str) -> DetectedState:
+    async def _probe_detect(self, name: str) -> Status:
         """Run detect= once; RUNNING if it passes else STOPPED.
 
-        Inline fixtures have no detect= by design: their state is
-        UNKNOWN (they are done once run= completes; teardown= is
-        only zombie cleanup). A sudo detect is run without a
-        password prompt (probes must never block on a modal); it
-        is treated as non-sudo text.
+        Any fixture kind may carry detect= (inline run= fixtures
+        included; the probe then says whether what run= left
+        behind — or an externally started instance — is up).
+        A sudo detect is run without a password prompt (probes
+        must never block on a modal); it is treated as non-sudo
+        text.
+
+        Without detect= there is nothing to probe until we have
+        brought the fixture up ourselves: an inline fixture we
+        started and have not torn down (``_bg_fresh``) is
+        considered started (RUNNING) — from the moment its
+        bring-up completes and any ready_wait= gate is awaited.
+        Before that it is UNKNOWN, never STOPPED: we cannot
+        know it is down, only that we did not start it.
         """
-        if not self._is_background(name):
-            return DetectedState.UNKNOWN
-        if await self._detect_passes(name):
-            return DetectedState.RUNNING
-        return DetectedState.STOPPED
+        fixture = self.config.fixtures[name]
+        if "detect" in fixture or self._is_background(name):
+            if await self._detect_passes(name):
+                return Status.RUNNING
+            return Status.STOPPED
+        if name in self._bg_fresh:
+            return Status.RUNNING
+        return Status.UNKNOWN
 
     async def scan_fixtures(
         self, names: list[str] | None = None
-    ) -> dict[str, DetectedState]:
+    ) -> dict[str, Status]:
         """Probe every fixture (or the given ones) with detect=.
 
         This is the boot/live truth source: it reflects whatever is
         actually answering, including servers started outside us.
         Does not take the run lock, so the TUI can refresh freely.
+        A node owned by an in-flight operation (starting, queued)
+        is left alone: the probe would only contradict it.
         """
         wanted = names or list(self.config.fixtures)
-        results: dict[str, DetectedState] = {}
+        results: dict[str, Status] = {}
         for name in wanted:
-            state = await self._probe_detect(name)
-            self._set_detected(name, state)
-            results[name] = state
+            node = self.nodes[f"fixture:{name}"]
+            # A dead owned process is gone even if nobody settled
+            # it yet; drop the stale handle so direct_pid()/stats
+            # stop reporting a corpse.
+            stale = self._bg.get(name)
+            if stale is not None and stale.returncode is not None:
+                self._bg.pop(name, None)
+                self._bg_fresh.discard(name)
+            if node.status in TRANSIENT_STATUSES:
+                # Owned by an in-flight operation: leave it alone
+                # while that operation holds the lock or a live
+                # direct process exists. With neither (the owner
+                # died without settling -- e.g. a spawn failure),
+                # the node is stranded: settle it from detect=
+                # instead of leaving it STARTING/STOPPING forever.
+                if self.busy or self.direct_pid(node.node_id) is not None:
+                    results[name] = node.status
+                    continue
+                probed = await self._probe_detect(name)
+                self._stop_requested.discard(node.node_id)
+                self._finish_fixture(
+                    node,
+                    time.monotonic() - (node.duration or 0.0),
+                    node.exit_code or 0,
+                    probed,
+                    stamp=False,
+                )
+                results[name] = node.status
+                continue
+            probed = await self._probe_detect(name)
+            if node.status is not probed:
+                node.status = probed
+                node.pending_reason = None
+                self._emit("state", node.node_id, f"[{probed}]")
+            results[name] = node.status
         return results
 
     async def _fixture_teardown_locked(self, name: str) -> bool:
@@ -853,13 +1501,20 @@ class Engine:
         node_id = node.node_id
         ok = True
         teardown = fixture.get("teardown")
+        # Teardown is a stop in progress, not a run: STOPPING (with
+        # the teardown= command or bg process as the direct proc
+        # a force-stop can target) until we settle below.
+        if teardown is not None or name in self._bg:
+            self._mark_stopping(node, "teardown running")
         if teardown is not None:
+            self._emit("line", node_id, "[stopping]")
             code = await self._run_command(
                 _cmd_text(teardown),
                 node_id,
                 self._fixture_env(name),
                 command_sudo(teardown),
                 float(fixture.get("timeout", DEFAULT_TIMEOUT)),
+                track=False,
             )
             ok = code == 0
         proc = self._bg.pop(name, None)
@@ -867,18 +1522,25 @@ class Engine:
             await self._kill_group(proc)
             await proc.wait()
         self._bg_fresh.discard(name)
-        if self._is_background(name):
-            # Verify with detect=: "failed to stop" if it answers.
-            state = await self._probe_detect(name)
-            if state is DetectedState.RUNNING:
-                self._set_detected(name, DetectedState.FAILED_TO_STOP)
+        if self._is_background(name) or "detect" in fixture:
+            # Verify with detect=: still answering means it did not stop.
+            if await self._probe_detect(name) is Status.RUNNING:
+                self._emit("line", node_id, "[still answering after teardown]")
                 ok = False
+                self._finish_fixture(
+                    node, started, 0 if ok else 1, Status.FAILED, stamp=False
+                )
             else:
-                self._set_detected(name, DetectedState.STOPPED)
+                self._finish_fixture(
+                    node, started, 0 if ok else 1, Status.STOPPED, stamp=False
+                )
         else:
-            # Inline fixture: transient setup, nothing to verify.
-            self._set_detected(name, DetectedState.UNKNOWN)
-        self._finish(node, started, 0 if ok else 1)
+            # Inline fixture without detect=: nothing to verify
+            # against; teardown is only zombie cleanup.
+            self._finish_fixture(
+                node, started, 0 if ok else 1, Status.UNKNOWN, stamp=False
+            )
+        self._stop_requested.discard(node_id)
         return ok
 
     async def _poll_ready(
@@ -935,20 +1597,22 @@ class Engine:
         ready_task: asyncio.Task[bool] | None = None
         # Probe first: detect= is the truth, not our child table.
         detected = await self._probe_detect(name)
-        self._set_detected(name, detected)
-        if reuse_running and detected is DetectedState.RUNNING:
-            self._clear_pending(node)
+        if reuse_running and detected is Status.RUNNING:
+            # Keep sampling: it is already up and we may own its tree.
+            node.status = Status.RUNNING
+            node.pending_reason = None
+            self._emit("state", node_id, f"[{Status.RUNNING}]")
             self._emit("line", node_id, "[fixture already running; reusing]")
             self._bg_fresh.add(name)
             return
-        if detected is DetectedState.RUNNING:
+        if detected is Status.RUNNING:
             self._emit(
                 "line",
                 node_id,
                 "[fixture already up; tearing down for a fresh start]",
             )
             await self._fixture_teardown_locked(name)
-        started = self._begin(node)
+        started = self._begin_fixture(node, "bringing up")
         work_task = asyncio.create_task(
             self._bring_up_fixture(name, fixture, node, started)
         )
@@ -975,11 +1639,24 @@ class Engine:
         except Exception:
             if ready_task is not None:
                 ready_task.cancel()
+            # Settle a stranded node: a bring-up that raised
+            # without finishing (spawn failure, sudo refusal)
+            # must not leave the fixture STARTING forever --
+            # scans skip transient nodes that look owned.
+            if node.status in TRANSIENT_STATUSES:
+                stopped = node_id in self._stop_requested or self._stopped
+                self._finish_fixture(
+                    node,
+                    started,
+                    1,
+                    Status.STOPPED if stopped else Status.FAILED,
+                )
+                self._stop_requested.discard(node_id)
             raise
         if ready_task is not None:
             ready = await ready_task
             if not ready:
-                self._set_detected(name, DetectedState.FAILED)
+                self._finish_fixture(node, started, 1, Status.FAILED)
                 limit = float(
                     fixture.get("detect_timeout", DEFAULT_DETECT_TIMEOUT)
                 )
@@ -994,7 +1671,8 @@ class Engine:
     ) -> None:
         """Bring one fixture up: inline run= XOR background=.
 
-        Inline fixtures run to completion and are then done.
+        Inline fixtures run to completion and are then considered
+        started (RUNNING, or as detect= probes if they carry one).
         Background fixtures spawn a long-lived process whose output
         streams straight into the fixture node log (no redirection
         through intermediate files); we then wait for detect=.
@@ -1012,12 +1690,26 @@ class Engine:
                 float(fixture.get("timeout", DEFAULT_TIMEOUT)),
                 attempts=SUDO_MAX_ATTEMPTS if command_sudo(run) else 1,
             )
-            self._finish(node, started, code)
             if code != 0:
-                self._set_detected(name, DetectedState.FAILED)
+                # A requested stop is not a failure: settle
+                # STOPPED and abort the wider run as stopped.
+                if node_id in self._stop_requested or self._stopped:
+                    self._finish_fixture(node, started, code, Status.STOPPED)
+                    self._stop_requested.discard(node_id)
+                    raise RunError(f"fixture {name} stopped")
+                self._finish_fixture(node, started, code, Status.FAILED)
                 raise RunError(f"fixture {name} run= failed ({code})")
-            # One-shot fixture: probe so the UI shows reality.
-            self._set_detected(name, await self._probe_detect(name))
+            # One-shot fixture: it has run to completion (the
+            # caller's ready_wait= gate is awaited from here on).
+            # With detect=, the probe says whether what run= left
+            # behind is answering. Without one, the fixture is
+            # considered started now; a ready_wait= timeout in
+            # the caller still settles it FAILED.
+            if "detect" in fixture:
+                settled = await self._probe_detect(name)
+            else:
+                settled = Status.RUNNING
+            self._finish_fixture(node, started, code, settled)
             self._bg_fresh.add(name)
             return
         background = fixture.get("background")
@@ -1031,6 +1723,11 @@ class Engine:
             self._bg[name] = proc
             self._note_process(node_id, proc.pid)
             asyncio.create_task(self._drain(proc, node_id))
+            # Watch for death after we become ready (see
+            # _watch_bg_proc); while STARTING this loop settles.
+            self._bg_watchers[name] = asyncio.create_task(
+                self._watch_bg_proc(name, proc)
+            )
             detect_timeout = float(
                 fixture.get("detect_timeout", DEFAULT_DETECT_TIMEOUT)
             )
@@ -1039,8 +1736,17 @@ class Engine:
             while time.monotonic() < deadline:
                 if proc.returncode is not None:
                     code = await proc.wait()
-                    self._finish(node, started, code or 1)
-                    self._set_detected(name, DetectedState.FAILED)
+                    if self._bg.get(name) is proc:
+                        self._bg.pop(name, None)
+                    if node_id in self._stop_requested or self._stopped:
+                        self._finish_fixture(
+                            node, started, code, Status.STOPPED
+                        )
+                        self._stop_requested.discard(node_id)
+                        raise RunError(f"fixture {name} stopped")
+                    self._finish_fixture(
+                        node, started, code or 1, Status.FAILED
+                    )
                     raise RunError(
                         f"fixture {name} exited early ({code}); "
                         "see fixture log above"
@@ -1051,17 +1757,85 @@ class Engine:
                 await asyncio.sleep(DETECT_INTERVAL)
             if not ready:
                 await self._kill_group(proc)
-                self._finish(node, started, 1)
-                self._set_detected(name, DetectedState.FAILED)
+                if self._bg.get(name) is proc:
+                    self._bg.pop(name, None)
+                self._finish_fixture(node, started, 1, Status.FAILED)
                 raise RunError(
                     f"fixture {name} did not become ready within "
                     f"{detect_timeout:.0f}s"
                 )
-            self._set_detected(name, DetectedState.RUNNING)
+            # Up and answering: keep its tree tracked for live metrics.
+            node.status = Status.RUNNING
+            node.pending_reason = None
+            node.exit_code = 0
+            node.duration = time.monotonic() - started
+            node.last_ran = time.time()
+            node.last_passed = node.last_ran
+            self._emit("state", node_id, f"[{Status.RUNNING}]")
         else:
-            self._set_detected(name, await self._probe_detect(name))
-        self._finish(node, started, 0)
+            self._finish_fixture(
+                node, started, 0, await self._probe_detect(name)
+            )
         self._bg_fresh.add(name)
+
+    async def _watch_bg_proc(
+        self, name: str, proc: asyncio.subprocess.Process
+    ) -> None:
+        """Settle a ready background fixture whose process dies.
+
+        The bring-up loop owns the node while STARTING (it polls
+        ``returncode`` and settles FAILED/STOPPED itself), and
+        teardown owns it while STOPPING. But once ready, nothing
+        else watches the process: an external kill (or a crash
+        moments after detect= passed) would leave the node
+        RUNNING forever. This watcher closes that gap for
+        processes we spawned; detect-only fixtures are covered
+        by periodic scans instead.
+        """
+        node_id = f"fixture:{name}"
+        try:
+            code = await proc.wait()
+            if self._bg.get(name) is not proc:
+                return  # torn down or replaced; that path settles
+            node = self.nodes[node_id]
+            if node.status is Status.STOPPING and not self.busy:
+                # Stop/force-stop requested while idle (no owner
+                # loop holds the lock): settle here. While busy,
+                # the bring-up/teardown loop owns the settle.
+                self._bg.pop(name, None)
+                self._bg_fresh.discard(name)
+                self._emit("line", node_id, "[stop requested; exited]")
+                self._finish_fixture(
+                    node,
+                    time.monotonic() - (node.duration or 0.0),
+                    code,
+                    Status.STOPPED,
+                    stamp=False,
+                )
+                self._stop_requested.discard(node_id)
+                return
+            if node.status is not Status.RUNNING:
+                return  # STARTING/STOPPING: the owner loop settles
+            self._bg.pop(name, None)
+            self._bg_fresh.discard(name)
+            stopped = node_id in self._stop_requested or self._stopped
+            reason = (
+                "stop requested; process exited"
+                if stopped
+                else f"process exited ({code})"
+            )
+            self._emit("line", node_id, f"[{reason}]")
+            self._finish_fixture(
+                node,
+                time.monotonic() - (node.duration or 0.0),
+                code,
+                Status.STOPPED if stopped else Status.FAILED,
+                stamp=False,
+            )
+            self._stop_requested.discard(node_id)
+        finally:
+            if self._bg_watchers.get(name) is asyncio.current_task():
+                self._bg_watchers.pop(name, None)
 
     # -- public operations (serialized by the lock) -----------------------
 
@@ -1108,10 +1882,13 @@ class Engine:
                         )
                 except RunError:
                     node = self.nodes[f"fixture:{name}"]
-                    if node.status is Status.PENDING:
-                        node.status = Status.FAILED
-                        node.pending_reason = None
-                    raise
+                    if node.status in (Status.PENDING, Status.STARTING):
+                        self._mark_failed(node, "start failed")
+                    # A user-requested stop is not a start failure:
+                    # the node already settled STOPPED/UNKNOWN and
+                    # the TUI must not surface it as a worker error.
+                    if not self._stopped:
+                        raise
         finally:
             await self.scan_fixtures()
 
@@ -1288,7 +2065,7 @@ class Engine:
             node.last_ran = time.time()
             self._emit("state", node.node_id, "[report: failed]")
             return
-        node.status = Status.PENDING
+        node.status = Status.RUNNING
         node.pending_reason = tally.counts()
         node.last_ran = time.time()
         self._emit("state", node.node_id, f"[report: {tally.counts()}]")
@@ -1450,14 +2227,19 @@ class Engine:
                     watcher.cancel()
             await self._run_cleanup_locked(group_name, sessionid)
             # Files the reporter never mentioned (no reportlog_file,
-            # or the run died early) keep their pending/begin state;
+            # or the run died early) keep their queued/begin state;
             # clear leftovers so the tree never sticks on "pending".
             for fname in all_files:
                 node = self.nodes.get(f"test:{group_name}:{fname}")
-                if node is not None and node.status is Status.PENDING:
-                    self._clear_pending(node)
-            if group_node.status is Status.PENDING:
-                self._clear_pending(group_node)
+                if node is None:
+                    continue
+                if node.status in (Status.PENDING, Status.WAITING):
+                    self._clear_queued(node)
+                elif node.status is Status.RUNNING:
+                    # Never reported: inherit the group's verdict.
+                    node.status = group_node.status
+                    node.pending_reason = None
+            self._clear_queued(group_node)
         return ok
 
     async def _run_group_body(
@@ -1581,11 +2363,18 @@ class Engine:
                         name, reuse_running=reuse_fixtures
                     )
             except RunError as error:
+                if self._stopped:
+                    # The user stopped a fixture mid bring-up:
+                    # the run is stopped, not fixture-failed.
+                    self._emit("line", "dashboard", f"[stopped] {error}")
+                    self._mark_groups_stopped(group_names, selected_files)
+                    return False
                 reason = f"fixture failed: {error}"
-                self._emit("line", "dashboard", f"[blocked] {reason}")
-                self._mark_run_blocked(group_names, selected_files, reason)
+                self._emit("line", "dashboard", f"[failed] {reason}")
+                self._mark_run_failed(group_names, selected_files, reason)
                 return False
             for index, group_name in enumerate(group_names):
+                self._promote_group(group_name, selected_files)
                 subset = (files or {}).get(group_name)
                 try:
                     passed = await self._run_tests_locked(group_name, subset)
@@ -1593,8 +2382,7 @@ class Engine:
                     self._emit("line", "dashboard", f"[error] {error}")
                     gnode = self.nodes.get(f"group:{group_name}")
                     if gnode is not None:
-                        gnode.status = Status.FAILED
-                        gnode.pending_reason = None
+                        self._mark_failed(gnode, str(error))
                     passed = False
                 ok = ok and passed
                 after = self.config.groups[group_name].get("teardown_after", [])
@@ -1605,16 +2393,16 @@ class Engine:
                     # Remaining groups will never run: say so in place.
                     remaining = group_names[index + 1 :]
                     if remaining:
-                        why = (
-                            "stopped by user"
-                            if self._stopped
-                            else f"earlier group failed: {group_name}"
-                        )
-                        self._mark_groups_blocked(
-                            remaining, selected_files, why
-                        )
+                        if self._stopped:
+                            self._mark_groups_stopped(remaining, selected_files)
+                        else:
+                            self._mark_groups_failed(
+                                remaining,
+                                selected_files,
+                                f"earlier group failed: {group_name}",
+                            )
                     break
-            self._clear_leftover_pending(group_names, selected_files)
+            self._clear_leftover_queued(group_names, selected_files)
             return ok
 
     async def run_one_file(
@@ -1646,6 +2434,11 @@ class Engine:
         for session_id in list(self.sessions):
             await self.stop_session(session_id)
         self.clear_sudo_password()
+        if self._sampler_task is not None:
+            self._sampler_task.cancel()
+            self._sampler_task = None
+        self._metrics.clear()
+        self._stat_roots.clear()
 
     # -- actions (simultaneous, PTY-backed) --------------------------------
 
@@ -1681,6 +2474,190 @@ class Engine:
             def_node.status = Status.RUNNING
         return session
 
+    @staticmethod
+    def _action_env(action: ActionDef) -> dict[str, str]:
+        env = dict(action.get("env", {}))
+        env.setdefault("KAITHEM_UID", str(os.getuid()))
+        env.setdefault("KAITHEM_GROUP", str(os.getgid()))
+        env.setdefault("IMAGE_PREFIX", "localhost:5000/")
+        return env
+
+    def _action_depends_closure(self, root: ActionDef) -> list[str]:
+        """Fixture depends of an action and its whole ref subtree."""
+        names: list[str] = []
+        seen: set[int] = set()
+        stack = [root]
+        while stack:
+            action = stack.pop()
+            if id(action) in seen:
+                continue
+            seen.add(id(action))
+            for dep in action.get("depends", []):
+                if dep not in names:
+                    names.append(dep)
+            for key in ("includes", "preconditions"):
+                for ref in action.get(key, []):
+                    try:
+                        stack.append(self.config.resolve_action_ref(ref))
+                    except Exception:  # noqa: BLE001 - validated at load
+                        continue
+        return names
+
+    def _resolved_refs(
+        self, action: ActionDef, key: str, dedupe: bool
+    ) -> list[ActionDef]:
+        resolved: list[ActionDef] = []
+        seen: set[int] = set()
+        for ref in action.get(key, []):  # type: ignore[arg-type]
+            target = self.config.resolve_action_ref(ref)
+            if dedupe and id(target) in seen:
+                continue
+            seen.add(id(target))
+            resolved.append(target)
+        return resolved
+
+    async def _run_pipe_session(
+        self, session: ActionSession, action: ActionDef
+    ) -> None:
+        """Runner task for pipe/composite sessions; settles the session."""
+        try:
+            code = await self._run_action_composite(session, action, None)
+        except asyncio.CancelledError:
+            code = session.cancel_code
+        except Exception as error:  # noqa: BLE001 - settle, don't leak
+            self._emit("line", session.session_id, f"[error] {error}")
+            code = 1
+        finally:
+            # Steps clean up their own procs; sweep any stragglers
+            # (e.g. a sibling cancelled mid-gather) by pid group.
+            for proc in list(session.procs):
+                if proc.returncode is None:
+                    self._signal_group(proc.pid, signal.SIGKILL)
+            session.procs.clear()
+        self._finish_session(session, code)
+        session.task = None
+
+    async def _run_action_composite(
+        self,
+        session: ActionSession,
+        action: ActionDef,
+        sink_lines: list[str] | None,
+    ) -> int:
+        """Run one action: preconditions, includes, then own cmd.
+
+        ``sink_lines=None`` streams to the session log live (the
+        main action and its includes); a list captures every line
+        (the action is running as a precondition, whose output is
+        only merged in if it fails). Returns the first failing
+        exit code, or the cmd's exit code.
+        """
+
+        def send(line: str) -> None:
+            if sink_lines is not None:
+                sink_lines.append(line)
+            else:
+                self._emit("line", session.session_id, line)
+
+        preconditions = self._resolved_refs(
+            action, "preconditions", dedupe=True
+        )
+        if preconditions:
+            for target in preconditions:
+                label = Config.action_suffix(target)
+                send(f"[precondition {label}] started")
+
+            async def run_one(
+                target: ActionDef,
+            ) -> tuple[ActionDef, int, list[str]]:
+                captured: list[str] = []
+                code = await self._run_action_composite(
+                    session, target, captured
+                )
+                label = Config.action_suffix(target)
+                send(f"[precondition {label}] completed (exit {code})")
+                return target, code, captured
+
+            results = await asyncio.gather(
+                *(run_one(target) for target in preconditions)
+            )
+            failed = [r for r in results if r[1] != 0]
+            if failed:
+                for target, code, captured in failed:
+                    label = Config.action_suffix(target)
+                    send(f"[precondition {label}] output (exit {code}):")
+                    for line in captured:
+                        send(line)
+                return failed[0][1]
+        for target in self._resolved_refs(action, "includes", dedupe=False):
+            code = await self._run_action_composite(session, target, sink_lines)
+            if code != 0:
+                return code
+        return await self._run_session_step(session, action, sink_lines)
+
+    async def _run_session_step(
+        self,
+        session: ActionSession,
+        action: ActionDef,
+        capture_lines: list[str] | None,
+    ) -> int:
+        """Run one action's own cmd as a tracked pipe step.
+
+        Live steps stream into the session log; captured steps
+        (preconditions) collect lines and stay silent unless the
+        caller merges them in after a failure.
+        """
+        command = action.get("cmd")
+        if command is None:
+            return 0
+        text = command_text(command)
+        sudo = command_sudo(command)
+        proc: asyncio.subprocess.Process | None = None
+        drain: asyncio.Task[None] | None = None
+        try:
+            proc = await self._spawn(
+                text,
+                session.session_id,
+                self._action_env(action),
+                sudo,
+                announce=capture_lines is None,
+            )
+        except (RunError, OSError) as error:
+            line = f"[error] {error}"
+            if capture_lines is not None:
+                capture_lines.append(line)
+            else:
+                self._emit("line", session.session_id, line)
+            return 1
+        session.procs.add(proc)
+        session.proc = proc
+        self._note_process(session.session_id, proc.pid)
+        sink = capture_lines.append if capture_lines is not None else None
+        code: int | None = None
+        try:
+            drain = asyncio.create_task(
+                self._drain(proc, session.session_id, sink)
+            )
+            # Poll returncode instead of waiting for pipe EOF: a
+            # background grandchild holding stdout would otherwise
+            # mask this process's death indefinitely.
+            while proc.returncode is None:
+                await asyncio.sleep(0.05)
+            code = proc.returncode
+            try:
+                await asyncio.wait_for(drain, timeout=2.0)
+            except TimeoutError:
+                drain.cancel()
+        except asyncio.CancelledError:
+            if proc.returncode is None:
+                self._signal_group(proc.pid, signal.SIGKILL)
+            raise
+        finally:
+            if drain is not None and not drain.done():
+                drain.cancel()
+            session.procs.discard(proc)
+        assert code is not None
+        return code
+
     async def launch_action(
         self, action_id: str, *, ensure_fixtures: bool = True
     ) -> ActionSession:
@@ -1693,27 +2670,27 @@ class Engine:
         action = self.action_by_id(action_id)
         if action is None:
             raise RunError(f"unknown action: {action_id}")
-        if ensure_fixtures and action.get("depends"):
-            await self.ensure_fixtures(
-                list(action["depends"]), reuse_running=True
-            )
+        if ensure_fixtures:
+            names = self._action_depends_closure(action)
+            if names:
+                await self.ensure_fixtures(names, reuse_running=True)
         session = self._new_session(action)
         node_id = session.session_id
-        command = command_text(action["cmd"])  # type: ignore[arg-type]
-        sudo = command_sudo(action["cmd"])  # type: ignore[arg-type]
-        env = dict(action.get("env", {}))
-        env.setdefault("KAITHEM_UID", str(os.getuid()))
-        env.setdefault("KAITHEM_GROUP", str(os.getgid()))
-        env.setdefault("IMAGE_PREFIX", "localhost:5000/")
-        self._emit(
-            "line", node_id, f"$ {command}" + ("  [sudo]" if sudo else "")
-        )
         if session.interactive:
+            # Validation forbids includes/preconditions here, so a
+            # plain cmd in a real PTY is all that reaches this path.
+            command_obj = action["cmd"]
+            command = command_text(command_obj)
+            sudo = command_sudo(command_obj)
+            env = self._action_env(action)
+            self._emit(
+                "line", node_id, f"$ {command}" + ("  [sudo]" if sudo else "")
+            )
             await self._start_pty_session(session, command, env, sudo)
         else:
-            proc = await self._spawn(command, node_id, env, sudo)
-            session.proc = proc
-            asyncio.create_task(self._watch_pipe_session(session))
+            session.task = asyncio.create_task(
+                self._run_pipe_session(session, action)
+            )
         return session
 
     async def _start_pty_session(
@@ -1824,26 +2801,24 @@ class Engine:
     def _read_fd_once(fd: int) -> bytes:
         return os.read(fd, 65536)
 
-    async def _watch_pipe_session(self, session: ActionSession) -> None:
-        assert session.proc is not None
-        await self._drain(session.proc, session.session_id)
-        code = session.proc.returncode
-        if code is None:
-            code = await session.proc.wait()
-        self._finish_session(session, code)
-
     def _finish_session(self, session: ActionSession, code: int) -> None:
         if session.ended_at is not None:
             return
+        self._stop_requested.discard(session.session_id)
         session.ended_at = time.monotonic()
         session.exit_code = code
+        metrics = self._metrics.pop(session.session_id, None)
+        self._stat_roots.pop(session.session_id, None)
         for store in (
             self.nodes.get(session.session_id),
             self.nodes.get(session.action_id),
         ):
             if store is None:
                 continue
-            self._record_disk_write(store)
+            if metrics is not None:
+                store.last_disk_write = metrics.disk
+                store.last_net_total = metrics.net_total
+                store.last_net_external = metrics.net_external
             store.duration = session.elapsed()
             store.exit_code = code
             store.last_ran = session.started_wall
@@ -1898,6 +2873,10 @@ class Engine:
         session = self.sessions.get(session_id)
         if session is None or session.ended_at is not None:
             return False
+        node = self.nodes.get(session_id)
+        if node is not None:
+            self._stop_requested.add(session_id)
+            self._mark_stopping(node, "stop requested (SIGTERM sent)")
         if session.master_fd is not None:
             pid = self._pty_procs.get(session_id)
             if pid is not None:
@@ -1930,6 +2909,30 @@ class Engine:
                 session.master_fd = None
             self._finish_session(session, code)
             return True
+        if session.task is not None:
+            # Composite/pipe runner: TERM every live step group,
+            # let the runner settle; escalate to KILL + task
+            # cancellation if a step ignores TERM.
+            for proc in list(session.procs):
+                if proc.returncode is None:
+                    self._signal_group(proc.pid, signal.SIGTERM)
+            task = session.task
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(task), timeout=STOP_GRACE + 2
+                )
+            except (TimeoutError, asyncio.CancelledError):
+                for proc in list(session.procs):
+                    if proc.returncode is None:
+                        self._signal_group(proc.pid, signal.SIGKILL)
+                task.cancel()
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
+                except (TimeoutError, asyncio.CancelledError):
+                    pass
+            if session.ended_at is None:
+                self._finish_session(session, session.cancel_code)
+            return True
         proc = session.proc
         if proc is not None:
             await self._kill_group(proc)
@@ -1955,7 +2958,8 @@ class Engine:
             reader.cancel()
         self._pty_waiters.pop(session_id, None)
         self._pty_procs.pop(session_id, None)
-        self._stat_baselines.pop(session_id, None)
+        self._metrics.pop(session_id, None)
+        self._stat_roots.pop(session_id, None)
         self.sessions.pop(session_id, None)
         self.nodes.pop(session_id, None)
         return True

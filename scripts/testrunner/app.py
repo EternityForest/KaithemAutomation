@@ -9,7 +9,7 @@ Layout:
 * Right rail — Inspector: status/last/next action, plus action
                buttons (Run selected / Run group / Run all / Stop /
                Teardown / Sudo password…) and a clickable pending
-               count (opens a list of pending/blocked nodes).
+               count (opens a list of pending/waiting/failed nodes).
 * Footer     — keybinds.
 
 Sudo: the password modal (``p``) captures it into RAM only; it is
@@ -45,25 +45,20 @@ from textual.widgets import (
 from textual.widgets._tree import TreeNode
 
 from .config import Config, command_text
-from .engine import DetectedState, Engine, NodeState, ProcStats, Status
+from .engine import Engine, NodeState, ProcStats, Status
 
+# One glyph per lifecycle state, used everywhere the tree is drawn.
 GLYPH = {
-    Status.IDLE: "○",
+    Status.UNKNOWN: "?",
+    Status.STOPPED: "○",
+    Status.STARTING: "~",
+    Status.STOPPING: "◌",
     Status.PENDING: "…",
-    Status.BLOCKED: "⛔",
+    Status.WAITING: "…",
     Status.RUNNING: "▶",
     Status.PASSED: "✓",
     Status.FAILED: "✗",
-    Status.STOPPED: "■",
     Status.SKIPPED: "»",
-}
-
-DETECT_GLYPH = {
-    DetectedState.UNKNOWN: "?",
-    DetectedState.RUNNING: "●",
-    DetectedState.STOPPED: "○",
-    DetectedState.FAILED_TO_STOP: "⚠",
-    DetectedState.FAILED: "✗",
 }
 
 
@@ -222,14 +217,20 @@ class ConfirmModal(ModalScreen[bool]):
 
 
 class PendingModal(ModalScreen[None]):
-    """List exactly which nodes are pending/blocked, and why."""
+    """List exactly which nodes are pending, waiting, or failed."""
 
     BINDINGS = [("escape", "cancel", "Close")]
 
-    def __init__(self, pending: list[str], blocked: list[str]) -> None:
+    def __init__(
+        self,
+        pending: list[str],
+        waiting: list[str],
+        failed: list[str],
+    ) -> None:
         super().__init__(classes="pending-modal-screen")
         self._pending = pending
-        self._blocked = blocked
+        self._waiting = waiting
+        self._failed = failed
 
     @override
     def compose(self) -> ComposeResult:
@@ -244,16 +245,15 @@ class PendingModal(ModalScreen[None]):
 
     def _body_text(self) -> str:
         sections: list[str] = []
-        if self._pending:
-            sections.append(
-                f"⏳ Pending ({len(self._pending)})\n"
-                + "\n".join(self._pending)
-            )
-        if self._blocked:
-            sections.append(
-                f"⛔ Blocked ({len(self._blocked)})\n"
-                + "\n".join(self._blocked)
-            )
+        for title, glyph, entries in (
+            ("Pending", GLYPH[Status.PENDING], self._pending),
+            ("Waiting", GLYPH[Status.WAITING], self._waiting),
+            ("Failed", GLYPH[Status.FAILED], self._failed),
+        ):
+            if entries:
+                sections.append(
+                    f"{glyph} {title} ({len(entries)})\n" + "\n".join(entries)
+                )
         return "\n\n".join(sections) or "Nothing pending."
 
     @on(Button.Pressed, "#pending-close")
@@ -352,6 +352,9 @@ class TestRunnerApp(App[None]):
         # node_id -> (monotonic stamp, stats); node_stats walks /proc,
         # so the inspector reuses a result for ~5s (see _cached_stats).
         self._stats_cache: dict[str, tuple[float, ProcStats | None]] = {}
+        # Periodic fixture rescan (every ~5s of ticks), one at a time.
+        self._tick_count = 0
+        self._periodic_scan_active = False
         # VT100 terminal state per interactive session (pyte).
         self._vt_screens: dict[str, pyte.Screen] = {}
         self._vt_streams: dict[str, pyte.ByteStream] = {}
@@ -648,18 +651,17 @@ class TestRunnerApp(App[None]):
         node = self.engine.nodes.get(node_id)
         if node is None:
             return node_id
-        if node.status is Status.PENDING:
-            return (
-                f"… {node.label}  [pending: {node.pending_reason or 'waiting'}]"
-            )
-        if node.status is Status.BLOCKED:
-            return (
-                f"⛔ {node.label}  [blocked"
-                f": {node.pending_reason or 'dependency failed'}]"
-            )
-        if node_id.startswith("fixture:"):
-            glyph = DETECT_GLYPH.get(node.detected, "?")
-            return f"{glyph} {node.label}  [detected: {node.detected}]"
+        glyph = GLYPH[node.status]
+        # Queued/coming-up/failed nodes carry the reason they are so.
+        if node.status in (
+            Status.PENDING,
+            Status.WAITING,
+            Status.STARTING,
+            Status.STOPPING,
+            Status.FAILED,
+        ):
+            reason = node.pending_reason or node.status
+            return f"{glyph} {node.label}  [{node.status}: {reason}]"
         if node_id.startswith("session:"):
             session = self.engine.sessions.get(node_id)
             if session is not None:
@@ -669,14 +671,14 @@ class TestRunnerApp(App[None]):
                     if session.ended_at is None
                     else f"{node.status} {elapsed:.0f}s"
                 )
-                return f"{GLYPH[node.status]} {node.label}  [{state}]"
+                return f"{glyph} {node.label}  [{state}]"
         if node_id.startswith("action:"):
             return (
                 f"▸ {node.label}"
-                if node.status == Status.IDLE
-                else f"{GLYPH[node.status]} {node.label}  [{node.status}]"
+                if node.status is Status.STOPPED
+                else f"{glyph} {node.label}  [{node.status}]"
             )
-        return f"{GLYPH[node.status]} {node.label}  [{node.status}]"
+        return f"{glyph} {node.label}  [{node.status}]"
 
     def _build_tree(self) -> None:
         """Scan config once and build the tree (boot/filter only).
@@ -1031,20 +1033,35 @@ class TestRunnerApp(App[None]):
     def _tick(self) -> None:
         if not self.is_running:
             return
+        # Every ~5s (10 ticks) re-probe fixtures so externally
+        # started/killed servers are noticed without pressing d.
+        # One scan at a time; transient nodes are left to their
+        # owner loop inside scan_fixtures.
+        self._tick_count += 1
+        if self._tick_count % 10 == 0 and not self._periodic_scan_active:
+            self.run_worker(
+                self._periodic_scan(),
+                name="periodic-scan",
+                exclusive=False,
+                thread=False,
+            )
         try:
             if self._panes_dirty:
                 self._panes_dirty = False
                 self._update_tree_labels()
             self._render_vt_dirty()
             self._refresh_inspector()
-            pending, blocked = self._pending_nodes()
+            pending, waiting, failed = self._queued_nodes()
             button = self.query_one("#btn-pending", Button)
-            if pending or blocked:
+            if pending or waiting or failed:
                 bits: list[str] = []
-                if pending:
-                    bits.append(f"⏳ {len(pending)} pending")
-                if blocked:
-                    bits.append(f"⛔ {len(blocked)} blocked")
+                for status, nodes in (
+                    (Status.PENDING, pending),
+                    (Status.WAITING, waiting),
+                    (Status.FAILED, failed),
+                ):
+                    if nodes:
+                        bits.append(f"{GLYPH[status]} {len(nodes)} {status}")
                 button.label = "  ".join(bits)
                 button.set_class(True, "visible")
             else:
@@ -1063,16 +1080,21 @@ class TestRunnerApp(App[None]):
 
     # -- pending actions --------------------------------------------------
 
-    def _pending_nodes(
+    def _queued_nodes(
         self,
-    ) -> tuple[list[NodeState], list[NodeState]]:
-        pending = [
-            n for n in self.engine.nodes.values() if n.status is Status.PENDING
-        ]
-        blocked = [
-            n for n in self.engine.nodes.values() if n.status is Status.BLOCKED
-        ]
-        return pending, blocked
+    ) -> tuple[list[NodeState], list[NodeState], list[NodeState]]:
+        """Nodes that are queued, waiting, or failed-with-a-reason."""
+        pending: list[NodeState] = []
+        waiting: list[NodeState] = []
+        failed: list[NodeState] = []
+        for node in self.engine.nodes.values():
+            if node.status is Status.PENDING:
+                pending.append(node)
+            elif node.status is Status.WAITING:
+                waiting.append(node)
+            elif node.status is Status.FAILED and node.pending_reason:
+                failed.append(node)
+        return pending, waiting, failed
 
     @staticmethod
     def _pending_line(node: NodeState, fallback: str) -> str:
@@ -1082,11 +1104,12 @@ class TestRunnerApp(App[None]):
         return f"• {node.label} — {reason}"
 
     def action_show_pending(self) -> None:
-        pending, blocked = self._pending_nodes()
+        pending, waiting, failed = self._queued_nodes()
         self.push_screen(
             PendingModal(
-                [self._pending_line(n, "waiting") for n in pending],
-                [self._pending_line(n, "dependency failed") for n in blocked],
+                [self._pending_line(n, "queued") for n in pending],
+                [self._pending_line(n, "waiting") for n in waiting],
+                [self._pending_line(n, "dependency failed") for n in failed],
             )
         )
 
@@ -1159,6 +1182,15 @@ class TestRunnerApp(App[None]):
                 buttons.append(
                     ("dyn-stop-run", "■ Stop test run  (s)", "error")
                 )
+            elif node is not None and node.status is Status.STOPPING:
+                if self.engine.has_direct_proc(selected):
+                    buttons.append(
+                        (
+                            "dyn-force-stop",
+                            f"⛔ Force-stop {short} (kill -9)",
+                            "error",
+                        )
+                    )
             elif not any_run:
                 buttons.append(
                     ("dyn-primary", f"▶ Run test {short}  (r)", "success")
@@ -1172,16 +1204,40 @@ class TestRunnerApp(App[None]):
                         "error",
                     )
                 )
+            elif node is not None and node.status is Status.STOPPING:
+                if self.engine.has_direct_proc(selected):
+                    buttons.append(
+                        (
+                            "dyn-force-stop",
+                            f"⛔ Force-stop group {short} (kill -9)",
+                            "error",
+                        )
+                    )
             elif not any_run:
                 buttons.append(
                     ("dyn-primary", f"▶ Run group {short}  (r)", "success")
                 )
                 buttons.append(("dyn-run-all", "▶▶ Run all tests  (R)", ""))
         elif selected.startswith("fixture:"):
-            running = (
-                self.engine.nodes[selected].detected is DetectedState.RUNNING
-            )
-            if running:
+            status = self.engine.nodes[selected].status
+            # Stop/force-stop by pid exist only for a direct
+            # subprocess we own; a detect-only fixture has
+            # nothing to signal (its teardown= is the way).
+            direct = self.engine.has_direct_proc(selected)
+            if status is Status.STOPPING:
+                buttons = []
+                if direct:
+                    buttons.append(
+                        (
+                            "dyn-fixture-force-stop",
+                            f"⛔ Force-stop fixture {short} (kill -9)",
+                            "error",
+                        )
+                    )
+                buttons.append(
+                    ("dyn-scan", "◎ Re-scan fixture (detect)  (d)", ""),
+                )
+            elif status is Status.RUNNING:
                 buttons = [
                     ("dyn-fixture-stop", f"■ Stop fixture {short}", "error"),
                     (
@@ -1191,6 +1247,29 @@ class TestRunnerApp(App[None]):
                     ),
                     ("dyn-scan", "◎ Re-scan fixture (detect)  (d)", ""),
                 ]
+            elif status is Status.STARTING:
+                # Owned by an in-flight bring-up holding the lock:
+                # the lock-taking stop cannot rescue a hung start,
+                # so offer direct-pid stop / force-stop instead.
+                buttons = []
+                if direct:
+                    buttons.append(
+                        (
+                            "dyn-fixture-stop-request",
+                            f"■ Stop fixture {short}",
+                            "error",
+                        )
+                    )
+                    buttons.append(
+                        (
+                            "dyn-fixture-force-stop",
+                            f"⛔ Force-stop fixture {short} (kill -9)",
+                            "error",
+                        )
+                    )
+                buttons.append(
+                    ("dyn-scan", "◎ Re-scan fixture (detect)  (d)", ""),
+                )
             else:
                 buttons = [
                     (
@@ -1227,6 +1306,14 @@ class TestRunnerApp(App[None]):
                         "error",
                     ),
                 ]
+                if self.engine.has_direct_proc(selected):
+                    buttons.append(
+                        (
+                            "dyn-force-stop",
+                            f"⛔ Force-stop session {short} (kill -9)",
+                            "error",
+                        )
+                    )
             elif session is not None:
                 buttons = [
                     (
@@ -1304,6 +1391,12 @@ class TestRunnerApp(App[None]):
             self.action_fixture_start()
         elif name == "dyn-fixture-stop":
             self.action_fixture_stop()
+        elif name == "dyn-fixture-stop-request":
+            self.action_fixture_request_stop()
+        elif name == "dyn-fixture-force-stop":
+            self.action_fixture_force_stop()
+        elif name == "dyn-force-stop":
+            self.action_force_stop()
         elif name == "dyn-teardown-all":
             self.action_teardown()
         elif name == "dyn-scan":
@@ -1369,21 +1462,116 @@ class TestRunnerApp(App[None]):
             thread=False,
         )
 
+    def action_fixture_request_stop(self) -> None:
+        """Lock-free SIGTERM for a fixture owned by a bring-up.
+
+        stop_fixture() would block on the run lock the bring-up
+        holds; this signals the direct process instead and the
+        bring-up loop settles the node STOPPED when it exits.
+        """
+        selected = self._selected
+        if not selected.startswith("fixture:"):
+            return
+        name = selected.split(":", 1)[1]
+
+        async def _request() -> None:
+            await self.engine.request_stop_fixture(name)
+            self._update_tree_labels()
+            self._refresh_inspector()
+
+        self.run_worker(
+            _request(),
+            name="fixture-request-stop",
+            exclusive=False,
+            thread=False,
+        )
+
+    def action_fixture_force_stop(self) -> None:
+        """Confirm, then SIGKILL a fixture's direct process."""
+        selected = self._selected
+        if not selected.startswith("fixture:"):
+            return
+        name = selected.split(":", 1)[1]
+
+        async def _confirm() -> None:
+            answer = await self.push_screen_wait(
+                ConfirmModal(
+                    f"Force-stop fixture {name} with kill -9? "
+                    "It cannot clean up; the process group is "
+                    "killed immediately."
+                )
+            )
+            if not answer:
+                return
+
+            async def _force() -> None:
+                await self.engine.force_stop_fixture(name)
+                self._update_tree_labels()
+                self._refresh_inspector()
+
+            self.run_worker(
+                _force(),
+                name="fixture-force-stop",
+                exclusive=False,
+                thread=False,
+            )
+
+        self.run_worker(
+            _confirm(),
+            name="confirm-fixture-force-stop",
+            exclusive=False,
+            thread=False,
+        )
+
+    def action_force_stop(self) -> None:
+        """Confirm, then SIGKILL the selected node's direct proc."""
+        selected = self._selected
+        if selected.startswith("fixture:"):
+            self.action_fixture_force_stop()
+            return
+        if not self.engine.has_direct_proc(selected):
+            return
+
+        async def _confirm() -> None:
+            answer = await self.push_screen_wait(
+                ConfirmModal(
+                    f"Force-stop {selected} with kill -9? "
+                    "The process group is killed immediately."
+                )
+            )
+            if not answer:
+                return
+
+            async def _force() -> None:
+                await self.engine.force_stop_node(selected)
+                self._update_tree_labels()
+                self._refresh_inspector()
+
+            self.run_worker(
+                _force(),
+                name="force-stop",
+                exclusive=False,
+                thread=False,
+            )
+
+        self.run_worker(
+            _confirm(),
+            name="confirm-force-stop",
+            exclusive=False,
+            thread=False,
+        )
+
     def _dashboard_summary(self) -> str:
         nodes = list(self.engine.nodes.values())
         counts: dict[Status, int] = {}
         for node in nodes:
             counts[node.status] = counts.get(node.status, 0) + 1
-        lines = [
-            "Dashboard",
-            "",
-            f"passed    {counts.get(Status.PASSED, 0)}",
-            f"failed    {counts.get(Status.FAILED, 0)}",
-            f"blocked   {counts.get(Status.BLOCKED, 0)}",
-            f"pending   {counts.get(Status.PENDING, 0)}",
-            f"running   {counts.get(Status.RUNNING, 0)}",
-            f"stopped   {counts.get(Status.STOPPED, 0)}",
-            f"idle      {counts.get(Status.IDLE, 0)}",
+        lines = ["Dashboard", ""]
+        lines += [
+            f"{GLYPH[status]} {status:<10}{counts.get(status, 0)}"
+            for status in Status
+        ]
+        lines += [
             "",
             "sudo password: "
             + (
@@ -1401,7 +1589,7 @@ class TestRunnerApp(App[None]):
         return "\n".join(lines)
 
     def _cached_stats(self, node_id: str) -> ProcStats | None:
-        """``node_stats`` throttled to ~5s per node.
+        """``node_stats`` throttled to ~2s per node.
 
         A live-stats read walks every ``/proc`` entry for the
         process tree; the inspector refresh runs on the 0.5s tick,
@@ -1413,7 +1601,7 @@ class TestRunnerApp(App[None]):
         """
         now = time.monotonic()
         hit = self._stats_cache.get(node_id)
-        if hit is not None and now - hit[0] < 5.0:
+        if hit is not None and now - hit[0] < 2.0:
             return hit[1]
         stats = self.engine.node_stats(node_id)
         self._stats_cache[node_id] = (now, stats)
@@ -1424,7 +1612,7 @@ class TestRunnerApp(App[None]):
         lines = [
             f"{node.label}",
             "",
-            f"status       {node.status}",
+            f"status       {GLYPH[node.status]} {node.status}",
         ]
         if node.pending_reason:
             lines.append(f"reason       {node.pending_reason}")
@@ -1432,6 +1620,8 @@ class TestRunnerApp(App[None]):
             f"last ran     {_fmt_time(node.last_ran)}",
             f"last passed  {_fmt_time(node.last_passed)}",
             f"last wrote   {_fmt_bytes(node.last_disk_write)}",
+            f"last net     {_fmt_bytes(node.last_net_total)}"
+            f"  (lan/wan {_fmt_bytes(node.last_net_external)})",
             f"duration     {_fmt_dur(node.duration)}",
             f"exit code    "
             f"{node.exit_code if node.exit_code is not None else '—'}",
@@ -1445,14 +1635,14 @@ class TestRunnerApp(App[None]):
                 f"  cpu time   {stats.cpu_seconds:.1f}s",
                 f"  ram        {_fmt_bytes(stats.rss_bytes)}",
                 f"  disk wrote {_fmt_bytes(stats.write_bytes)}",
+                f"  net        {_fmt_bytes(stats.net_total)}"
+                f"  (lan/wan {_fmt_bytes(stats.net_external)})",
                 "",
             ]
         if first.startswith("fixture:"):
             name = first.split(":", 1)[1]
             fixture = self.engine.config.fixtures[name]
             deps = fixture.get("depends", [])
-            glyph = DETECT_GLYPH.get(node.detected, "?")
-            lines.append(f"detected     {glyph} {node.detected}")
             lines.append(f"depends      {', '.join(deps) or '—'}")
             for key in (
                 "run",
@@ -1484,9 +1674,16 @@ class TestRunnerApp(App[None]):
                 lines.append(f"kind         {kind}")
                 deps = action.get("depends", [])
                 lines.append(f"depends      {', '.join(deps) or '—'}")
-                mark = " [sudo]" if self._is_sudo(action["cmd"]) else ""
-                cmd_text = command_text(action["cmd"])
-                lines.append(f"command      {cmd_text}{mark}")
+                for key in ("preconditions", "includes"):
+                    refs = action.get(key, [])
+                    if refs:
+                        lines.append(f"{key:<13}{', '.join(refs)}")
+                command = action.get("cmd")
+                if command is not None:
+                    mark = " [sudo]" if self._is_sudo(command) else ""
+                    lines.append(f"command      {command_text(command)}{mark}")
+                else:
+                    lines.append("command      — (composite only)")
                 live = [
                     s
                     for s in self.engine.sessions.values()
@@ -1717,6 +1914,18 @@ class TestRunnerApp(App[None]):
 
         self.run_worker(_scan(), name="scan", exclusive=False, thread=False)
 
+    async def _periodic_scan(self) -> None:
+        """One throttled rescan; failures retry on the next tick."""
+        self._periodic_scan_active = True
+        try:
+            await self.engine.scan_fixtures()
+        except Exception:  # noqa: BLE001 - next tick retries
+            return
+        finally:
+            self._periodic_scan_active = False
+        self._update_tree_labels()
+        self._refresh_inspector()
+
     # -- terminal input ---------------------------------------------------
     # TerminalLog forwards here while it has focus and an interactive
     # session is shown.  Returning True means the input was captured
@@ -1762,8 +1971,17 @@ class TestRunnerApp(App[None]):
 
     def action_stop(self) -> None:
         # A selected session stops itself; a selected fixture stops
-        # itself; otherwise stop the test run.
+        # itself; otherwise stop the test run. A fixture that is
+        # still starting/stopping is owned by a lock-holding
+        # bring-up, so it gets the lock-free direct-pid request.
         if self._selected.startswith("fixture:"):
+            node = self.engine.nodes.get(self._selected)
+            if node is not None and node.status in (
+                Status.STARTING,
+                Status.STOPPING,
+            ):
+                self.action_fixture_request_stop()
+                return
             self.action_fixture_stop()
             return
         if self._selected.startswith("session:") or self._selected.startswith(

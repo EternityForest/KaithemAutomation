@@ -1,0 +1,207 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Makefile targets ported as test-runner actions, included from
+# the root tests.toml:
+#   include = ["tests.d/makefile.toml"]
+#
+# Deliberately NOT ported (stay in the Makefile, where they
+# belong): dev-publish-to-pypi, dev-docker-upload-main-project
+# (credentials / publishing), dev-docker-clean-storage and
+# dev-clear-docker-production-cache (destructive prune/rm),
+# dev-install-system-dependencies / dev-install-dev-tools
+# (system-wide installs), and update (git pull).
+#
+# ${KAITHEM_VERSION} / ${DOCKER_BUILD_DIR} below come from the
+# [env] table in the root tests.toml.
+
+# ---------------------------------------------------------------- build
+
+[[actions]]
+name = "Build docs"
+category = "Build"
+description = "Sphinx markdown docs and API copy (make dev-build-docs)"
+cmd = """
+uv run sphinx-build -M markdown doc_source doc_build_md
+rm -rf kaithem/src/docs/api
+cp -r doc_build_md/markdown/autoapi/kaithem/api/ kaithem/src/docs/
+rm -rf doc_build_md
+"""
+
+[[actions]]
+name = "Build builtin kegs"
+category = "Build"
+description = "Build the builtin kegs (make dev-build-builtin-kegs)"
+cmd = "bash scripts/build-builtin-kegs.sh"
+
+[[actions]]
+name = "Build Vite"
+category = "Build"
+description = "Frontend bundle, npm run build (make dev-build-vite)"
+cmd = "npm run build"
+
+[[actions]]
+name = "Watch Vite"
+category = "Build"
+description = "Rebuild the frontend on change (make dev-watch-vite)"
+cmd = "npx vite build --watch"
+interactive = true
+
+[[actions]]
+name = "Build project"
+category = "Build"
+description = "Full release build: docs + kegs + Vite in parallel, then the frozen wheel (make dev-build)"
+preconditions = ["Build docs", "Build builtin kegs", "Build Vite"]
+cmd = """
+rm -f .venv/lib/python3.12/site-packages/pandas/pyproject.toml
+bash scripts/uv_pinned_build.sh
+"""
+
+# ---------------------------------------------------------------- docker build
+
+[[actions]]
+name = "Build Playwright image"
+category = "Build/Docker"
+description = "docker compose build playwright (make dev-build-docker-playwright)"
+cmd = """
+cd ./docker/
+docker compose build playwright
+"""
+
+[[actions]]
+name = "Create buildx builder"
+category = "Build/Docker"
+description = "Create the multiarch buildx builder (make dev-create-producton-buildx-context; fails if it already exists, as in the Makefile)"
+cmd = "docker buildx create --name kaithem-multiarch-builder --driver docker-container"
+
+[[actions]]
+name = "Build production docker images"
+category = "Build/Docker"
+description = "Multiarch bake + push to the local registry + pull (make dev-build-docker-production)"
+cmd = """
+echo "Building docker cross platform images for Kaithem ${KAITHEM_VERSION}"
+cd ./docker
+mkdir -p ${DOCKER_BUILD_DIR}
+BUILDX_BUILDER=kaithem-multiarch-builder docker buildx bake -f docker-compose.yaml -f docker-bake.hcl --progress=plain
+echo "Pushing images to local registry on port 5000"
+skopeo copy --multi-arch all oci-archive:${DOCKER_BUILD_DIR}/kaithem-${KAITHEM_VERSION}.tar docker://localhost:5000/cooperskeep/kaithem:${KAITHEM_VERSION} --dest-tls-verify=false --dest-compress-format zstd
+skopeo copy --multi-arch all oci-archive:${DOCKER_BUILD_DIR}/kaithem-kiosk-${KAITHEM_VERSION}.tar docker://localhost:5000/cooperskeep/kaithem-kiosk:${KAITHEM_VERSION} --dest-tls-verify=false --dest-compress-format zstd
+skopeo copy --multi-arch all oci-archive:${DOCKER_BUILD_DIR}/kaithem-dev-${KAITHEM_VERSION}.tar docker://localhost:5000/cooperskeep/kaithem-dev:${KAITHEM_VERSION} --dest-tls-verify=false --dest-compress-format zstd
+docker pull localhost:5000/cooperskeep/kaithem:${KAITHEM_VERSION}
+docker pull localhost:5000/cooperskeep/kaithem-kiosk:${KAITHEM_VERSION}
+docker pull localhost:5000/cooperskeep/kaithem-dev:${KAITHEM_VERSION}
+"""
+
+[[actions]]
+name = "Build embedded-lab docker image"
+category = "Build/Docker"
+description = "Embedded-lab multiarch bake + push to the local registry + pull (make dev-build-embedded-lab-docker)"
+cmd = """
+echo "Building docker cross platform images for Kaithem ${KAITHEM_VERSION}"
+cd ./docker
+mkdir -p ${DOCKER_BUILD_DIR}
+BUILDX_BUILDER=kaithem-multiarch-builder docker buildx bake -f docker-compose.yaml -f docker-bake.hcl --progress=plain embedded-lab-rust
+echo "Pushing images to local registry on port 5000"
+skopeo copy --multi-arch all oci-archive:${DOCKER_BUILD_DIR}/kaithem-embedded-lab-${KAITHEM_VERSION}.tar docker://localhost:5000/cooperskeep/kaithem-embedded-lab:${KAITHEM_VERSION} --dest-tls-verify=false --dest-compress-format zstd
+docker pull localhost:5000/cooperskeep/kaithem-embedded-lab:${KAITHEM_VERSION}
+"""
+
+# ---------------------------------------------------------------- diagnostics
+
+[[actions]]
+name = "Check route security"
+category = "Diagnostics"
+description = "Check route handlers for unsafe paths / missing auth (make dev-check-route-security)"
+cmd = "uv run python3 scripts/check_route_security.py"
+
+[[actions]]
+name = "Count lines"
+category = "Diagnostics"
+description = "Line count summary via pygount (make dev-count-lines)"
+cmd = "uv tool run pygount --merge-embedded-languages --format=summary --names-to-skip=\"*.min.js,bip39.txt\" --folders-to-skip=\"thirdparty,__pycache__,tests\" kaithem/ scripts/"
+
+[[actions]]
+name = "Count test lines"
+category = "Diagnostics"
+description = "Line count summary, counting the tests (make dev-count-test-lines)"
+cmd = "uv tool run pygount --merge-embedded-languages --format=summary playwright/ kaithem/src/tests"
+
+[[actions]]
+name = "Files by line count"
+category = "Diagnostics"
+description = "Files sorted by line count (make dev-file-lines)"
+cmd = "uv tool run pygount --merge-embedded-languages --names-to-skip=\"*.min.js,bip39.txt\" --folders-to-skip=\"thirdparty,__pycache__,tests\" kaithem/ scripts/ | sort -nr -"
+
+[[actions]]
+name = "Print compose config"
+category = "Diagnostics"
+description = "Resolved docker compose config (make dev-docker-print-compose)"
+cmd = """
+cd ./docker
+docker compose config
+"""
+
+[[actions]]
+name = "Print bake config"
+category = "Diagnostics"
+description = "Resolved buildx bake targets (make dev-docker-print-bake)"
+cmd = """
+cd ./docker
+docker buildx bake --print -f docker-compose.yaml -f docker-bake.hcl
+"""
+
+# ---------------------------------------------------------------- bluetooth
+
+[[actions]]
+name = "Set up virtual Bluetooth"
+category = "Bluetooth"
+description = "Create two LE-only virtual Bluetooth controllers, sudo (make bluetooth-virtual-setup)"
+cmd = { cmd = "bash scripts/virtual-bluetooth-setup.sh", sudo = "root" }
+
+[[actions]]
+name = "Tear down virtual Bluetooth"
+category = "Bluetooth"
+description = "Remove virtual controllers and their settings, sudo (make bluetooth-virtual-teardown)"
+cmd = { cmd = "bash scripts/virtual-bluetooth-teardown.sh", sudo = "root" }
+
+# ---------------------------------------------------------------- run
+
+[[actions]]
+name = "Run Kaithem sandbox"
+category = "Run"
+description = "Run kaithem with a throwaway user data folder (make dev-run)"
+cmd = "uv run python3 testing_server.py"
+interactive = true
+
+[[actions]]
+name = "Playwright UI"
+category = "Run"
+description = "Open the Playwright test UI on the host (make dev-playwright-ui)"
+cmd = "npx playwright test --ui"
+interactive = true
+
+[[actions]]
+name = "Record Playwright"
+category = "Run"
+description = "Playwright codegen against localhost:8002 in its container (make dev-record-playwright; needs a server already up)"
+cmd = """
+bash scripts/render-compose-override.sh
+docker compose -f docker/docker-compose.yaml run --rm --remove-orphans playwright npx playwright codegen http://localhost:8002
+"""
+interactive = true
+
+[[actions]]
+name = "Kiosk in docker"
+category = "Run"
+description = "Launch the kiosk browser in a container (make dev-docker-kiosk)"
+cmd = """
+bash scripts/render-compose-override.sh
+cd ./docker
+KIOSK_URL=http://localhost:8002 docker compose -f docker-compose.yaml -f docker-compose.override.yaml run --remove-orphans kaithem-kiosk
+"""
+interactive = true
+
+[[actions]]
+name = "Profile with scalene"
+category = "Run"
+description = "Scalene profile of dev_run.py (make dev-scalene-profile; needs scalene installed)"
+cmd = "scalene --profile-all --use-virtual-time --cpu-sampling-rate=0.001 dev_run.py"
+interactive = true

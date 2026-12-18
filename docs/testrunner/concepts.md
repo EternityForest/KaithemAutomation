@@ -15,17 +15,36 @@ phases of a run-all sequence.
 Fixtures are the world your tests run against: containers,
 servers, emulators. Lifecycle per run:
 
-1. `detect=` is probed. If it already passes, `teardown=` runs
-   first — every run starts from a **fresh** fixture.
+1. `detect=` is probed (if the fixture has one). If it already
+   passes, `teardown=` runs first — every run starts from a
+   **fresh** fixture.
 2. A fixture is either inline (`run=`, runs to completion) or
    background (`background=`, a long-lived process whose output
    streams into its log pane). Exactly one of the two.
 3. `detect=` is polled until ready; `ready_wait=`, if set, is
    polled in parallel with the same timeout.
 
+An inline fixture may also carry `detect=`, to probe whatever
+its `run=` left behind (the Bluetooth fixture uses
+`bluetoothctl list` this way, so an already-running set of fake
+controllers is recognised and can be reused). Inline fixtures
+*without* a `detect=` are considered started (`running`) as soon
+as their `run=` completes and the `ready_wait=` gate is awaited;
+scans keep that state until teardown, instead of falling back
+to `unknown`.
+
 Fixtures are **not** torn down after a run (you may need to
 inspect a failed server). Tear down manually with `t`, or from
 the CLI (which tears down at the end unless `--leave-fixtures`).
+
+While a fixture is `starting` (or `stopping`, after a stop signal
+was sent but before the process actually exits), the inspector
+offers direct Stop / Force-stop (kill -9) actions whenever the
+runner owns the process — a hung bring-up holds the run lock, so
+these signal the process group by pid instead. A background
+process that dies after being ready flips its node automatically,
+and the TUI re-probes fixtures every few seconds, so externally
+started or killed servers are noticed without a manual scan.
 
 ## Actions and sessions
 
@@ -36,6 +55,13 @@ runs. Interactive actions get a real terminal (type in the
 console box, Enter sends a line); pipe actions just stream
 output. Sessions track elapsed time and appear as leaves under
 their action. `s` on a session stops that session.
+
+Actions can compose other actions: `preconditions=` runs them
+in parallel with captured output (only start/completed lines,
+unless one fails and its output is merged in for debugging),
+and `includes=` runs them in order with output streamed into
+the same session log — see the `toml-reference` page. Stopping
+or force-stopping a composite session cancels all its steps.
 
 Handy built-ins in this repo: open/serve the Playwright and
 coverage reports, shells (host and dev container), tail the

@@ -15,10 +15,27 @@ only in RAM.  It is never written to a file or echoed to a log.
 
 Template substitution in group commands: ``%r`` = runner wrapper,
 ``%f`` = file(s) (``shlex.quote``d), ``%%`` = literal ``%``.
+
+Two top-level composition features, resolved before validation:
+
+* ``include = ["more/*.toml", ...]`` -- files (globbed relative to
+  the including file) deep-merged under the including file: dicts
+  merge recursively, lists concatenate, scalars are overridden by
+  the including file / later includes.
+* ``[env] NAME = "shell command"`` -- each value is run with
+  ``bash -c`` at load (cwd = config dir, env = os.environ plus the
+  entries evaluated so far, so ``$()`` and earlier names work);
+  its stdout becomes the value and is put in ``os.environ``, so it
+  applies to every command the runner spawns. Per-fixture/group/
+  action ``env`` still overrides it for that command.
 """
 
+import copy
 import glob
+import os
+import re
 import shlex
+import subprocess
 import tomllib
 from pathlib import Path
 from typing import TypedDict, cast
@@ -61,11 +78,15 @@ ACTION_KEYS = {
     "run",
     "interactive",
     "depends",
+    "includes",
+    "preconditions",
     "env",
     "timeout",
 }
 PAGE_KEYS = {"page", "path"}
 MAX_QUOTED = 60  # max chars of a file path shown quote-free in templates
+_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_ENV_EVAL_TIMEOUT = 10.0
 
 
 class ConfigError(Exception):
@@ -110,10 +131,15 @@ class ActionDef(TypedDict, total=False):
     name: str
     category: str  # "Foo/Bar Baz" nests Foo > Bar Baz in the tree
     description: str
-    cmd: str | CommandSpec
+    cmd: str | CommandSpec  # optional when includes= is present
     run: str | CommandSpec  # alias for cmd
     interactive: bool
     depends: list[str]
+    # Other actions (by name, or "Category/Name") run before cmd:
+    # includes= sequentially with streamed output, preconditions=
+    # in parallel with captured output (summary lines only).
+    includes: list[str]
+    preconditions: list[str]
     env: dict[str, str]
     timeout: float
 
@@ -141,15 +167,124 @@ class Config:
     def __init__(self, path: Path) -> None:
         self.path = path
         self.root = path.resolve().parent
-        with path.open("rb") as handle:
-            raw: dict = tomllib.load(handle)
+        raw = self._load_with_includes(path.resolve(), (), set())
         self.raw = raw
+        # [env] shell commands are evaluated at load and written to
+        # os.environ (see module docstring); evaluated values are
+        # also kept here for listing/inspection.
+        self.global_env: dict[str, str] = self._apply_env(raw.get("env"))
         self.fixtures: dict[str, FixtureDef] = {}
         self.groups: dict[str, GroupDef] = {}
         self.actions: list[ActionDef] = []
         self.pages: list[PageDef] = []
         self.run_all: list[str] = []
         self._load(raw)
+
+    # -- includes / env ---------------------------------------------------
+
+    @classmethod
+    def _load_with_includes(
+        cls, path: Path, stack: tuple[Path, ...], seen: set[Path]
+    ) -> dict:
+        """Load one TOML file, deep-merging its includes under it.
+
+        ``stack`` is the inclusion chain (cycle detection); ``seen``
+        holds every file already merged in this load, so a diamond
+        (same file reached twice) merges only once. A glob that
+        matches the including file itself is skipped, not a cycle.
+        """
+        if path in stack:
+            chain = " -> ".join(str(p) for p in (*stack, path))
+            raise ConfigError(f"include cycle: {chain}")
+        if path in seen:
+            return {}
+        seen.add(path)
+        with path.open("rb") as handle:
+            raw: dict = tomllib.load(handle)
+        includes = raw.pop("include", None)
+        merged: dict = {}
+        if includes is not None:
+            if isinstance(includes, str):
+                patterns = [includes]
+            elif _str_list(includes):
+                patterns = list(includes)
+            else:
+                raise ConfigError(
+                    f"{path}: include must be a string or list of strings"
+                )
+            for pattern in patterns:
+                matches = glob.glob(
+                    pattern, root_dir=str(path.parent), recursive=True
+                )
+                files = []
+                for match in sorted(matches):
+                    candidate = Path(match)
+                    if not candidate.is_absolute():
+                        candidate = path.parent / candidate
+                    candidate = candidate.resolve()
+                    if candidate != path and candidate.is_file():
+                        files.append(candidate)
+                if not files:
+                    raise ConfigError(
+                        f"{path}: include pattern matched no files: {pattern!r}"
+                    )
+                for candidate in files:
+                    merged = _deep_merge(
+                        merged,
+                        cls._load_with_includes(
+                            candidate, (*stack, path), seen
+                        ),
+                    )
+        return _deep_merge(merged, raw)
+
+    def _apply_env(self, spec: object) -> dict[str, str]:
+        """Evaluate ``[env]`` shell commands into ``os.environ``.
+
+        Sequential: each command runs via ``bash -c`` with the
+        config dir as cwd and an env of os.environ plus the values
+        evaluated so far, so ``$(...)`` and earlier [env] names
+        interpolate. The evaluated values overwrite inherited
+        os.environ entries (the config is the trusted source of
+        truth, like Makefile ``:=`` assignments).
+        """
+        if spec is None:
+            return {}
+        if not isinstance(spec, dict):
+            raise ConfigError("[env] must be a table of NAME = command")
+        evaluated: dict[str, str] = {}
+        for name, command in spec.items():
+            if not _ENV_NAME.match(name):
+                raise ConfigError(f"[env] invalid variable name: {name!r}")
+            if not isinstance(command, str) or not command.strip():
+                raise ConfigError(
+                    f"[env] {name}: value must be a non-empty "
+                    "shell command string"
+                )
+            env = dict(os.environ)
+            env.update(evaluated)
+            try:
+                done = subprocess.run(
+                    ["/bin/bash", "-c", command],
+                    cwd=str(self.root),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=_ENV_EVAL_TIMEOUT,
+                )
+            except (OSError, subprocess.TimeoutExpired) as error:
+                raise ConfigError(
+                    f"[env] {name}: could not run {command!r}: {error}"
+                ) from error
+            if done.returncode != 0:
+                stderr = done.stderr.decode(errors="replace").strip()
+                raise ConfigError(
+                    f"[env] {name}: command failed "
+                    f"({done.returncode}): {command!r}\n{stderr[-500:]}"
+                )
+            value = done.stdout.decode(errors="replace").rstrip("\r\n")
+            evaluated[name] = value
+            os.environ[name] = value
+        return evaluated
 
     # -- loading / validation -------------------------------------------
 
@@ -161,6 +296,7 @@ class Config:
                 "run_all",
                 "actions",
                 "pages",
+                "env",
             ):
                 raise ConfigError(f"unknown top-level key: {key!r}")
         self.fixtures = cast(
@@ -194,12 +330,21 @@ class Config:
         name = action.get("name")
         if not isinstance(name, str) or not name.strip():
             raise ConfigError(f"{where}: name= is required")
+        includes = _as_list(action.get("includes"), "includes")
+        action["includes"] = includes
+        preconditions = _as_list(action.get("preconditions"), "preconditions")
+        action["preconditions"] = preconditions
         command = action.get("cmd", action.get("run"))
         if command is None:
-            raise ConfigError(f"{where} ({name}): cmd= or run= is required")
-        _validate_command(command, f"{where} ({name}).cmd")
-        action["cmd"] = command
-        action.pop("run", None)
+            if not includes:
+                raise ConfigError(
+                    f"{where} ({name}): cmd= or run= is required "
+                    "(unless includes= composes other actions)"
+                )
+        else:
+            _validate_command(command, f"{where} ({name}).cmd")
+            action["cmd"] = command
+            action.pop("run", None)
         category = action.get("category", "")
         if not isinstance(category, str):
             raise ConfigError(
@@ -217,6 +362,12 @@ class Config:
         if not isinstance(interactive, bool):
             raise ConfigError(f"{where} ({name}): interactive= must be a bool")
         action["interactive"] = interactive
+        if interactive and (includes or preconditions):
+            raise ConfigError(
+                f"{where} ({name}): interactive= cannot be combined "
+                "with includes=/preconditions= (composition runs "
+                "as pipes; split the steps into separate actions)"
+            )
         depends = _as_list(action.get("depends"), "depends")
         action["depends"] = depends
         for dep in depends:
@@ -240,7 +391,80 @@ class Config:
                 raise ConfigError(f"duplicate action: {key[0]}/{key[1]}")
             seen.add(key)
             actions.append(action)
+        self._validate_action_refs(actions)
         return actions
+
+    @staticmethod
+    def action_suffix(action: ActionDef) -> str:
+        """``Category/Name`` (or bare name) identifying an action.
+
+        This is the form ``includes=``/``preconditions=`` refs use
+        to disambiguate same-named actions in different categories.
+        """
+        category = action.get("category", "")
+        name = action["name"]
+        return f"{category}/{name}" if category else name
+
+    def resolve_action_ref(self, ref: str) -> ActionDef:
+        """Resolve an includes=/preconditions= reference to its action.
+
+        An exact ``Category/Name`` suffix matches first (the bare
+        name for an uncategorized action); otherwise a bare name
+        must match exactly one action. ``action:…`` ids also work.
+        """
+        return self._resolve_action_ref(self.actions, ref)
+
+    @staticmethod
+    def _resolve_action_ref(actions: list[ActionDef], ref: str) -> ActionDef:
+        key = ref.removeprefix("action:")
+        full = [a for a in actions if Config.action_suffix(a) == key]
+        if len(full) == 1:
+            return full[0]
+        bare = [a for a in actions if a["name"] == key]
+        if len(bare) == 1:
+            return bare[0]
+        if len(bare) > 1:
+            matches = ", ".join(Config.action_suffix(a) for a in bare)
+            raise ConfigError(
+                f"ambiguous action ref {ref!r} (matches: {matches}); "
+                "use the Category/Name form"
+            )
+        raise ConfigError(f"unknown action ref: {ref!r}")
+
+    def _validate_action_refs(self, actions: list[ActionDef]) -> None:
+        """Resolve every includes/preconditions ref; reject cycles."""
+        index_of = {id(a): i for i, a in enumerate(actions)}
+
+        def targets(action: ActionDef) -> list[ActionDef]:
+            where = f"action {self.action_suffix(action)!r}"
+            resolved: list[ActionDef] = []
+            for key in ("includes", "preconditions"):
+                for ref in action.get(key, []):
+                    try:
+                        resolved.append(self._resolve_action_ref(actions, ref))
+                    except ConfigError as error:
+                        raise ConfigError(f"{where} {key}=: {error}") from error
+            return resolved
+
+        edges = {i: targets(a) for i, a in enumerate(actions)}
+        visiting: set[int] = set()
+        done: set[int] = set()
+
+        def visit(index: int, trail: list[str]) -> None:
+            if index in done:
+                return
+            label = self.action_suffix(actions[index])
+            if index in visiting:
+                cycle = " -> ".join([*trail, label])
+                raise ConfigError(f"action dependency cycle: {cycle}")
+            visiting.add(index)
+            for target in edges[index]:
+                visit(index_of[id(target)], [*trail, label])
+            visiting.discard(index)
+            done.add(index)
+
+        for i in range(len(actions)):
+            visit(i, [])
 
     @staticmethod
     def action_id(action: ActionDef) -> str:
@@ -362,12 +586,10 @@ class Config:
                 f"[fixtures.{name}] give run= (inline) OR "
                 "background= (long-lived), not both"
             )
-        if has_run and "detect" in fixture:
-            raise ConfigError(
-                f"[fixtures.{name}] detect= is only for background= "
-                "fixtures; inline run= fixtures have nothing to "
-                "probe (use ready_wait= or teardown= instead)"
-            )
+        # detect= is allowed on either kind: on an inline fixture
+        # it probes whatever run= left behind (e.g. controllers
+        # the setup script daemonised), so scans/reuse can tell
+        # whether the fixture is already up.
         if has_bg and "detect" not in fixture:
             raise ConfigError(
                 f"[fixtures.{name}] background= requires detect= "
@@ -553,6 +775,25 @@ class Config:
     def expand_file(path: str, sessionid: str) -> str:
         """Expand %sessionid/%s in a plain path (reportlog_file)."""
         return path.replace("%sessionid", sessionid).replace("%s", sessionid)
+
+
+def _deep_merge(base: dict, overlay: dict) -> dict:
+    """Merge ``overlay`` onto ``base`` for include composition.
+
+    Dicts merge recursively, lists concatenate, and any other
+    value in ``overlay`` (the including/later file) wins. Neither
+    input is mutated.
+    """
+    merged = copy.deepcopy(base)
+    for key, value in overlay.items():
+        existing = merged.get(key)
+        if isinstance(existing, dict) and isinstance(value, dict):
+            merged[key] = _deep_merge(existing, value)
+        elif isinstance(existing, list) and isinstance(value, list):
+            merged[key] = existing + copy.deepcopy(value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
 
 
 def _str_list(value: object) -> bool:
