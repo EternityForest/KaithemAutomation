@@ -257,7 +257,7 @@ def _ensure_podman_conf(storage_path: str) -> None:
 
     if not os.path.exists(_REGISTRIES_CONF):
         with open(_REGISTRIES_CONF, "w") as f:
-            f.write("unqualified-search-registries = ['docker.io']\n")
+            f.write("unqualified-search-registries = ['docker.io','ghcr.io']\n")
 
     _write_storage_conf(storage_path)
 

@@ -1,20 +1,25 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for podman_util's OCI cache, migration gate, and image lifecycle.
 
-Unit tests mock the podman subprocess seams.  The hello-world test at
-the bottom is a real integration test (skipped without a podman
-binary): it pulls from the web once, verifies the background cache
-export, forces a failing migration, verifies the storage wipe, and
-verifies reinstall from cache, from the web again, and from a cache
-re-populated by an ``oci-archive:`` transport pull.
+Unit tests mock the podman subprocess seams.  The hello-world-http
+test at the bottom is a real integration test (skipped without a
+podman binary): it installs the tiny fixture image from
+``playwright/resources`` over an ``oci-archive:`` transport (no
+network; podman's own registry pulling is assumed to work and is not
+exercised), verifies the generated ``registries.conf`` is picked up,
+verifies the background cache export, forces a failing migration,
+verifies the storage wipe, and verifies reinstall from the surviving
+cache and from the archive again after removal.
 """
 
+import json
 import os
 import shutil
-import subprocess
+import socket
 import tempfile
 import threading
 import time
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -752,18 +757,39 @@ def test_run_container_ensures_image_before_spawn(sandbox, monkeypatch):
 # -- Integration: migration, wipe, reinstall -----------------------------------
 
 
+# Fixture image for the integration test: the same tiny archive the
+# Playwright podman-manager test pulls by transport.
+_HELLO_HTTP_REF = "ghcr.io/kljensen/hello-world-http:latest"
+_HELLO_HTTP_TAR = (
+    Path(__file__).resolve().parents[3]
+    / "playwright"
+    / "resources"
+    / "ghcr.io-kljensen-hello-world-http-latest-amd64.tar"
+)
+
+
 @pytest.mark.skipif(
     shutil.which("podman") is None, reason="podman binary not installed"
 )
-def test_podman_migration_wipe_and_reinstall_hello_world(monkeypatch):
-    """Real podman: web pull -> cache export -> forced wipe -> reinstall.
+def test_podman_migration_wipe_and_reinstall_hello_world_http(monkeypatch):
+    """Real podman, no network: archive pull -> cache export -> wipe.
 
-    The cached hello-world tar is deleted up front (along with any local
-    image) so the first pull provably comes from the web; the migration
-    is forced to fail so the wipe path runs, then reinstall must come
-    from the surviving cache, and finally from the web again after an
-    explicit removal deletes the cache entry.
+    The fixture image comes from the tracked OCI archive in
+    ``playwright/resources``, installed over an ``oci-archive:``
+    transport.  Podman's own registry pulling is assumed to work and
+    is not exercised; instead the generated ``registries.conf`` is
+    sanity-checked through ``podman info``.  The migration is forced
+    to fail so the wipe path runs; reinstall must then come from the
+    surviving cache, and after an explicit removal (which deletes the
+    cache entry) from the archive again -- with the background export
+    re-populating the cache under the image reference, not under the
+    transport string.
     """
+    if podman_util.host_architecture() != "amd64":
+        pytest.skip("fixture OCI archive is amd64-only")
+    assert _HELLO_HTTP_TAR.is_file(), (
+        f"missing fixture archive: {_HELLO_HTTP_TAR}"
+    )
     os.makedirs("/dev/shm/kaithem_tests", exist_ok=True)
     root = Path(tempfile.mkdtemp(dir="/dev/shm/kaithem_tests"))
     storage = root / "storage"
@@ -800,22 +826,49 @@ def test_podman_migration_wipe_and_reinstall_hello_world(monkeypatch):
     was_setup_done = podman_util._setup_done.is_set()
     podman_util._setup_done.set()
 
-    def run_hello() -> str:
-        proc = podman_util.run_container(
-            "hello-world",
-            "podman-it-hello",
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
-        with podman_util._running_lock:
-            podman_util._running.pop("podman-it-hello", None)
-            podman_util._running_names.discard("podman-it-hello")
-        assert proc is not None
-        out, _err = proc.communicate(timeout=120)
-        return out.decode("utf-8", errors="ignore")
+    def run_hello() -> None:
+        """Start the fixture image; it must answer HTTP 'hello world'."""
+        # Host networking: the container shares this process's loopback,
+        # so no port-forwarding machinery is involved.
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        name = "podman-it-hello-http"
+        try:
+            podman_util.run_container(
+                _HELLO_HTTP_REF,
+                name,
+                env={"HOST": "0.0.0.0", "PORT": str(port)},
+                network="host",
+                detach=True,
+                track=True,
+            )
+            deadline = time.time() + 30
+            status = 0
+            body = b""
+            last_error: Exception | None = None
+            while time.time() < deadline:
+                try:
+                    with urllib.request.urlopen(
+                        f"http://127.0.0.1:{port}/", timeout=3
+                    ) as resp:
+                        status = resp.status
+                        body = resp.read()
+                    break
+                except Exception as ex:  # container still starting
+                    last_error = ex
+                    time.sleep(0.25)
+            else:
+                raise AssertionError(
+                    f"hello-world-http never answered: {last_error}"
+                )
+            assert status == 200
+            assert body == b"hello world"
+        finally:
+            podman_util.remove_container(name)
 
     def wait_for_cache(timeout: float = 60.0) -> Path:
-        cache_path = Path(podman_util.oci_cache_path("hello-world"))
+        cache_path = Path(podman_util.oci_cache_path(_HELLO_HTTP_REF))
         deadline = time.time() + timeout
         while time.time() < deadline:
             if cache_path.is_file() and cache_path.stat().st_size > 0:
@@ -826,18 +879,36 @@ def test_podman_migration_wipe_and_reinstall_hello_world(monkeypatch):
     try:
         podman_util.set_storage(str(storage))
 
-        # Clean slate: no local image and no cached hello-world.
-        if podman_util._image_exists("docker.io/library/hello-world:latest"):
-            podman_util.remove_image("docker.io/library/hello-world:latest")
-        podman_util._delete_cache_for_image("hello-world")
-        assert not podman_util._image_exists(
-            "docker.io/library/hello-world:latest"
+        # 0. The generated registries.conf must reach podman: its
+        #    unqualified search registries are what let short image
+        #    names resolve.  (Podman's own pulling is not exercised.)
+        registries = (
+            json.loads(
+                podman_util._podman_quick_run(
+                    "info", "--format", "{{json .Registries}}"
+                )
+            )
+            or {}
         )
-        assert not Path(podman_util.oci_cache_path("hello-world")).exists()
+        search = registries.get("search") or registries.get("Search") or []
+        assert "docker.io" in search, registries
+        assert "ghcr.io" in search, registries
 
-        # 1. Pull from the web; the background export populates the cache.
-        podman_util.ensure_image("hello-world")
-        assert "Hello from Docker!" in run_hello()
+        # Clean slate: no local image and no cache entry.
+        if podman_util._image_exists(_HELLO_HTTP_REF):
+            podman_util.remove_image(_HELLO_HTTP_REF)
+        podman_util._delete_cache_for_image(_HELLO_HTTP_REF)
+        assert not podman_util._image_exists(_HELLO_HTTP_REF)
+        assert not Path(podman_util.oci_cache_path(_HELLO_HTTP_REF)).exists()
+
+        # 1. Install from the local archive over an oci-archive
+        #    transport; the background export must populate the cache
+        #    under the reference, not under the transport string.
+        podman_util.pull_image(
+            f"oci-archive:{_HELLO_HTTP_TAR}:{_HELLO_HTTP_REF}"
+        )
+        assert podman_util._image_exists(_HELLO_HTTP_REF)
+        run_hello()
         cache_path = wait_for_cache()
 
         # 2. Simulate an OS/podman change with a failing migration:
@@ -853,61 +924,33 @@ def test_podman_migration_wipe_and_reinstall_hello_world(monkeypatch):
         monkeypatch.setattr(podman_util, "_alert", lambda *args: None)
         assert podman_util.run_migration_check(force=True) is True
 
-        assert not podman_util._image_exists(
-            "docker.io/library/hello-world:latest"
-        )
+        assert not podman_util._image_exists(_HELLO_HTTP_REF)
         assert cache_path.is_file()
         assert podman_util._read_fingerprint() == (
             podman_util._current_fingerprint()
         )
 
-        # 3. Reinstall must come from the cache, not the web.
+        # 3. Reinstall must come from the cache, not the network.
         with monkeypatch.context() as isolated:
             isolated.setattr(
                 podman_util,
                 "_pull_image",
                 lambda image: (_ for _ in ()).throw(
-                    AssertionError("web pull used despite cache hit")
+                    AssertionError("network pull used despite cache hit")
                 ),
             )
-            podman_util.ensure_image("hello-world")
-        assert "Hello from Docker!" in run_hello()
+            podman_util.ensure_image(_HELLO_HTTP_REF)
+        run_hello()
 
-        # 4. Removing the image deletes the cache entry; the next
-        #    ensure pulls from the web and re-populates the cache.
-        podman_util.remove_image("docker.io/library/hello-world:latest")
-        assert not cache_path.exists()
-        podman_util.ensure_image("hello-world")
-        assert "Hello from Docker!" in run_hello()
-        wait_for_cache()
-
-        # 5. Pulling by an oci-archive transport installs under its
-        #    reference, and the background export must populate the
-        #    cache under that name -- not under the transport string.
-        transport_tar = root / "transport.tar"
-        shutil.copyfile(cache_path, transport_tar)
-        podman_util.remove_image("docker.io/library/hello-world:latest")
+        # 4. Removing the image deletes the cache entry; reinstall
+        #    from the archive again and re-populate the cache.
+        podman_util.remove_image(_HELLO_HTTP_REF)
         assert not cache_path.exists()
         podman_util.pull_image(
-            f"oci-archive:{transport_tar}:docker.io/library/hello-world:latest"
+            f"oci-archive:{_HELLO_HTTP_TAR}:{_HELLO_HTTP_REF}"
         )
-        assert "Hello from Docker!" in run_hello()
+        run_hello()
         cache_path = wait_for_cache()
-
-        # Reinstall from that cache entry, not the web.
-        podman_util._podman_quick_run(
-            "rmi", "docker.io/library/hello-world:latest"
-        )
-        with monkeypatch.context() as isolated:
-            isolated.setattr(
-                podman_util,
-                "_pull_image",
-                lambda image: (_ for _ in ()).throw(
-                    AssertionError("web pull used despite cache hit")
-                ),
-            )
-            podman_util.ensure_image("hello-world")
-        assert "Hello from Docker!" in run_hello()
     finally:
         if was_setup_done:
             podman_util._setup_done.set()
