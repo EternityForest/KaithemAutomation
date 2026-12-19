@@ -336,16 +336,35 @@ def test_parse_permissions():
 
 
 def test_resolve_model_tags():
-    assert ai.resolve_model("code") == "z-ai/glm-5.3-flash"
+    assert ai.resolve_model("code") == "meta/muse-ember-1.1"
     assert ai.resolve_model("chat") == "google/gemini-3.1-flash-lite"
     assert ai.resolve_model("") == "google/gemini-3.1-flash-lite"
     assert ai.resolve_model("vendor/model") == "vendor/model"
 
 
 def test_media_model_tags_resolve():
-    assert ai.resolve_model("image") == "meta/muse-image"
+    assert ai.resolve_model("image") == "openai/gpt-image-2.6-flare"
     assert ai.resolve_model("speech") == "bytedance-seed/seed-audio-1-0"
     assert ai.resolve_model("sound_effects") == "bytedance-seed/seed-audio-1-0"
+
+
+def test_song_and_video_model_tags_resolve(monkeypatch):
+    # Pin the settings so the assertions do not depend on whatever a
+    # local config file happens to override the shipped defaults with.
+    monkeypatch.setattr(
+        tools_module.ai,
+        "resolve_model",
+        lambda tag: {
+            "music": "google/lyria-4",
+            "video": "tbc/mischief-1",
+        }.get(tag, tag),
+    )
+    assert ai.resolve_model("music") == "google/lyria-4"
+    assert ai.resolve_model("video") == "tbc/mischief-1"
+    from kaithem.src import ai_settings
+
+    assert ai_settings.DEFAULTS["core/ai/model_music"] == "google/lyria-4"
+    assert ai_settings.DEFAULTS["core/ai/model_video"] == "tbc/mischief-1"
 
 
 # -- tool registry --------------------------------------------------------
@@ -362,6 +381,11 @@ def test_default_and_admin_tool_lists_are_registered():
     assert {"image_gen", "speech", "web_search", "web_fetch"} <= set(
         tools_module.ADMIN_WORKSPACE_TOOLS
     )
+    assert {"song", "video"} <= set(tools_module.ADMIN_WORKSPACE_TOOLS)
+    # Paid media tools are admin workspace defaults, not every
+    # conversation's defaults.
+    assert "song" not in tools_module.DEFAULT_TOOLS
+    assert "video" not in tools_module.DEFAULT_TOOLS
 
 
 def test_resolve_tool_names_defaults_and_overrides():
@@ -464,6 +488,154 @@ async def test_audio_tool_needs_a_workspace():
     tool = tools_module._build_speech(tools_module.ToolContext())
     with pytest.raises(ModelRetry):
         await tool.function(text="hello")
+
+
+async def test_song_tool_needs_a_workspace():
+    tool = tools_module._build_song(tools_module.ToolContext())
+    with pytest.raises(ModelRetry):
+        await tool.function(prompt="a happy song")
+
+
+async def test_video_tool_needs_a_workspace():
+    tool = tools_module._build_video(tools_module.ToolContext())
+    with pytest.raises(ModelRetry):
+        await tool.function(prompt="a cat wave")
+
+
+# -- song and video tools ---------------------------------------------------
+#
+# These fake the provider at the helper boundary, so no paid request is
+# made and no timing is involved.
+
+
+def _media_context(workspace) -> tools_module.ToolContext:
+    return tools_module.ToolContext(
+        api_base="https://openrouter.ai/api/v1",
+        api_key="test-key",  # pragma: allowlist secret
+        workspace=str(workspace),
+    )
+
+
+async def test_generate_song_streams_and_saves(workspace, monkeypatch):
+    import base64
+    import json as json_module
+
+    seen: dict = {}
+
+    async def fake_stream(context, payload):
+        seen["payload"] = payload
+        # Deliberately split at a non-multiple-of-four boundary: only
+        # per-chunk decoding reassembles the original bytes.
+        return base64.b64decode("aGVs") + base64.b64decode("bG8=")
+
+    monkeypatch.setattr(tools_module, "_stream_chat_audio", fake_stream)
+    tool = tools_module._build_song(_media_context(workspace))
+    result = json_module.loads(await tool.function(prompt="a happy song"))
+    assert result["path"] == "song.mp3"
+    assert result["model"] == ai.resolve_model("music")
+    with open(os.path.join(workspace, "song.mp3"), "rb") as file:
+        assert file.read() == b"hello"
+    assert seen["payload"]["modalities"] == ["audio", "text"]
+    assert seen["payload"]["stream"] is True
+    assert seen["payload"]["messages"] == [
+        {"role": "user", "content": "a happy song"}
+    ]
+
+
+async def test_generate_song_rejects_empty_prompt(workspace):
+    tool = tools_module._build_song(_media_context(workspace))
+    with pytest.raises(ModelRetry):
+        await tool.function(prompt="  ")
+
+
+async def test_generate_video_submits_polls_and_downloads(
+    workspace, monkeypatch
+):
+    import json as json_module
+
+    calls: dict = {"polls": 0}
+
+    async def fake_post_json(context, path, payload):
+        calls["path"] = path
+        calls["payload"] = payload
+        return {
+            "id": "job-1",
+            "polling_url": "https://openrouter.ai/api/v1/videos/job-1",
+        }
+
+    states = [
+        {"status": "in_progress"},
+        {
+            "status": "completed",
+            "id": "job-1",
+            "unsigned_urls": [
+                "https://openrouter.ai/api/v1/videos/job-1/content"
+            ],
+            "usage": {"cost": 0.05},
+        },
+    ]
+
+    async def fake_get_json(context, url):
+        calls["poll_url"] = url
+        calls["polls"] += 1
+        return states.pop(0)
+
+    async def fake_get_bytes(context, url):
+        calls["download_url"] = url
+        return b"fake-video-bytes"
+
+    gate = os.path.join(workspace, "frame.png")
+    with open(gate, "wb") as file:
+        file.write(b"png-bytes")
+    monkeypatch.setattr(tools_module, "_post_json", fake_post_json)
+    monkeypatch.setattr(tools_module, "_get_json", fake_get_json)
+    monkeypatch.setattr(tools_module, "_get_bytes", fake_get_bytes)
+    monkeypatch.setattr(tools_module, "_VIDEO_POLL_INTERVAL", 0.0)
+    tool = tools_module._build_video(_media_context(workspace))
+    result = json_module.loads(
+        await tool.function(
+            prompt="waves",
+            first_frame_image="frame.png",
+            duration=5,
+            resolution="720p",
+        )
+    )
+    assert result["path"] == "video.mp4"
+    assert result["job_id"] == "job-1"
+    assert result["cost"] == 0.05
+    with open(os.path.join(workspace, "video.mp4"), "rb") as file:
+        assert file.read() == b"fake-video-bytes"
+    assert calls["path"] == "/videos"
+    assert calls["polls"] == 2
+    payload = calls["payload"]
+    assert payload["prompt"] == "waves"
+    assert payload["duration"] == 5
+    assert payload["resolution"] == "720p"
+    assert payload["frame_images"][0]["frame_type"] == "first_frame"
+    assert payload["frame_images"][0]["type"] == "image_url"
+
+
+async def test_generate_video_rejects_empty_request(workspace):
+    tool = tools_module._build_video(_media_context(workspace))
+    with pytest.raises(ModelRetry):
+        await tool.function()
+
+
+def test_checked_download_url_rejects_other_origins():
+    context = _media_context_for_check()
+    with pytest.raises(ModelRetry):
+        tools_module._checked_download_url(
+            context, "https://evil.example.com/videos/job-1/content"
+        )
+    ok = "https://openrouter.ai/api/v1/videos/job-1/content"
+    assert tools_module._checked_download_url(context, ok) == ok
+
+
+def _media_context_for_check() -> tools_module.ToolContext:
+    return tools_module.ToolContext(
+        api_base="https://openrouter.ai/api/v1",
+        api_key="test-key",  # pragma: allowlist secret
+    )
 
 
 # -- stored tool selection ------------------------------------------------

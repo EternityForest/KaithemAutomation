@@ -36,9 +36,11 @@ FILE_PRIORITY = 20
 DEFAULTS: dict[str, str] = {
     "core/ai/openrouter_api_key": "",
     "core/ai/openrouter_api_base": "https://openrouter.ai/api/v1",
-    "core/ai/model_code": "z-ai/glm-5.3-flash",
+    "core/ai/model_code": "meta/muse-ember-1.1",
     "core/ai/model_chat": "google/gemini-3.1-flash-lite",
-    "core/ai/model_image": "meta/muse-image",
+    "core/ai/model_image": "openai/gpt-image-2.6-flare",
+    "core/ai/model_music": "google/lyria-4",
+    "core/ai/model_video": "tbc/mischief-1",
     "core/ai/model_speech": "bytedance-seed/seed-audio-1-0",
     "core/ai/model_sound_effects": "bytedance-seed/seed-audio-1-0",
     "core/ai/conversations_dir": "~/.local/kaithem/conversations",
@@ -57,6 +59,8 @@ LABELS: dict[str, str] = {
     "core/ai/model_code": 'Default "code" model',
     "core/ai/model_chat": 'Default "chat" model',
     "core/ai/model_image": 'Default "image" model',
+    "core/ai/model_music": 'Default "music" model',
+    "core/ai/model_video": 'Default "video" model',
     "core/ai/model_speech": 'Default "speech" model',
     "core/ai/model_sound_effects": 'Default "sound_effects" model',
     "core/ai/conversations_dir": "Conversation storage folder",
@@ -83,6 +87,12 @@ DESCRIPTIONS: dict[str, str] = {
     "core/ai/model_image": (
         'Image generation model used when a tool asks for the "image" tag.'
     ),
+    "core/ai/model_music": (
+        'Music generation model used when a tool asks for the "music" tag.'
+    ),
+    "core/ai/model_video": (
+        'Video generation model used when a tool asks for the "video" tag.'
+    ),
     "core/ai/model_speech": (
         'Text to speech model used when a tool asks for the "speech" tag.'
     ),
@@ -106,12 +116,14 @@ DESCRIPTIONS: dict[str, str] = {
 
 #: Tags that stand in for a provider specific model id.  Setting a
 #: conversation's model to one of these resolves through the setting on the
-#: right.  "image", "speech", and "sound_effects" are used by the media
-#: generation tools rather than by the chat model itself.
+#: right.  "image", "music", "video", "speech", and "sound_effects" are
+#: used by the media generation tools rather than by the chat model itself.
 MODEL_TAGS: dict[str, str] = {
     "code": "core/ai/model_code",
     "chat": "core/ai/model_chat",
     "image": "core/ai/model_image",
+    "music": "core/ai/model_music",
+    "video": "core/ai/model_video",
     "speech": "core/ai/model_speech",
     "sound_effects": "core/ai/model_sound_effects",
 }

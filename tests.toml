@@ -32,6 +32,32 @@ KAITHEM_VERSION = "python3 -c 'import tomllib; print(tomllib.load(open(\"pyproje
 
 # ---------------------------------------------------------------- fixtures
 
+[fixtures.registry]
+# Local OCI registry on localhost:5000 (the old ad-hoc `docker start
+# local-registry` container). Inline: run= (re)creates the container
+# with deletes enabled on the named volume; detect= probes whatever
+# run= left behind, so a registry started outside the runner is
+# recognised (and torn down for a fresh start) like the bt fixture.
+run = """
+set -e
+docker volume create kaithem-local-registry-data >/dev/null
+docker stop local-registry >/dev/null 2>&1 || true
+docker rm local-registry >/dev/null 2>&1 || true
+docker run -d --name local-registry -p 5000:5000 -e REGISTRY_STORAGE_DELETE_ENABLED=true -v kaithem-local-registry-data:/var/lib/registry registry:2
+for _ in $(seq 1 30); do
+  curl -fsS http://localhost:5000/v2/ >/dev/null 2>&1 && break
+  sleep 1
+done
+curl -fsS http://localhost:5000/v2/ >/dev/null
+"""
+detect = "curl -fsS http://localhost:5000/v2/ >/dev/null 2>&1"
+# Stops the container only; the named volume (pushed images) is kept.
+# Deleting data is a separate, deliberate docker volume rm.
+teardown = """
+docker stop local-registry >/dev/null 2>&1 || true
+docker rm local-registry >/dev/null 2>&1 || true
+"""
+
 [fixtures.devcontainer]
 # Compose override (group_add GIDs) + cache dirs the old Makefile made
 # before every run. Idempotent; safe to re-run fresh each time.
@@ -261,6 +287,21 @@ cmd = """
 killall kmakefiletest 2>/dev/null || true
 docker compose -f docker/docker-compose.yaml exec -T kaithem-dev sh -c 'killall kmakefiletest 2>/dev/null; true' || true
 """
+
+[[actions]]
+name = "List local registry images"
+category = "Registry"
+description = "Every repo:tag on localhost:5000 (brings the registry up)"
+cmd = "python3 scripts/local_registry.py --list"
+depends = "registry"
+
+[[actions]]
+name = "Delete image from local registry"
+category = "Registry"
+description = "Lists localhost:5000 images, prompts which repo:tag to delete, confirms, deletes (needs REGISTRY_STORAGE_DELETE_ENABLED). Blobs are reclaimed only by a later registry GC"
+cmd = "python3 scripts/local_registry.py"
+interactive = true
+depends = "registry"
 
 # ---------------------------------------------------------------- pages
 # Help pages in the sidebar tree. `page` is only the shortcut label

@@ -45,19 +45,22 @@ its `teardown=` instead, or kill the server by hand and press
 
 `detect=` still passes after `teardown=`. Open the fixture's
 log in the center pane, check what is answering the probe, fix
-the teardown command, then press `t`.
+the teardown command, then use the Dashboard's *Teardown all
+fixtures* button.
 
 ## Port 8002 already in use
 
 A previous test server is still running. Its fixture should
-show `●` detected — press `t` to tear down, or use the
-*Diagnostics › Stop test server* action. Other dev instances
-can keep the port if `KAITHEM_TEST_HTTP_PORT` is set for both.
+show `●` detected — use the Dashboard's *Teardown all fixtures*
+button, or the *Diagnostics › Stop test server* action. Other
+dev instances can keep the port if `KAITHEM_TEST_HTTP_PORT` is
+set for both.
 
 ## sudo keeps asking
 
-Enter the password once with `p` (TUI) — it stays in RAM until
-the runner closes. A wrong password re-prompts up to 3 attempts
-per command. It is never written to disk or shown in logs.
+Enter the password once with the Dashboard's *Sudo password…*
+button — it stays in RAM until the runner closes. A wrong
+password re-prompts up to 3 attempts per command. It is never
+written to disk or shown in logs.
 
 Back to [index](index.md).

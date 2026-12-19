@@ -9,7 +9,8 @@ run = { cmd = "bash scripts/setup.sh", sudo = "root" }
 ```
 
 `sudo = "root"` runs via `sudo -S`; the password is prompted
-once (`p` in the TUI), kept in RAM only, and never written to a
+once (on demand, or ahead of time via the Dashboard's *Sudo
+password…* button), kept in RAM only, and never written to a
 file or a log.
 
 ## Top level

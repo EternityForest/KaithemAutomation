@@ -10,10 +10,15 @@ Layout:
                buttons (Run selected / Run group / Run all / Stop /
                Teardown / Sudo password…) and a clickable pending
                count (opens a list of pending/waiting/failed nodes).
-* Footer     — keybinds.
 
-Sudo: the password modal (``p``) captures it into RAM only; it is
-cleared on exit.  Never written anywhere, never shown in a log.
+Keybinds are deliberately minimal (r/s/x/d/Filter/Quit — no
+single-letter run-all/teardown/password), and there is no Footer:
+the inspector buttons carry the hints that remain.
+
+Sudo: the Sudo password button opens a modal that captures the
+password into RAM only; it is cleared on exit, and the engine also
+asks on demand when a sudo command runs.  Never written anywhere,
+never shown in a log.
 """
 
 import asyncio
@@ -32,7 +37,6 @@ from textual.events import Click, Key, Paste
 from textual.screen import ModalScreen
 from textual.widgets import (
     Button,
-    Footer,
     Header,
     Input,
     Label,
@@ -322,12 +326,9 @@ class TestRunnerApp(App[None]):
 
     BINDINGS = [
         ("r", "run_selected", "Run selected test / launch action"),
-        ("R", "run_all", "Run all tests"),
         ("s", "stop", "Stop test run / session"),
         ("x", "remove_session", "Remove stopped session record"),
-        ("t", "teardown", "Teardown fixtures"),
         ("d", "scan_fixtures", "Scan fixtures (detect)"),
-        ("p", "password", "Sudo password…"),
         ("/", "focus_filter", "Filter"),
         ("escape", "clear_filter", "Clear filter"),
         ("q", "quit_app", "Quit"),
@@ -623,7 +624,6 @@ class TestRunnerApp(App[None]):
                     "⏳ 0 pending", id="btn-pending", name="dyn-pending"
                 )
                 yield Static("", id="insp-status")
-        yield Footer()
 
     def on_mount(self) -> None:
         self._app_thread_id = threading.get_ident()
@@ -1165,17 +1165,15 @@ class TestRunnerApp(App[None]):
         buttons: list[tuple[str, str, str]] = []
         if selected == "dashboard":
             if not any_run:
-                buttons.append(
-                    ("dyn-primary", "▶▶ Run all tests  (R)", "success")
-                )
+                buttons.append(("dyn-primary", "▶▶ Run all tests", "success"))
             else:
                 buttons.append(
                     ("dyn-stop-run", "■ Stop test run  (s)", "error")
                 )
             buttons += [
-                ("dyn-teardown-all", "⤺ Teardown all fixtures  (t)", "warning"),
+                ("dyn-teardown-all", "⤺ Teardown all fixtures", "warning"),
                 ("dyn-scan", "◎ Scan fixtures (detect)  (d)", ""),
-                ("dyn-password", "🔑 Sudo password…  (p)", ""),
+                ("dyn-password", "🔑 Sudo password…", ""),
             ]
         elif selected.startswith("test:"):
             if node_running:
@@ -1217,7 +1215,7 @@ class TestRunnerApp(App[None]):
                 buttons.append(
                     ("dyn-primary", f"▶ Run group {short}  (r)", "success")
                 )
-                buttons.append(("dyn-run-all", "▶▶ Run all tests  (R)", ""))
+                buttons.append(("dyn-run-all", "▶▶ Run all tests", ""))
         elif selected.startswith("fixture:"):
             status = self.engine.nodes[selected].status
             # Stop/force-stop by pid exist only for a direct
@@ -1578,11 +1576,8 @@ class TestRunnerApp(App[None]):
                 "set (RAM only)" if self.engine.has_sudo_password else "not set"
             ),
             "",
-            "R  run all tests in series",
             "s  stop the test run / selected session",
-            "t  tear down all fixtures (confirm)",
             "d  scan fixtures with detect=",
-            "p  set/change sudo password",
             "",
             "New here? Open Pages in the sidebar for help.",
         ]

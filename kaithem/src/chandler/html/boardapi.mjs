@@ -1002,16 +1002,17 @@ so it is pretty much a "soft" approximate serialization.
 
 It mostly exists to allow tests to wait for previous actions.
 */
-export async function doSerialized(callback, timeout = 15_000) {
-  // Make sure the UI event we are probably trying to wait on
-  // has actually had a chnce to queue the promise we are looking for
-  await nextTick();
-  await new Promise((resolve) =>
-    setTimeout(() => {
-      resolve(0);
-    }, 0)
-  );
+/*
+Like doSerialized, but queues the callback immediately instead of first
+waiting for the DOM/promise queue.
 
+doSerialized() defers for two ticks before it captures the end of the
+chain, so a fire-and-forget call made from inside another serialized
+callback can be enqueued after that callback already finished, leaving a
+gap that anything waiting on the chain (like the tests) can slip into.
+Use this from code that already runs as part of the chain.
+*/
+export function enqueueSerialized(callback, timeout = 15_000) {
   //taking this then setting it have to happen in one atomic
   //block
   let previous = previousSerializedPromise.value;
@@ -1044,7 +1045,20 @@ export async function doSerialized(callback, timeout = 15_000) {
 
   const p = f();
   previousSerializedPromise.value = p;
-  return await p;
+  return p;
+}
+
+export async function doSerialized(callback, timeout = 15_000) {
+  // Make sure the UI event we are probably trying to wait on
+  // has actually had a chnce to queue the promise we are looking for
+  await nextTick();
+  await new Promise((resolve) =>
+    setTimeout(() => {
+      resolve(0);
+    }, 0)
+  );
+
+  return await enqueueSerialized(callback, timeout);
 }
 
 // Used for tests
@@ -1331,6 +1345,56 @@ function handleCueInfo(id, cue) {
 
 let downloadRequestId = ref('');
 
+/* Fixture class push/reply bookkeeping.
+
+Editing a fixture type sends the whole class to the server, and the server
+replies with the whole class again. Replies can be older than local state
+(the server answers with whatever it had when it processed the request), so
+applying them unconditionally can revert a newer edit that has not been
+written yet - which then gets persisted by the next push, permanently
+losing channels or channel types.
+
+Track how many writes we sent and how many replies we saw per fixture type:
+a reply is stale if a newer write is still outstanding, or if it does not
+match the last class we sent while writes are outstanding.
+*/
+const fixtureClassWrites = new Map();
+const fixtureClassReplies = new Map();
+const lastFixtureClassWrite = new Map();
+
+export function noteFixtureClassWrite(name, data) {
+  fixtureClassWrites.set(name, (fixtureClassWrites.get(name) || 0) + 1);
+  lastFixtureClassWrite.set(name, data);
+}
+
+function acceptFixtureClassReply(name, data) {
+  const sent = fixtureClassWrites.get(name) || 0;
+  const seen = (fixtureClassReplies.get(name) || 0) + 1;
+  fixtureClassReplies.set(name, seen);
+
+  // A write queued after this request was made is already newer than
+  // whatever the server is telling us.
+  if (sent > seen) {
+    return false;
+  }
+
+  // Reply to one of our own writes: if it is not what we sent, it was
+  // taken before a later local edit and would revert it.
+  if (sent > 0 && seen <= sent) {
+    const last = lastFixtureClassWrite.get(name);
+    if (last !== undefined && JSON.stringify(last) !== JSON.stringify(data)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function hasUnackedFixtureClassWrite(name) {
+  return (
+    (fixtureClassWrites.get(name) || 0) > (fixtureClassReplies.get(name) || 0)
+  );
+}
+
 let awaitMessageChecker = null;
 
 // Used by the UI to wait until we actually get a message
@@ -1547,12 +1611,21 @@ function _handleServerMessage(v) {
   } else if (c == 'ferrs') {
     ferrs.value = v[1];
   } else if (c == 'fixtureclasses') {
-    fixtureClasses.value = v[1];
+    const incoming = v[1] || {};
+    // Keep types with writes the server has not acknowledged yet
+    for (const name of Object.keys(fixtureClasses.value || {})) {
+      if (hasUnackedFixtureClassWrite(name)) {
+        incoming[name] = fixtureClasses.value[name];
+      }
+    }
+    fixtureClasses.value = incoming;
   } else if (c == 'fixtureclass') {
-    if (v[2] == null) {
-      old_vue_delete(fixtureClasses.value, v[1]);
-    } else {
-      old_vue_set(fixtureClasses.value, v[1], v[2]);
+    if (acceptFixtureClassReply(v[1], v[2])) {
+      if (v[2] == null) {
+        old_vue_delete(fixtureClasses.value, v[1]);
+      } else {
+        old_vue_set(fixtureClasses.value, v[1], v[2]);
+      }
     }
   } else if (c == 'fixtureAssignments') {
     fixtureAssignments.value = v[1];

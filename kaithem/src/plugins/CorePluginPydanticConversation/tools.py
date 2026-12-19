@@ -15,14 +15,17 @@ knows the API base and key.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import mimetypes
 import os
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
@@ -42,6 +45,8 @@ DEFAULT_TOOLS: tuple[str, ...] = ("time", "code_mode")
 ADMIN_WORKSPACE_TOOLS: tuple[str, ...] = (
     "time",
     "image_gen",
+    "song",
+    "video",
     "speech",
     "web_search",
     "web_fetch",
@@ -50,6 +55,13 @@ ADMIN_WORKSPACE_TOOLS: tuple[str, ...] = (
 
 #: How long a media generation request may take, in seconds.
 _MEDIA_TIMEOUT = 180.0
+
+#: Seconds between polls while a video generation job runs.  OpenRouter
+#: asks callers to poll every 10-30 seconds.
+_VIDEO_POLL_INTERVAL = 10.0
+
+#: Longest total wait for one video job, in seconds.
+_VIDEO_TIMEOUT = 600.0
 
 
 @dataclass
@@ -195,6 +207,55 @@ async def _post_bytes(
     if response.status_code >= 400:
         raise ModelRetry(
             f"Request to {path} failed ({response.status_code}): "
+            f"{response.text[:500]}"
+        )
+    return response.content
+
+
+async def _get_json(context: ToolContext, url: str) -> Any:
+    """GET an absolute URL as JSON, with the API key attached."""
+    async with httpx.AsyncClient(timeout=_MEDIA_TIMEOUT) as client:
+        response = await client.get(url, headers=_headers(context))
+    if response.status_code >= 400:
+        raise ModelRetry(
+            f"Request to {url} failed ({response.status_code}): "
+            f"{response.text[:500]}"
+        )
+    return response.json()
+
+
+def _checked_download_url(context: ToolContext, url: str) -> str:
+    """Validate a provider returned URL before attaching the API key.
+
+    Polling and download URLs come back absolute from the provider.
+    They must stay on the same origin as the configured API base, so a
+    compromised or mistaken response cannot receive our key.
+    """
+    base = urlparse(context.api_base)
+    target = urlparse(url)
+    if (target.scheme, target.netloc) != (base.scheme, base.netloc):
+        raise ModelRetry(
+            "The video provider returned a URL outside the configured "
+            f"API origin ({base.scheme}://{base.netloc}); refusing to "
+            "send the API key there."
+        )
+    return url
+
+
+async def _get_bytes(context: ToolContext, url: str) -> bytes:
+    """GET an absolute URL as bytes, with the API key attached.
+
+    Redirects are not followed, so the key can never be forwarded to a
+    different host by a redirect from the content endpoint.
+    """
+    _checked_download_url(context, url)
+    async with httpx.AsyncClient(timeout=_MEDIA_TIMEOUT) as client:
+        response = await client.get(
+            url, headers=_headers(context), follow_redirects=False
+        )
+    if response.status_code >= 400:
+        raise ModelRetry(
+            f"Request to {url} failed ({response.status_code}): "
             f"{response.text[:500]}"
         )
     return response.content
@@ -385,6 +446,214 @@ def _build_speech(context: ToolContext) -> Tool:
     )
 
 
+# -- song generation ------------------------------------------------------
+#
+# Music models such as Lyria return audio through chat completions, not
+# the speech endpoint: stream the reply and collect the base64 audio in
+# each ``delta.audio.data`` chunk.  Decode every chunk on its own before
+# joining, because joining the base64 text first corrupts the audio at
+# chunk boundaries that are not multiples of four characters.
+
+
+async def _stream_chat_audio(
+    context: ToolContext, payload: dict[str, Any]
+) -> bytes:
+    """Stream a chat completion and return the decoded audio bytes."""
+    url = context.api_base + "/chat/completions"
+    chunks: list[bytes] = []
+    async with httpx.AsyncClient(timeout=_MEDIA_TIMEOUT) as client:
+        async with client.stream(
+            "POST", url, json=payload, headers=_headers(context)
+        ) as response:
+            if response.status_code >= 400:
+                body = await response.aread()
+                raise ModelRetry(
+                    f"Request to /chat/completions failed "
+                    f"({response.status_code}): {body[:500]!r}"
+                )
+            async for line in response.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if not data or data == "[DONE]":
+                    continue
+                try:
+                    chunk = json.loads(data)
+                except ValueError:
+                    continue
+                if chunk.get("error"):
+                    raise ModelRetry(
+                        "The music model reported an error: "
+                        f"{str(chunk['error'])[:500]}"
+                    )
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                choice = choices[0]
+                if choice.get("finish_reason") == "error":
+                    raise ModelRetry(
+                        "The music model ended with an error.  "
+                        "Try a different prompt."
+                    )
+                audio = (choice.get("delta") or {}).get("audio") or {}
+                encoded = audio.get("data")
+                if isinstance(encoded, str) and encoded:
+                    chunks.append(base64.b64decode(encoded))
+    if not chunks:
+        raise ModelRetry("The music model returned no audio.")
+    return b"".join(chunks)
+
+
+def _build_song(context: ToolContext) -> Tool:
+    async def generate_song(prompt: str) -> str:
+        """Generate a song from a text prompt and save it in the workspace.
+
+        Args:
+            prompt: Description of the song to generate.  Include style,
+                tempo, instruments, vocals, and lyrics here when wanted,
+                for example "An upbeat indie-pop song at 118 BPM with
+                shimmering electric guitar and warm lead vocals singing
+                a chorus about driving along the coast at golden hour."
+        """
+        _require_workspace(context)
+        if not prompt.strip():
+            raise ModelRetry("A song prompt is required.")
+        model = ai.resolve_model("music")
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "modalities": ["audio", "text"],
+            "stream": True,
+        }
+        audio = await _stream_chat_audio(context, payload)
+        path = _write_bytes(context.workspace, "song.mp3", audio)
+        return json.dumps({"path": path, "model": model})
+
+    return Tool(
+        generate_song,
+        name="generate_song",
+        description=(
+            "Generate a song from a prompt and save it into the workspace."
+        ),
+    )
+
+
+# -- video generation -----------------------------------------------------
+#
+# Video generation is asynchronous: submit a job, poll the returned
+# polling URL until it completes, then download the result.  Parameters
+# such as duration are only sent when the caller supplies them, so the
+# same tool works with any model configured for the "video" tag; the
+# provider rejects values the chosen model does not support.
+
+
+async def _poll_video_job(
+    context: ToolContext, job: dict[str, Any]
+) -> dict[str, Any]:
+    """Poll one video job until it completes and return its final state."""
+    job_id = str(job.get("id") or "")
+    polling_url = str(job.get("polling_url") or "")
+    if not polling_url:
+        raise ModelRetry("The video provider returned no polling URL.")
+    _checked_download_url(context, polling_url)
+    deadline = time.monotonic() + _VIDEO_TIMEOUT
+    while True:
+        await asyncio.sleep(_VIDEO_POLL_INTERVAL)
+        state = await _get_json(context, polling_url)
+        if not isinstance(state, dict):
+            raise ModelRetry("The video provider returned invalid JSON.")
+        status = str(state.get("status") or "")
+        if status == "completed":
+            return state
+        if status in ("failed", "cancelled", "expired"):
+            detail = str(state.get("error") or status)
+            raise ModelRetry(
+                f"Video job {job_id} ended with status {status}: {detail[:500]}"
+            )
+        if time.monotonic() >= deadline:
+            raise ModelRetry(
+                f"Video job {job_id} did not finish within "
+                f"{_VIDEO_TIMEOUT:.0f} seconds (last status: "
+                f"{status or 'unknown'}).  It may still complete at "
+                "the provider."
+            )
+
+
+def _build_video(context: ToolContext) -> Tool:
+    async def generate_video(
+        prompt: str = "",
+        first_frame_image: str = "",
+        duration: int | None = None,
+        resolution: str = "",
+        aspect_ratio: str = "",
+        seed: int | None = None,
+    ) -> str:
+        """Generate a video and save it in the workspace.
+
+        This waits for the whole job to finish, which can take a
+        minute or more.
+
+        Args:
+            prompt: Text description of the scene and motion.
+            first_frame_image: Optional starting frame image, as a
+                workspace relative path or HTTP(S) URL.  Some video
+                models require one and animate it into a clip.
+            duration: Optional clip length in seconds.  Must be a
+                length the configured model supports.
+            resolution: Optional resolution such as "480p" or "720p".
+            aspect_ratio: Optional aspect ratio such as "16:9".
+            seed: Optional seed for reproducible generation.
+        """
+        _require_workspace(context)
+        if not prompt.strip() and not first_frame_image.strip():
+            raise ModelRetry(
+                "A video needs a prompt, a first frame image, or both."
+            )
+        model = ai.resolve_model("video")
+        payload: dict[str, Any] = {"model": model}
+        if prompt.strip():
+            payload["prompt"] = prompt
+        if first_frame_image.strip():
+            frame = _reference_part(context, first_frame_image)
+            frame["frame_type"] = "first_frame"
+            payload["frame_images"] = [frame]
+        if duration is not None:
+            payload["duration"] = duration
+        if resolution.strip():
+            payload["resolution"] = resolution.strip()
+        if aspect_ratio.strip():
+            payload["aspect_ratio"] = aspect_ratio.strip()
+        if seed is not None:
+            payload["seed"] = seed
+        job = await _post_json(context, "/videos", payload)
+        if not isinstance(job, dict):
+            raise ModelRetry("The video provider returned invalid JSON.")
+        finished = await _poll_video_job(context, job)
+        urls = finished.get("unsigned_urls") or []
+        if not urls:
+            raise ModelRetry("The completed video job has no download URL.")
+        video = await _get_bytes(context, str(urls[0]))
+        path = _write_bytes(context.workspace, "video.mp4", video)
+        result: dict[str, Any] = {
+            "path": path,
+            "model": model,
+            "job_id": str(finished.get("id") or job.get("id") or ""),
+        }
+        usage = finished.get("usage")
+        if isinstance(usage, dict) and usage.get("cost") is not None:
+            result["cost"] = usage["cost"]
+        return json.dumps(result)
+
+    return Tool(
+        generate_video,
+        name="generate_video",
+        description=(
+            "Generate a video from a prompt and save it into the "
+            "workspace.  Takes a minute or more."
+        ),
+    )
+
+
 # -- pydantic-ai provided tools -------------------------------------------
 
 
@@ -422,6 +691,25 @@ register_tool(
         label="Image generation",
         description="Generate images and save them in the workspace.",
         factory=_build_image_gen,
+    )
+)
+register_tool(
+    ToolSpec(
+        name="song",
+        label="Song generation",
+        description="Generate songs and save them in the workspace.",
+        factory=_build_song,
+    )
+)
+register_tool(
+    ToolSpec(
+        name="video",
+        label="Video generation",
+        description=(
+            "Generate videos and save them in the workspace.  "
+            "Generation takes a minute or more."
+        ),
+        factory=_build_video,
     )
 )
 register_tool(

@@ -2,8 +2,8 @@
 
 1. **Look at the Dashboard** (top of the sidebar). It shows the
    combined output of everything, plus pass/fail/blocked counts.
-2. **Press `R`** or the *Run all tests* button to run the whole
-   suite in series. Fixtures (servers, containers, virtual
+2. **Press the *Run all tests* button** (Dashboard) to run the
+   whole suite in series. Fixtures (servers, containers, virtual
    Bluetooth) come up fresh first; you will see nodes flip to
    `… pending: waiting for fixtures` immediately, then to
    `▶` while they run.
@@ -16,8 +16,8 @@
 4. **Stop:** `s` stops the current test run (or the selected
    action session when a session is selected).
 5. **Clean up:** fixtures deliberately stay **up** after a run so
-   you can poke at a failed server. Press `t` (with confirmation)
-   to tear them all down when done.
+   you can poke at a failed server. Use the Dashboard's
+   *Teardown all fixtures* button (with confirmation) when done.
 
 ## Reading the sidebar
 

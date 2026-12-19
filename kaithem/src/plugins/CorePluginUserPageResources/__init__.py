@@ -690,30 +690,30 @@ async def catch_all(
         fp = fp.removeprefix("/")
 
         try:
-            fp = fsutil.safe_join(page.folder, fp)
+            safe_fp = fsutil.safe_join(page.folder, fp)
         except ValueError:
             quart.abort(404)
 
-        module_folder_root = os.path.join(  # pragma: allow-unsafe-traversal -- module folder root / listdir entries under safe_join-validated fp
+        module_folder_root = os.path.join(  # pragma: allow-unsafe-traversal -- module folder root / listdir entries under safe_join-validated safe_fp
             modules_state.getModuleDir(module), "__filedata__"
         )
 
         # we need to reverse engineer the filename into a relative resource name
         # to use the preview plugins
-        selected_resource_name = os.path.relpath(fp, module_folder_root)
+        selected_resource_name = os.path.relpath(safe_fp, module_folder_root)
 
         rel_path = quart.request.path
         rel_path = rel_path.removesuffix("/")
 
         # We need to reverse engineer the filename into a relative resource name
 
-        if not os.path.exists(fp):
+        if not os.path.exists(safe_fp):
             return quart.Response(
                 '<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0"/>',
                 mimetype="image/svg+xml",
             )
 
-        if os.path.isdir(fp):
+        if os.path.isdir(safe_fp):
             if quart.request.args.get("thumbnail", "") == "true":
                 return quart.Response(
                     '<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0"/>',
@@ -727,14 +727,14 @@ async def catch_all(
             def get_listing():
                 entries = []
                 folders = []
-                for i in os.listdir(fp):
+                for i in os.listdir(safe_fp):
                     fn = os.path.join(
-                        fp, i
-                    )  # pragma: allow-unsafe-traversal -- module folder root / listdir entries under safe_join-validated fp
+                        safe_fp, i
+                    )  # pragma: allow-unsafe-traversal -- module folder root / listdir entries under safe_join-validated safe_fp
 
                     if os.path.isdir(
-                        os.path.join(fp, i)
-                    ):  # pragma: allow-unsafe-traversal -- module folder root / listdir entries under safe_join-validated fp
+                        os.path.join(safe_fp, i)
+                    ):  # pragma: allow-unsafe-traversal -- module folder root / listdir entries under safe_join-validated safe_fp
                         i = i + "/"
                         folders.append(
                             (
@@ -773,7 +773,7 @@ async def catch_all(
                 @copy_current_request_context
                 def f():
                     try:
-                        x = vignette.get_thumbnail(fp)
+                        x = vignette.get_thumbnail(safe_fp)
                         if x:
                             return x
                         else:
@@ -786,7 +786,7 @@ async def catch_all(
                 if x:
                     return await quart.send_file(
                         x
-                    )  # pragma: allow-unsafe-traversal -- x is thumbnail path for safe_join-validated fp
+                    )  # pragma: allow-unsafe-traversal -- x is thumbnail path for safe_join-validated safe_fp
                 else:
                     return quart.Response(
                         '<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0"/>',
@@ -795,8 +795,8 @@ async def catch_all(
 
             else:
                 return await quart.send_file(
-                    fp
-                )  # pragma: allow-unsafe-traversal -- fp is safe_join-validated above
+                    safe_fp
+                )  # pragma: allow-unsafe-traversal -- safe_fp is safe_join-validated above
 
     h.update(_headers(page))
     # Check HTTP Method
@@ -853,7 +853,7 @@ async def catch_all(
             h["Content-Disposition"] = f'attachment ; filename = "{e.f_name}"'
             x = await quart_app.send_file_range(
                 e.f_filepath
-            )  # pragma: allow-unsafe-traversal -- e.f_filepath is the safe_join-validated fp from catch_all above
+            )  # pragma: allow-unsafe-traversal -- e.f_filepath is the safe_join-validated safe_fp from catch_all above
             if isinstance(x, quart.Response):
                 x.headers.update(h)
                 return x

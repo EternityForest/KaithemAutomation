@@ -185,7 +185,8 @@ dev-run-bluetooth-test: # Run only the Bluetooth console Playwright test
 
 
 # Visual test dashboard (Textual TUI). Fixtures stay up after a run
-# for debugging; tear them down with `t` in the TUI or
+# for debugging; use the Dashboard's Teardown all fixtures button
+# in the TUI or
 # `make dev-teardown-test-fixtures`.
 dev-run-tests-ui: export IMAGE_PREFIX=localhost:5000/
 

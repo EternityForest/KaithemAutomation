@@ -9,7 +9,7 @@ test('test', async ({ page }) => {
 
   await login(page);
 
-  makeModule(page, 'test_presets');
+  await makeModule(page, 'test_presets');
 
   await page.setDefaultTimeout(15_000);
 
@@ -76,10 +76,8 @@ test('test', async ({ page }) => {
   await waitForTasks(page);
 
   await sleep(1000);
-  //TODO should not need to run twice??????
+
   await page.getByRole('button', { name: 'Add Channel' }).click();
-  await page.getByRole('button', { name: 'Add Channel' }).click();
-  await sleep(100);
 
   await waitForTasks(page);
   await sleep(1000);

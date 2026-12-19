@@ -4,11 +4,12 @@
 #   include = ["tests.d/makefile.toml"]
 #
 # Deliberately NOT ported (stay in the Makefile, where they
-# belong): dev-publish-to-pypi, dev-docker-upload-main-project
-# (credentials / publishing), dev-docker-clean-storage and
-# dev-clear-docker-production-cache (destructive prune/rm),
-# dev-install-system-dependencies / dev-install-dev-tools
-# (system-wide installs), and update (git pull).
+# belong): dev-install-system-dependencies / dev-install-dev-tools
+# (system-wide installs) and update (git pull). Publishing and
+# cache-cleaning WERE ported (see Publish/Clean below): confirm-env
+# asks via its own GUI, so piped (non-interactive) sessions work
+# exactly as in a terminal, and launching a Clean action is the
+# deliberate confirmation for the destructive ones.
 #
 # ${KAITHEM_VERSION} / ${DOCKER_BUILD_DIR} below come from the
 # [env] table in the root tests.toml.
@@ -76,6 +77,7 @@ cmd = "docker buildx create --name kaithem-multiarch-builder --driver docker-con
 name = "Build production docker images"
 category = "Build/Docker"
 description = "Multiarch bake + push to the local registry + pull (make dev-build-docker-production)"
+depends = "registry"
 cmd = """
 echo "Building docker cross platform images for Kaithem ${KAITHEM_VERSION}"
 cd ./docker
@@ -94,6 +96,7 @@ docker pull localhost:5000/cooperskeep/kaithem-dev:${KAITHEM_VERSION}
 name = "Build embedded-lab docker image"
 category = "Build/Docker"
 description = "Embedded-lab multiarch bake + push to the local registry + pull (make dev-build-embedded-lab-docker)"
+depends = "registry"
 cmd = """
 echo "Building docker cross platform images for Kaithem ${KAITHEM_VERSION}"
 cd ./docker
@@ -205,3 +208,60 @@ category = "Run"
 description = "Scalene profile of dev_run.py (make dev-scalene-profile; needs scalene installed)"
 cmd = "scalene --profile-all --use-virtual-time --cpu-sampling-rate=0.001 dev_run.py"
 interactive = true
+
+# ---------------------------------------------------------------- publish
+# Credentials stay in confirm-env's encrypted store; these actions
+# just unlock via its GUI prompt, exactly like the Makefile targets.
+
+[[actions]]
+name = "Publish to PyPi"
+category = "Publish"
+description = "Full release build (precondition), then twine upload via confirm-env (make dev-publish-to-pypi)"
+preconditions = ["Build project"]
+cmd = "confirm-env --provider kaithem-twine-upload --title \"Kaithem -> PyPi\" twine upload dist/*"
+
+[[actions]]
+name = "Publish docker image to Docker Hub"
+category = "Publish"
+description = "Upload the baked OCI tar to Docker Hub via confirm-env + skopeo (make dev-docker-upload-main-project; needs Build production docker images first)"
+cmd = """
+echo "Uploading image to Docker Hub for Kaithem ${KAITHEM_VERSION}"
+confirm-env --provider kaithem-dockerhub-upload --title "Kaithem -> Docker Hub" bash -c 'echo $DOCKER_PASSWORD | skopeo login -u $DOCKER_USERNAME --password-stdin docker.io'
+skopeo copy --multi-arch all oci-archive:docker-build/kaithem-${KAITHEM_VERSION}.tar docker://docker.io/cooperskeep/kaithem:${KAITHEM_VERSION} --dest-compress-format zstd
+echo "Upload complete"
+skopeo logout docker.io
+"""
+
+# ---------------------------------------------------------------- clean
+# Destructive by design; launching the action is the confirmation.
+
+[[actions]]
+name = "Reset multiarch builder completely"
+category = "Clean"
+description = "Prune ALL buildx cache on the default builder (--force: no prompt in a pipe session), remove and recreate the multiarch builder (make dev-clear-docker-production-cache). Does NOT remove the local bake cache — see Delete local bake cache"
+cmd = """
+BUILDX_BUILDER= docker buildx prune --all --force
+docker buildx rm kaithem-multiarch-builder || true
+docker buildx create --name kaithem-multiarch-builder --driver docker-container
+docker buildx inspect kaithem-multiarch-builder --bootstrap
+"""
+
+[[actions]]
+name = "Delete local bake cache"
+category = "Clean"
+description = "Remove the on-disk bake caches (.buildx-cache/, docker/.buildx-cache/) that buildx prune does not touch (type=local cache in docker-bake.hcl)"
+cmd = """
+du -sh .buildx-cache docker/.buildx-cache 2>/dev/null || true
+rm -rf .buildx-cache docker/.buildx-cache
+echo "After:"
+du -sh .buildx-cache docker/.buildx-cache 2>/dev/null || echo "(bake caches deleted)"
+"""
+
+[[actions]]
+name = "Remove compose containers and volumes"
+category = "Clean"
+description = "docker compose rm -f -v in docker/: removes the compose containers AND their volumes (make dev-docker-clean-storage)"
+cmd = """
+cd ./docker
+docker compose rm -f -v
+"""

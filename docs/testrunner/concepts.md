@@ -34,8 +34,9 @@ scans keep that state until teardown, instead of falling back
 to `unknown`.
 
 Fixtures are **not** torn down after a run (you may need to
-inspect a failed server). Tear down manually with `t`, or from
-the CLI (which tears down at the end unless `--leave-fixtures`).
+inspect a failed server). Tear them down with the Dashboard's
+*Teardown all fixtures* button, or from the CLI (which tears
+down at the end unless `--leave-fixtures`).
 
 While a fixture is `starting` (or `stopping`, after a stop signal
 was sent but before the process actually exits), the inspector

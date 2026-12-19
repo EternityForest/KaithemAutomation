@@ -53,16 +53,23 @@ async function logout(page: Page) {
     await page.getByRole('button', { name: 'Logout(' }).click();
 }
 
+async function moduleExists(page: Page, name: string) {
+  // Ask the server directly; reading this from the rendered page races with
+  // the page load and made module setup flaky.
+  const resp = await page.request.get(`${BASE}/modules`);
+  return (await resp.text()).includes(
+    `href="/modules/module/${encodeURIComponent(name)}"`
+  );
+}
+
 async function deleteModuleIfExist(page: Page, name: string) {
-    await page.goto(`${BASE}/index`);
+  await page.goto(`${BASE}/index`);
 
-    await page.getByRole('link', { name: 'Modules' }).click();
-
-    if (await page.getByText(name).isVisible()) {
-        await page.getByRole('link', { name: 'Delete' }).click();
-        await page.getByLabel('Name').fill(name);
-        await page.getByRole('button', { name: 'Submit' }).click();
-    }
+  if (await moduleExists(page, name)) {
+    await page.request.post(`${BASE}/modules/deletemoduletarget`, {
+      form: { name },
+    });
+  }
 }
 
 async function makeModule(page: Page, name: string) {
@@ -77,14 +84,13 @@ async function makeModule(page: Page, name: string) {
 }
 
 async function deleteModule(page: Page, name: string) {
-    await sleep(100); // Why???
-    await page.goto(`${BASE}/`);
+  await page.goto(`${BASE}/index`);
 
-    await page.getByRole('link', { name: 'Modules' }).click();
-    await page.getByRole('link', { name: 'Delete' }).click();
-    await page.getByLabel('Name').click();
-    await page.getByLabel('Name').fill(name);
-    await page.getByRole('button', { name: 'Submit' }).click();
+  if (await moduleExists(page, name)) {
+    await page.request.post(`${BASE}/modules/deletemoduletarget`, {
+      form: { name },
+    });
+  }
 }
 
 async function makeTagPoint(page: Page, module: string, name: string) {
@@ -109,7 +115,7 @@ async function makeTagPoint(page: Page, module: string, name: string) {
 
 async function chandlerBoardTemplate(page: Page, module: string) {
     //Make module
-    makeModule(page, module);
+    await makeModule(page, module);
 
     // Make chandler board
     await page.getByTestId('add-resource-button').click();

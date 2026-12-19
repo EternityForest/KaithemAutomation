@@ -243,15 +243,23 @@ async def test_tui_pilot(tmp_path: Path) -> None:
         await pilot.pause()
         box.value = ""
         await pilot.pause()
-        # Sudo modal opens and dismisses without a password.
-        await pilot.press("p")
+        # No R/t/p single-letter bindings and no Footer any more:
+        # those actions are reached via their inspector buttons.
+        keys = {key for key, _action, _desc in TestRunnerApp.BINDINGS}
+        assert keys.isdisjoint({"R", "t", "p"})
+        with pytest.raises(Exception):
+            app.query_one("Footer")
+        # Sudo modal (via the dashboard button's action) opens and
+        # dismisses without a password.
+        app.action_password()
         await pilot.pause()
         await pilot.press("escape")
         await pilot.pause()
         assert engine.has_sudo_password is False
         # Regression: running from the app thread must not raise
         # "call_from_thread must be run from a different thread".
-        await pilot.press("R")
+        # (Via the Run all button's action; there is no R key.)
+        app.action_run_all()
         await asyncio.sleep(1.5)
         await pilot.pause()
         assert app._selected == "dashboard"
@@ -1409,9 +1417,10 @@ run = "sleep 30"
         # Dashboard idle: Run all tests, no Stop.
         assert any("Run all tests" in s for s in labels())
         assert not any("Stop test run" in s for s in labels())
-        # Start a slow run via the keyboard, then buttons flip.
+        # Start a slow run via the Run all button action, then
+        # buttons flip.
         app._select_node("dashboard")
-        await pilot.press("R")
+        app.action_run_all()
         for _ in range(20):
             await asyncio.sleep(0.2)
             await pilot.pause()

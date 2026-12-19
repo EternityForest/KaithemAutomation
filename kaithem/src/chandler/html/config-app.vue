@@ -679,19 +679,7 @@
               Del
             </button>
           </div>
-          <button
-            v-on:click="
-              doSerialized(async () => {
-                fixtureClasses[selectedFixtureClass].channels.push({
-                  name: 'red',
-                  type: 'red',
-                });
-                pushfixture(selectedFixtureClass);
-              }, 10000)
-            "
-          >
-            Add Channel
-          </button>
+          <button v-on:click="addChannel()">Add Channel</button>
         </div>
       </section>
 
@@ -900,8 +888,8 @@ import {
   pushSettings,
   deleteUniverse,
   doSerialized,
-  setAwaitMessage,
-  awaitMessage,
+  enqueueSerialized,
+  noteFixtureClassWrite,
 } from './boardapi.mjs';
 
 import MediaBrowser from './media-browser.vue';
@@ -991,68 +979,70 @@ function getfixtureclass(i) {
 function addfixturetype() {
   let x = prompt('New Fixture Type Name:', selectedFixtureType.value);
   if (x) {
-    globalThis
-      .doSerialized(async () => {
-        old_vue_set(fixtureClasses.value, x, { channels: [] });
-        await fetch(
-          '/chandler/api/set-fixture-class/' +
-            encodeURIComponent(boardname.value) +
-            '/' +
-            encodeURIComponent(x),
-          {
-            method: 'PUT',
-            body: JSON.stringify(fixtureClasses.value[x]),
-          }
-        );
-        selectedFixtureType.value = x;
-      })
-      .catch(function (error) {
-        alert('Could not set fixture class: ' + error);
-      });
+    old_vue_set(fixtureClasses.value, x, { channels: [] });
+    selectedFixtureType.value = x;
+    pushfixture(x);
   }
 }
 function delfixturetype() {
   let x = confirm('Really delete?');
   if (x) {
     old_vue_delete(fixtureClasses.value, selectedFixtureType.value);
-    globalThis
-      .doSerialized(async () => {
-        await fetch(
-          '/chandler/api/rm-fixture-class/' +
-            encodeURIComponent(boardname.value) +
-            '/' +
-            encodeURIComponent(selectedFixtureType.value),
-          {
-            method: 'PUT',
-          }
-        );
-      })
-      .catch(function (error) {
-        alert('Could not remove fixture class: ' + error);
-      });
+    const name = selectedFixtureType.value;
     selectedFixtureType.value = '';
-  }
-}
-function pushfixture(i) {
-  globalThis
-    .doSerialized(async () => {
-      setAwaitMessage((m) => m[0] == 'fixtureclass' && m[1] == i);
-
+    noteFixtureClassWrite(name, null);
+    enqueueSerialized(async () => {
       await fetch(
-        '/chandler/api/set-fixture-class/' +
+        '/chandler/api/rm-fixture-class/' +
           encodeURIComponent(boardname.value) +
           '/' +
-          encodeURIComponent(i),
+          encodeURIComponent(name),
         {
           method: 'PUT',
-          body: JSON.stringify(fixtureClasses.value[i]),
         }
       );
-      await awaitMessage();
-    })
-    .catch(function (error) {
-      alert('Could not set fixture class: ' + error);
+    }).catch(function (error) {
+      alert('Could not remove fixture class: ' + error);
     });
+  }
+}
+
+/* Send the current state of a fixture class to the server.
+
+The body is snapshotted synchronously because a server reply that arrives
+while the write is queued must not end up in what we send, and the write is
+queued synchronously so it stays ordered with other local edits and shows
+up in the serialized chain the tests wait on.
+
+The request only resolves after the server applied the class, so there is
+no need to wait for the echoed websocket message.
+*/
+function pushfixture(i) {
+  const data = fixtureClasses.value[i];
+  if (data === undefined) {
+    return;
+  }
+  const body = JSON.stringify(data);
+  noteFixtureClassWrite(i, JSON.parse(body));
+  enqueueSerialized(async () => {
+    await fetch(
+      '/chandler/api/set-fixture-class/' +
+        encodeURIComponent(boardname.value) +
+        '/' +
+        encodeURIComponent(i),
+      {
+        method: 'PUT',
+        body,
+      }
+    );
+  }).catch(function (error) {
+    alert('Could not set fixture class: ' + error);
+  });
+}
+function addChannel() {
+  const type = selectedFixtureClass.value;
+  fixtureClasses.value[type].channels.push({ name: 'red', type: 'red' });
+  pushfixture(type);
 }
 
 function setFixtureAssignment(i, v) {
