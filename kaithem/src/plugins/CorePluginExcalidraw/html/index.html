@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Excalidraw</title>
+    <script>
+      // Excalidraw fetches canvas fonts from URLs relative to this path;
+      // the files are copied next to the built assets by a Vite plugin
+      // in vite.config.ts (copyExcalidrawFonts).
+      window.EXCALIDRAW_ASSET_PATH = "/static/vite/assets/";
+    </script>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+      }
+
+      #guide {
+        position: fixed;
+        min-height: 24vh;
+        top: 35vh;
+        right: 5vw;
+        z-index: 100;
+        border: 2px dotted;
+        box-sizing: content-box;
+        aspect-ratio: 16/9;
+        pointer-events: none;
+        display: none;
+        color: #97979770;
+        border-radius: 5px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="guide"></div>
+    <div id="app"></div>
+    <script type="module" src="../static/excalidraw.ts"></script>
+  </body>
+</html>

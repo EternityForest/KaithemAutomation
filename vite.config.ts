@@ -1,14 +1,40 @@
-import { dirname, resolve } from 'node:path';
+import fs from 'node:fs';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 import vue from '@vitejs/plugin-vue';
 // rollup.config.js
+const { dirname, resolve, sep } = path;
 const __dirname = dirname(fileURLToPath(import.meta.url));
+
+// Excalidraw loads its canvas fonts (Virgil, Excalifont, ...) at runtime
+// from EXCALIDRAW_ASSET_PATH-relative URLs (see the excalidraw html page),
+// which Vite does not bundle out of the package's prebuilt dist. Copy them
+// next to the emitted assets. Xiaolai (CJK fallback) is skipped: 13MB of
+// subsets for a fallback font; system fonts cover those glyphs.
+const copyExcalidrawFonts = {
+  name: 'copy-excalidraw-fonts',
+  apply: 'build' as const,
+  writeBundle() {
+    fs.cpSync(
+      resolve(
+        __dirname,
+        'node_modules/@excalidraw/excalidraw/dist/prod/fonts'
+      ),
+      resolve(__dirname, 'kaithem/data/static/vite/assets/fonts'),
+      {
+        recursive: true,
+        filter: (srcPath: string) =>
+          !srcPath.split(sep).includes('Xiaolai'),
+      }
+    );
+  },
+};
 
 export default defineConfig({
   base: '/static/vite/', // Use a relative base path
   assetsInclude: ['**/*.woff', '**/*.woff2'],
-  plugins: [vue()],
+  plugins: [vue(), copyExcalidrawFonts],
 
   define: {
     // Enable devtools in production
@@ -28,10 +54,10 @@ export default defineConfig({
       ],
 
       input: {
-        // excalidraw: resolve(
-        //   __dirname,
-        //   "kaithem/src/plugins/CorePluginExcalidraw/next/index.html"
-        // ),
+        excalidraw: resolve(
+          __dirname,
+          'kaithem/src/plugins/CorePluginExcalidraw/html/index.html'
+        ),
 
         alerts_component: resolve(
           __dirname,

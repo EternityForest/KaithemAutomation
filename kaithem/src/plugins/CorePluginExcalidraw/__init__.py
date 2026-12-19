@@ -19,15 +19,11 @@ from kaithem.api.web import (
     require,
 )
 from kaithem.api.web.dialogs import SimpleDialog
-from kaithem.src import fsutil
 
-t = os.path.join(os.path.dirname(__file__), "dist")
-
-
-@quart_app.route("/excalidraw-plugin/dist/<path:path>", methods=["GET", "POST"])
-async def excalidraw_dist(path: str = ""):
-    require("system_admin")
-    return await quart.send_file(fsutil.safe_join(t, path))
+# Vite-built editor page (see vite.config.ts entry "excalidraw").
+EDITOR_URL = (
+    "/static/vite/kaithem/src/plugins/CorePluginExcalidraw/html/index.html"
+)
 
 
 @quart_app.route("/excalidraw-plugin/quick_save", methods=["POST"])
@@ -65,7 +61,8 @@ async def excalidraw_edit():
         if not os.path.isfile(fn):
             url = ""
         return quart.redirect(
-            "/excalidraw-plugin/dist/main.html?resource="
+            EDITOR_URL
+            + "?resource="
             + quote_plus(quart.request.args["resource"], safe="")
             + "&module="
             + quote_plus(quart.request.args["module"], safe="")
@@ -112,7 +109,7 @@ def filter_excalidraw_resources(
 ) -> tuple[str, str] | None:
     if resource.endswith(".excalidraw.png"):
         s = (
-            f"/excalidraw-plugin/dist/main.html?module={quote_plus(module, safe='')}"
+            f"{EDITOR_URL}?module={quote_plus(module, safe='')}"
             + f"&resource={quote_plus(resource, safe='')}"
             + f"&load_file={quote_plus(admin_url_for_file_resource(module, resource), safe='')}"
         )
