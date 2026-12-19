@@ -1162,6 +1162,17 @@ class TestRunnerApp(App[None]):
         node = self.engine.nodes.get(selected)
         node_running = node is not None and node.status is Status.RUNNING
         any_run = self.engine.busy
+        if (
+            node_running
+            and not any_run
+            and selected.startswith(("test:", "group:"))
+        ):
+            # Safety net: a test/group node still RUNNING while no
+            # run holds the lock is stranded (an exception path
+            # missed settling it).  Offer Run again instead of
+            # only Stop, which has nothing to stop.  Fixtures are
+            # exempt: RUNNING is their resting state when up.
+            node_running = False
         buttons: list[tuple[str, str, str]] = []
         if selected == "dashboard":
             if not any_run:

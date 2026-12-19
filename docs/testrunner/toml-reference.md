@@ -91,7 +91,7 @@ in the TUI.
 | `run_many` | whole-group template; preferred when present |
 | `run` | alias used as both |
 | `depends` | fixtures this group needs |
-| `teardown_after` | fixtures to release after this group |
+| `teardown_after` | fixtures to release after a passing group, between phases of a run-all (left up on failure or at the end of the run, for debugging) |
 | `reportlog_file` | JSONL status file to tail live (`%sessionid` expands) |
 | `cleanup` | command at the end of every session of this group |
 | `parallel`, `exclusive` | validated; runs are serial in v1 |

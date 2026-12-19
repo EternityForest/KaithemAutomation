@@ -148,6 +148,123 @@ async def test_failure_status(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_teardown_after_skipped_on_failure(tmp_path: Path) -> None:
+    """A failed group leaves its teardown_after fixtures up.
+
+    Regression: teardown_after fired unconditionally, so a failure
+    tore the fixture down instead of leaving it for debugging.
+    """
+    config = _write(
+        tmp_path,
+        """
+[fixtures.base]
+detect = "test -f base.flag"
+background = "touch base.flag; sleep 30"
+teardown = "rm -f base.flag"
+
+[testgroups.failtd]
+run = "exit 3"
+depends = "base"
+teardown_after = ["base"]
+
+[testgroups.after]
+run = "echo after"
+""",
+    )
+    engine = Engine(config)
+    try:
+        assert await engine.run_groups(["failtd", "after"]) is False
+        assert (tmp_path / "base.flag").exists()
+        assert engine.nodes["fixture:base"].status is Status.RUNNING
+        assert engine.nodes["group:after"].status is Status.PASSED
+        assert engine.busy is False
+    finally:
+        await engine.teardown_all()
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_teardown_after_pass_between_groups(tmp_path: Path) -> None:
+    """Passed group mid-sequence still tears down; last group doesn't."""
+    config = _write(
+        tmp_path,
+        """
+[fixtures.base]
+detect = "test -f base.flag"
+background = "touch base.flag; sleep 30"
+teardown = "rm -f base.flag"
+
+[testgroups.passtd]
+run = "echo ok"
+depends = "base"
+teardown_after = ["base"]
+
+[testgroups.plain]
+run = "echo plain"
+""",
+    )
+    engine = Engine(config)
+    try:
+        assert await engine.run_groups(["passtd", "plain"]) is True
+        assert not (tmp_path / "base.flag").exists()
+        assert engine.nodes["fixture:base"].status is Status.STOPPED
+        # As the last (only) group, teardown_after is skipped too:
+        # fixtures stay up after the run, as after any other run.
+        assert await engine.run_groups(["passtd"]) is True
+        assert (tmp_path / "base.flag").exists()
+        assert engine.nodes["fixture:base"].status is Status.RUNNING
+    finally:
+        await engine.teardown_all()
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_sudo_refused_settles_nodes(tmp_path: Path) -> None:
+    """_run_command raising (sudo refused) must not strand RUNNING.
+
+    Regression: the test node stayed RUNNING forever after such a
+    failure, so the TUI kept showing only a Stop button for it.
+    """
+    config = _write(
+        tmp_path,
+        """
+[testgroups.priv]
+pattern = "t_*.py"
+run_one = { cmd = "echo as-root %f", sudo = "root" }
+""",
+    )
+    engine = Engine(config)  # no sudo provider -> RunError on spawn
+    assert await engine.run_groups(["priv"]) is False
+    assert engine.busy is False
+    assert engine.nodes["group:priv"].status is Status.FAILED
+    assert engine.nodes["test:priv:t_one.py"].status is Status.FAILED
+    assert engine.nodes["test:priv:t_two.py"].status is not Status.RUNNING
+    await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_tui_stranded_running_node_offers_run(tmp_path: Path) -> None:
+    """Safety net: RUNNING test/group node + idle engine -> Run buttons."""
+    from testrunner.app import TestRunnerApp
+
+    config = _write(tmp_path)
+    engine = Engine(config)
+    app = TestRunnerApp(engine)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        assert await engine.run_groups(["echo"]) is True
+        assert engine.busy is False
+        for node_id in ("test:echo:t_one.py", "group:echo"):
+            engine.nodes[node_id].status = Status.RUNNING  # stranded
+            app._select_node(node_id)
+            await pilot.pause()
+            names = {bid for bid, _label, _v in app._context_buttons()}
+            assert "dyn-primary" in names, node_id
+            assert "dyn-stop-run" not in names, node_id
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_stop_kills_run(tmp_path: Path) -> None:
     config = _write(
         tmp_path,

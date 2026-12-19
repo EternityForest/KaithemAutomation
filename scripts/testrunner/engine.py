@@ -1508,14 +1508,29 @@ class Engine:
             self._mark_stopping(node, "teardown running")
         if teardown is not None:
             self._emit("line", node_id, "[stopping]")
-            code = await self._run_command(
-                _cmd_text(teardown),
-                node_id,
-                self._fixture_env(name),
-                command_sudo(teardown),
-                float(fixture.get("timeout", DEFAULT_TIMEOUT)),
-                track=False,
-            )
+            try:
+                code = await self._run_command(
+                    _cmd_text(teardown),
+                    node_id,
+                    self._fixture_env(name),
+                    command_sudo(teardown),
+                    float(fixture.get("timeout", DEFAULT_TIMEOUT)),
+                    track=False,
+                )
+            except Exception:
+                # e.g. sudo refused: settle instead of stranding
+                # the fixture STOPPING forever (mirrors the
+                # bring-up settle in _ensure_fixture_locked).
+                proc = self._bg.pop(name, None)
+                if proc is not None and proc.returncode is None:
+                    await self._kill_group(proc)
+                    await proc.wait()
+                self._bg_fresh.discard(name)
+                self._stop_requested.discard(node_id)
+                self._finish_fixture(
+                    node, started, 1, Status.FAILED, stamp=False
+                )
+                raise
             ok = code == 0
         proc = self._bg.pop(name, None)
         if proc is not None and proc.returncode is None:
@@ -2225,7 +2240,14 @@ class Engine:
                     await asyncio.wait_for(watcher, timeout=5)
                 except (TimeoutError, asyncio.CancelledError):
                     watcher.cancel()
-            await self._run_cleanup_locked(group_name, sessionid)
+            try:
+                await self._run_cleanup_locked(group_name, sessionid)
+            except Exception as error:  # noqa: BLE001 - settle below regardless
+                self._emit(
+                    "line",
+                    f"group:{group_name}",
+                    f"[cleanup failed] {error}",
+                )
             # Files the reporter never mentioned (no reportlog_file,
             # or the run died early) keep their queued/begin state;
             # clear leftovers so the tree never sticks on "pending".
@@ -2263,20 +2285,27 @@ class Engine:
                 if existing is not None:
                     existing.failures = []
             command = self.config.expand(run_many, group, sessionid=sessionid)
-            code = await self._run_command(
-                command,
-                group_node.node_id,
-                env,
-                command_sudo(run_many),
-                timeout,
-                attempts=SUDO_MAX_ATTEMPTS if command_sudo(run_many) else 1,
-            )
+            try:
+                code = await self._run_command(
+                    command,
+                    group_node.node_id,
+                    env,
+                    command_sudo(run_many),
+                    timeout,
+                    attempts=SUDO_MAX_ATTEMPTS if command_sudo(run_many) else 1,
+                )
+            except Exception:
+                # e.g. sudo refused: settle instead of stranding
+                # the group RUNNING (its buttons would never return).
+                self._finish(group_node, started, 1)
+                raise
             self._finish(group_node, started, code)
             ok = code == 0
             self._attribute_run_many(group_name, code)
         else:
             run_one = group.get("run_one", group.get("run"))
             if run_one is None:
+                self._finish(group_node, started, 1)
                 raise RunError(f"group {group_name} has no run command")
             if not all_files and group.get("pattern") is not None:
                 self._emit(
@@ -2284,24 +2313,35 @@ class Engine:
                 )
                 self._finish(group_node, started, 0)
                 return True
-            for name in all_files:
-                tid = f"test:{group_name}:{name}"
-                node = self.nodes.get(tid)
-                if node is None:
-                    node = NodeState(tid, name)
-                    self.nodes[tid] = node
-                node.failures = []
-                file_started = self._begin(node)
-                command = self.config.expand(
-                    run_one, group, [name], sessionid=sessionid
-                )
-                code = await self._run_command(
-                    command, tid, env, command_sudo(run_one), timeout
-                )
-                self._finish(node, file_started, code)
-                ok = ok and code == 0
-                if self._stopped:
-                    break
+            try:
+                for name in all_files:
+                    tid = f"test:{group_name}:{name}"
+                    node = self.nodes.get(tid)
+                    if node is None:
+                        node = NodeState(tid, name)
+                        self.nodes[tid] = node
+                    node.failures = []
+                    file_started = self._begin(node)
+                    command = self.config.expand(
+                        run_one, group, [name], sessionid=sessionid
+                    )
+                    try:
+                        code = await self._run_command(
+                            command, tid, env, command_sudo(run_one), timeout
+                        )
+                    except Exception:
+                        # Settle the file (and below, the group)
+                        # instead of stranding them RUNNING.
+                        self._finish(node, file_started, 1)
+                        raise
+                    self._finish(node, file_started, code)
+                    ok = ok and code == 0
+                    if self._stopped:
+                        break
+            except Exception:
+                if group_node.status is Status.RUNNING:
+                    self._finish(group_node, started, 1)
+                raise
             self._finish(group_node, started, 0 if ok else 1)
         return ok
 
@@ -2334,7 +2374,9 @@ class Engine:
     ) -> bool:
         """Run groups in order, ensuring fixtures fresh first.
 
-        Honors each group's teardown_after between groups.  Returns
+        Honors each group's teardown_after between groups, but
+        only after a passed group with more groups to follow;
+        otherwise the fixtures are left up for debugging.  Returns
         True if everything passed.
         """
         async with self._lock:
@@ -2387,8 +2429,30 @@ class Engine:
                 ok = ok and passed
                 after = self.config.groups[group_name].get("teardown_after", [])
                 if after:
-                    for dep in reversed(self.config.fixture_order(list(after))):
-                        await self._fixture_teardown_locked(dep)
+                    deps = list(
+                        reversed(self.config.fixture_order(list(after)))
+                    )
+                    # teardown_after releases fixtures *between*
+                    # phases of a run-all sequence: only after a
+                    # passed group with more groups to follow.  On
+                    # failure (or at the end of the run) leave them
+                    # up for debugging, as after any other run.
+                    if passed and index + 1 < len(group_names):
+                        for dep in deps:
+                            await self._fixture_teardown_locked(dep)
+                    else:
+                        reason = (
+                            "group failed or was stopped"
+                            if not passed
+                            else "end of run"
+                        )
+                        for dep in deps:
+                            self._emit(
+                                "line",
+                                f"fixture:{dep}",
+                                f"[left up for debugging; "
+                                f"teardown_after skipped ({reason})]",
+                            )
                 if self._stopped or (fail_fast and not passed):
                     # Remaining groups will never run: say so in place.
                     remaining = group_names[index + 1 :]
