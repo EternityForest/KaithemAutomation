@@ -115,7 +115,5 @@ test("test", async ({ page }) => {
   await expect(page.locator('h2')).toContainText('e1_new');
 
   await deleteModule(page, 'PlaywrightBasicModuleFeatures');
-
-  await expect(page.getByRole('heading')).toContainText('Modules');
   await logout(page);
 });

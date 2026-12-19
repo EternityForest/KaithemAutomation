@@ -5,7 +5,8 @@ Unit tests mock the podman subprocess seams.  The hello-world test at
 the bottom is a real integration test (skipped without a podman
 binary): it pulls from the web once, verifies the background cache
 export, forces a failing migration, verifies the storage wipe, and
-verifies reinstall from cache and then from the web again.
+verifies reinstall from cache, from the web again, and from a cache
+re-populated by an ``oci-archive:`` transport pull.
 """
 
 import os
@@ -264,6 +265,76 @@ def test_pull_image_schedules_cache_export(sandbox, monkeypatch):
     assert scheduled == ["docker.io/library/alpine:latest"]
 
 
+def _restore_real_scheduler(monkeypatch):
+    """Undo the sandbox recorder; real scheduler, but no worker thread."""
+    monkeypatch.setattr(
+        podman_util, "_schedule_cache_export", _REAL_SCHEDULE_CACHE_EXPORT
+    )
+    monkeypatch.setattr(podman_util, "_cache_worker_started", True)
+    podman_util._cache_export_pending.clear()
+    podman_util._cache_export_event.clear()
+
+
+def test_local_ref_for_export_extracts_ref_from_transports():
+    ref = "ghcr.io/kljensen/hello-world-http:latest"
+    cases = {
+        ref: ref,
+        f"oci-archive:/workspace/x.tar:{ref}": ref,
+        "oci-archive:/workspace/x.tar": None,
+        f"docker://{ref}": ref,
+        f"containers-storage:{ref}": ref,
+        f"containers-storage:oci-archive:/workspace/x.tar:{ref}": ref,
+        "localhost:5000/foo/bar:latest": "localhost:5000/foo/bar:latest",
+        "oci-archive:rel.tar:docker.io/library/alpine:3.19": (
+            "docker.io/library/alpine:3.19"
+        ),
+    }
+    for given, expected in cases.items():
+        assert podman_util._local_ref_for_export(given) == expected, given
+
+
+def test_pull_image_schedules_export_under_installed_ref(sandbox, monkeypatch):
+    """Pulling by transport must schedule export of the installed ref.
+
+    Regression: ``podman pull oci-archive:<path>:<ref>`` succeeded but
+    scheduled export of the transport string, so the background export
+    ran ``containers-storage:oci-archive:...`` and podman rejected it.
+    """
+    _root, _scheduled = sandbox
+    _restore_real_scheduler(monkeypatch)
+    _FakeAlert.instances.clear()
+    monkeypatch.setattr(podman_util.alerts, "Alert", _FakeAlert)
+    monkeypatch.setattr(podman_util, "_podman_quick_run", lambda *args: "")
+    monkeypatch.setattr(podman_util, "list_images", list)
+    ref = "ghcr.io/kljensen/hello-world-http:latest"
+    try:
+        podman_util.pull_image(f"oci-archive:/workspace/x.tar:{ref}")
+        assert podman_util._cache_export_pending == {ref}
+    finally:
+        podman_util._cache_export_pending.clear()
+        podman_util._cache_export_event.clear()
+
+
+def test_pull_image_schedules_export_for_ref_less_oci_archive(
+    sandbox, monkeypatch
+):
+    """Ref-less ``oci-archive:<path>``: export under the name it installs."""
+    _root, _scheduled = sandbox
+    _restore_real_scheduler(monkeypatch)
+    _FakeAlert.instances.clear()
+    monkeypatch.setattr(podman_util.alerts, "Alert", _FakeAlert)
+    monkeypatch.setattr(podman_util, "_podman_quick_run", lambda *args: "")
+    ref = "ghcr.io/kljensen/hello-world-http:latest"
+    snapshots = iter([[], [{"id": "2", "names": [ref]}]])
+    monkeypatch.setattr(podman_util, "list_images", lambda: next(snapshots))
+    try:
+        podman_util.pull_image("oci-archive:/workspace/x.tar")
+        assert podman_util._cache_export_pending == {ref}
+    finally:
+        podman_util._cache_export_pending.clear()
+        podman_util._cache_export_event.clear()
+
+
 def test_add_image_tag_schedules_export_for_new_tag(sandbox, monkeypatch):
     _root, scheduled = sandbox
     ensured: list[str] = []
@@ -336,6 +407,28 @@ def test_export_image_to_cache_failure_leaves_no_partial(sandbox, monkeypatch):
     destination = Path(podman_util.oci_cache_path("hello-world", "amd64"))
     assert not destination.exists()
     assert not list(destination.parent.glob("*.part-*"))
+
+
+def test_export_image_file_pushes_local_ref_to_oci_archive(monkeypatch):
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(
+        podman_util,
+        "_podman_quick_run",
+        lambda *args: calls.append(args) or "",
+    )
+    ref = "ghcr.io/kljensen/hello-world-http:latest"
+
+    podman_util._export_image_file(ref, "/tmp/x.tar.part")
+
+    assert calls == [
+        (
+            "push",
+            "--compression-format",
+            "zstd:chunked",
+            f"containers-storage:{ref}",
+            f"oci-archive:/tmp/x.tar.part:{ref}",
+        )
+    ]
 
 
 def test_schedule_cache_export_dedupes_pending(sandbox, monkeypatch):
@@ -787,6 +880,34 @@ def test_podman_migration_wipe_and_reinstall_hello_world(monkeypatch):
         podman_util.ensure_image("hello-world")
         assert "Hello from Docker!" in run_hello()
         wait_for_cache()
+
+        # 5. Pulling by an oci-archive transport installs under its
+        #    reference, and the background export must populate the
+        #    cache under that name -- not under the transport string.
+        transport_tar = root / "transport.tar"
+        shutil.copyfile(cache_path, transport_tar)
+        podman_util.remove_image("docker.io/library/hello-world:latest")
+        assert not cache_path.exists()
+        podman_util.pull_image(
+            f"oci-archive:{transport_tar}:docker.io/library/hello-world:latest"
+        )
+        assert "Hello from Docker!" in run_hello()
+        cache_path = wait_for_cache()
+
+        # Reinstall from that cache entry, not the web.
+        podman_util._podman_quick_run(
+            "rmi", "docker.io/library/hello-world:latest"
+        )
+        with monkeypatch.context() as isolated:
+            isolated.setattr(
+                podman_util,
+                "_pull_image",
+                lambda image: (_ for _ in ()).throw(
+                    AssertionError("web pull used despite cache hit")
+                ),
+            )
+            podman_util.ensure_image("hello-world")
+        assert "Hello from Docker!" in run_hello()
     finally:
         if was_setup_done:
             podman_util._setup_done.set()

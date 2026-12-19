@@ -13,13 +13,14 @@
 | [`ResourceType`](#kaithem.api.resource_types.ResourceType)                           | Allows creating new resource types.   |
 |--------------------------------------------------------------------------------------|---------------------------------------|
 | [`ResourceTypeRuntimeObject`](#kaithem.api.resource_types.ResourceTypeRuntimeObject) |                                       |
+| [`BasicResourceType`](#kaithem.api.resource_types.BasicResourceType)                 | Allows creating new resource types.   |
 
 ## Functions
 
-| [`mutable_copy_resource`](#kaithem.api.resource_types.mutable_copy_resource)(→ dict[str, Any])                        | Given an immutable resource, return a mutable copy           |
-|-----------------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------|
-| [`register_resource_type`](#kaithem.api.resource_types.register_resource_type)(resource_type)                         |                                                              |
-| [`resource_type_from_schema`](#kaithem.api.resource_types.resource_type_from_schema)(resource_type, title, icon, ...) | Create a new resource type from a JSON schema, and an object |
+| [`mutable_copy_resource`](#kaithem.api.resource_types.mutable_copy_resource)(→ dict[str, Any])            | Given an immutable resource, return a mutable copy           |
+|-----------------------------------------------------------------------------------------------------------|--------------------------------------------------------------|
+| [`register_resource_type`](#kaithem.api.resource_types.register_resource_type)(resource_type)             |                                                              |
+| [`resource_type_from_schema`](#kaithem.api.resource_types.resource_type_from_schema)(→ BasicResourceType) | Create a new resource type from a JSON schema, and an object |
 
 ## Module Contents
 
@@ -142,6 +143,17 @@ Gets old resource obj, must return new
 Called when loaded from disk, or otherwise
 created for the first time.
 
+#### after_create(module: str, resource: str, data: ResourceDictType)
+
+Called only when a user creates the resource interactively.
+
+Unlike [`on_load()`](#kaithem.api.resource_types.ResourceType.on_load) this is *not* called when a module is
+loaded, imported from a zip, or otherwise restored from disk, so
+it is the right place for one-off side effects such as creating a
+companion resource.  It is called with the modules lock released
+and any exception it raises is logged and swallowed so it can
+never break the create transaction.
+
 #### on_finished_loading(module: str | None)
 
 Called with module name when every resource
@@ -202,7 +214,34 @@ data back.
 
 ### kaithem.api.resource_types.ResourceTypeRuntimeObjectTypeVar
 
-### kaithem.api.resource_types.resource_type_from_schema(resource_type: str, title: str, icon: str, schema: dict[str, Any] | collections.abc.Callable[[], dict[str, Any]], runtime_object_cls: type[ResourceTypeRuntimeObjectTypeVar], default: dict[str, Any] = {}, blurb: collections.abc.Callable[[ResourceTypeRuntimeObjectTypeVar, str, str], str] | str = '')
+### *class* kaithem.api.resource_types.BasicResourceType(type: str, mdi_icon: str = '', schema: dict[str, Any] | None = None, priority: int | float = 50.0, title: str = '')
+
+Bases: [`ResourceType`](#kaithem.api.resource_types.ResourceType)
+
+Allows creating new resource types.
+Data keys starting with “resource” are reserved.
+
+ALL top level keys must be snake_case.
+In fact, when loading modules,
+things will be automatically converted,
+for legacy reason.
+
+Types with lower priority will load first
+
+Schema is a JSON schema, representing a dict,
+and is optional.
+
+mdi must be an icon name from:
+[https://pictogrammers.com/library/mdi/](https://pictogrammers.com/library/mdi/)
+
+Create an instance of this or a subclass,
+then add it to resource_types.
+
+Once created, deleting them is not supported.
+
+#### runtime_objects *: dict[tuple[str, str], Any]*
+
+### kaithem.api.resource_types.resource_type_from_schema(resource_type: str, title: str, icon: str, schema: dict[str, Any] | collections.abc.Callable[[], dict[str, Any]], runtime_object_cls: type[ResourceTypeRuntimeObjectTypeVar], default: dict[str, Any] = {}, blurb: collections.abc.Callable[[ResourceTypeRuntimeObjectTypeVar, str, str], str] | str = '', after_create: collections.abc.Callable[[ResourceTypeRuntimeObjectTypeVar, str, str], None] | None = None, create_page: collections.abc.Callable[[str, str], str] | None = None, priority: int | float = 50.0) → [BasicResourceType](#kaithem.api.resource_types.BasicResourceType)
 
 Create a new resource type from a JSON schema, and an object
 : that represents the runtime state of the resource.
@@ -214,3 +253,14 @@ The class must have a close() method.
 
 blurb(obj, module, resource) will be passed the runtime object
 and must return some HTML for the module page.
+
+after_create(obj, module, resource) is called, with the runtime
+object, only when a user creates the resource interactively.  It is
+not called when a module is loaded or imported from a zip.
+
+create_page(module, path), when given, replaces the default schema
+create dialog.  It may return any page (or a redirect) that posts
+back to the create target.
+
+Lower `priority` values load first, so a resource type that depends
+on another at load time should use a higher number.

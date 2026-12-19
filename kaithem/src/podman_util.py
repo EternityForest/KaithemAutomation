@@ -150,20 +150,33 @@ _REGISTRIES_CONF = os.path.join(CONF_DIR, "registries.conf")
 # Podman's runtime dir.  ``/tmp`` is available in containers where
 # ``/run/user/<uid>`` is missing, and avoids the podman resolution bug seen
 # with ``/dev/shm`` on some hosts.  A test or host runner can override it.
-PODMAN_RUNTIME_DIR = os.environ.get(
-    "KAITHEM_PODMAN_RUNTIME_DIR", "/tmp/kaithem-podman-run"
-)
+# In test mode it must also be per-process (under CONF_DIR, like the conf
+# files): /tmp and /dev are bind-mounted shared between the host and the
+# dev container, so a fixed path would make both sides share one runroot
+# (libpod locks, overlay run state, netns), corrupting each other's
+# storage state -- the same isolation problem CONF_DIR already solves.
+if os.environ.get("KAITHEM_IS_TESTING") == "y":
+    PODMAN_RUNTIME_DIR = os.environ.get(
+        "KAITHEM_PODMAN_RUNTIME_DIR",
+        os.path.join(CONF_DIR, "podman-run"),
+    )
+    PODMAN_TMP_DIR = os.path.join(CONF_DIR, "libpod-run")
+else:
+    PODMAN_RUNTIME_DIR = os.environ.get(
+        "KAITHEM_PODMAN_RUNTIME_DIR", "/tmp/kaithem-podman-run"
+    )
+    PODMAN_TMP_DIR = "/dev/shm/kaithem-libpod-run"
 
 os.makedirs(PODMAN_RUNTIME_DIR, exist_ok=True)
-os.makedirs("/dev/shm/kaithem-libpod-run", exist_ok=True)
+os.makedirs(PODMAN_TMP_DIR, exist_ok=True)
 os.chmod(PODMAN_RUNTIME_DIR, 0o700)
-os.chmod("/dev/shm/kaithem-libpod-run", 0o700)
+os.chmod(PODMAN_TMP_DIR, 0o700)
 
 
 CONTAINER_CONF_CONTENT = """
 [engine]
 cgroup_manager = "cgroupfs"
-tmpdir = "/dev/shm/kaithem-libpod-run"
+tmpdir = "{tmpdir}"
 image_copy_tmp_dir = "{image_copy_tmp_dir}"
 
 """
@@ -223,7 +236,9 @@ def _write_storage_conf(storage_path: str) -> None:
     os.makedirs(IMAGE_TMP_DIR, exist_ok=True)
     ensure_content(
         _CONTAINERS_CONF,
-        CONTAINER_CONF_CONTENT.format(image_copy_tmp_dir=IMAGE_TMP_DIR),
+        CONTAINER_CONF_CONTENT.format(
+            tmpdir=PODMAN_TMP_DIR, image_copy_tmp_dir=IMAGE_TMP_DIR
+        ),
     )
 
     assert_integrity()
@@ -382,6 +397,47 @@ def normalize_image_name(image: str) -> str:
         parts = ["docker.io", *parts]
     repo = "/".join(parts)
     return f"{repo}@{digest}" if digest else f"{repo}:{tag}"
+
+
+# Transports whose remainder is ``<path>[:<reference>]``.
+_PATH_TRANSPORTS = (
+    "oci-archive:",
+    "docker-archive:",
+    "oci:",
+    "dir:",
+    "tarball:",
+)
+
+
+def _local_ref_for_export(image: str) -> str | None:
+    """Local reference ``image`` installs, for cache-export scheduling.
+
+    A pull may name a transport instead of a plain reference, e.g.
+    ``oci-archive:/path/to.tar:ghcr.io/example/app:latest`` or
+    ``docker://ghcr.io/example/app:latest``.  Podman installs the
+    *reference* part locally, so that is what must be exported to the
+    cache; scheduling the transport string itself would export
+    ``containers-storage:oci-archive:...``, which podman rejects.
+    Returns ``None`` for a path transport carrying no reference
+    (``oci-archive:/path/to.tar``): the installed name is then only
+    known from local storage after the pull.
+    """
+    ref = image.strip()
+    while ref:
+        if ref.startswith("containers-storage:"):
+            ref = ref.removeprefix("containers-storage:").strip()
+            continue
+        if ref.startswith("docker://"):
+            ref = ref.removeprefix("docker://").strip()
+            continue
+        for transport in _PATH_TRANSPORTS:
+            if ref.startswith(transport):
+                _path, sep, remainder = ref[len(transport) :].partition(":")
+                if not sep:
+                    return None
+                return remainder.strip() or None
+        return ref
+    return None
 
 
 _UNSAFE_CACHE_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
@@ -814,9 +870,35 @@ def _image_exists(image: str) -> bool:
     return r.returncode == 0
 
 
+def _image_names_by_id() -> dict[str, set[str]]:
+    """Snapshot of local images as ``{image id: {names}}`` ({} on error)."""
+    try:
+        return {entry["id"]: set(entry["names"]) for entry in list_images()}
+    except Exception:
+        logger.debug("Could not snapshot local images", exc_info=True)
+        return {}
+
+
+def _schedule_new_or_uncached_exports(before: dict[str, set[str]]) -> None:
+    """Schedule cache exports for names introduced since ``before``.
+
+    Also schedules names whose cache entry is missing, covering a
+    pull/archive replacing an existing image under the same name.
+    """
+    to_schedule: set[str] = set()
+    for image_id, names in _image_names_by_id().items():
+        to_schedule.update(names - before.get(image_id, set()))
+        for name in names:
+            if not os.path.isfile(oci_cache_path(name)):
+                to_schedule.add(name)
+    for name in sorted(to_schedule):
+        _schedule_cache_export(name)
+
+
 def _pull_image(image: str) -> None:
     """Pull the image if missing, raising an info alert while downloading."""
     image = resolve_image_name(image)
+    before = _image_names_by_id()
 
     alert = alerts.Alert(
         f"podman_pull_{image}",
@@ -835,7 +917,13 @@ def _pull_image(image: str) -> None:
         alert.clear()
         # Refresh the portable cache copy in the background; a failure
         # there must not fail this pull.
+        # ``_schedule_cache_export`` resolves transport references
+        # (``oci-archive:<path>:<ref>``, ``docker://<ref>``...) to the
+        # local reference they install; the snapshot pass additionally
+        # covers ref-less transports, whose installed name is only
+        # known from local storage after the pull.
         _schedule_cache_export(image)
+        _schedule_new_or_uncached_exports(before)
 
 
 def _load_archive(path: str) -> str:
@@ -906,8 +994,12 @@ _cache_worker_started = False
 def _schedule_cache_export(image: str) -> None:
     """Export ``image`` to the OCI cache in the background (coalesced)."""
     global _cache_worker_started
+    local_ref = _local_ref_for_export(image)
+    if local_ref is None:
+        logger.debug("Skipping cache export for %s: no local reference", image)
+        return
     try:
-        normalized = normalize_image_name(image)
+        normalized = normalize_image_name(local_ref)
     except ValueError:
         return
     with _cache_export_lock:
@@ -1123,27 +1215,9 @@ def load_image(path: str) -> str:
     if not path:
         raise ValueError("Archive path must be provided")
 
-    def snapshot() -> dict[str, set[str]]:
-        try:
-            return {entry["id"]: set(entry["names"]) for entry in list_images()}
-        except Exception:
-            logger.debug("Could not snapshot images around load", exc_info=True)
-            return {}
-
-    before = snapshot()
+    before = _image_names_by_id()
     output = _load_archive(path)
-    to_schedule: set[str] = set()
-    for image_id, names in snapshot().items():
-        for name in names - before.get(image_id, set()):
-            to_schedule.add(name)
-        # An archive replacing an existing image under the same name
-        # introduces no new names; still (re)populate a missing cache
-        # entry for it.
-        for name in names:
-            if not os.path.isfile(oci_cache_path(name)):
-                to_schedule.add(name)
-    for name in sorted(to_schedule):
-        _schedule_cache_export(name)
+    _schedule_new_or_uncached_exports(before)
     return output
 
 

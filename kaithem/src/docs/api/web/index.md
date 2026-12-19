@@ -24,12 +24,25 @@
 | [`render_html_string`](#kaithem.api.web.render_html_string)(body[, title])                        | Given a string raw html, render it in completed page, with header and footer        |
 | [`add_asgi_app`](#kaithem.api.web.add_asgi_app)(prefix, app[, permission])                        | Mount an ASGI application to handle all URLs matching the prefix                    |
 | [`add_wsgi_app`](#kaithem.api.web.add_wsgi_app)(prefix, app[, permission])                        | Mount a WSGI application to handle all URLs matching the prefix                     |
+| [`add_path_app`](#kaithem.api.web.add_path_app)(→ None)                                           | Mount a dynamic ASGI application to handle every request whose                      |
+| [`remove_path_app`](#kaithem.api.web.remove_path_app)(→ None)                                     | Unmount an application previously added with add_path_app.                          |
+| [`lookup_path_app`](#kaithem.api.web.lookup_path_app)(→ Any | None)                               | Return the application mounted for `path`, or None.                                 |
 | [`add_module_plugin_link`](#kaithem.api.web.add_module_plugin_link)(link, destination)            | Add a link to module pages. Destination must be an absolute URL with no params      |
 | [`add_file_resource_link`](#kaithem.api.web.add_file_resource_link)([filter])                     | Add a link to every file resource if filter matches                                 |
 | [`add_file_resource_preview_plugin`](#kaithem.api.web.add_file_resource_preview_plugin)([filter]) | Add a preview box to every file resource if filter matches                          |
 | [`user`](#kaithem.api.web.user)(→ str)                                                            | asgi: The ASGI scope object that is currently active, required if                   |
 | [`has_permission`](#kaithem.api.web.has_permission)(→ bool)                                       | Return True if the user accessing the current web request                           |
 | [`require`](#kaithem.api.web.require)(permission)                                                 | Raise an exception if the user accessing the current web request in a Quart context |
+| [`admin_only_page`](#kaithem.api.web.admin_only_page)([permission])                               | Decorator factory: require `permission`, login-redirect on failure.                 |
+| [`admin_only_api`](#kaithem.api.web.admin_only_api)([permission])                                 | Decorator factory: require `permission`, JSON error on failure.                     |
+| [`admin_only`](#kaithem.api.web.admin_only)(→ F)                                                  | Full-trust code: only legal inside an `@authenticator` body.                        |
+| [`authenticator`](#kaithem.api.web.authenticator)(→ F)                                            | Meta-decorator: `f` is a decorator that authenticates its target.                   |
+| [`no_untrusted`](#kaithem.api.web.no_untrusted)(→ F)                                              | Cannot accept untrusted input (a taint sink).                                       |
+| [`public_endpoint`](#kaithem.api.web.public_endpoint)(→ F)                                        | Externally accessible endpoint: inputs are untrusted by default.                    |
+| [`returns_untrusted`](#kaithem.api.web.returns_untrusted)(→ F)                                    | Returns an untrusted value.                                                         |
+| [`router`](#kaithem.api.web.router)(→ F)                                                          | Meta-decorator: `f` is a router; its targets are public endpoints.                  |
+| [`sanitizer`](#kaithem.api.web.sanitizer)(→ F)                                                    | Returns a sanitized version of (some of) its untrusted arguments.                   |
+| [`unauthenticated`](#kaithem.api.web.unauthenticated)(→ F)                                        | Intentionally open endpoint (public or custom-protected).                           |
 
 ## Package Contents
 
@@ -119,6 +132,32 @@ Mount an ASGI application to handle all URLs matching the prefix
 
 Mount a WSGI application to handle all URLs matching the prefix
 
+### kaithem.api.web.add_path_app(prefix: str, app: Any) → None
+
+Mount a dynamic ASGI application to handle every request whose
+path is exactly `prefix` or starts with `prefix` followed by a
+slash (for example `"/apps/myapp"`).  The longest matching prefix
+wins, so more specific mounts take precedence.
+
+Unlike [`add_asgi_app()`](#kaithem.api.web.add_asgi_app), which is only consulted once when the
+server starts, this can be called at any time.  The mount is released
+either with [`remove_path_app()`](#kaithem.api.web.remove_path_app) or automatically when nothing
+references `app` any more.
+
+### kaithem.api.web.remove_path_app(prefix: str, app: Any) → None
+
+Unmount an application previously added with add_path_app.
+
+Does nothing if the prefix is not currently mapped to the given app.
+
+### kaithem.api.web.lookup_path_app(path: str) → Any | None
+
+Return the application mounted for `path`, or None.
+
+Chooses the longest registered prefix that matches; a prefix matches
+when the path equals it or continues past it with a `/` boundary, so
+a mount at `/apps/app` never captures `/apps/app2`.
+
 ### kaithem.api.web.add_module_plugin_link(link: str, destination: str)
 
 Add a link to module pages. Destination must be an absolute URL with no params
@@ -165,3 +204,77 @@ and specify a scope, or specify a user directly.
 
 Raise an exception if the user accessing the current web request in a Quart context
 does not have the permssion specified
+
+### kaithem.api.web.admin_only_page(permission: str = 'system_admin')
+
+Decorator factory: require `permission`, login-redirect on failure.
+
+Page-style counterpart of [`admin_only_api()`](#kaithem.api.web.admin_only_api).  On failure the
+`KaithemUserPermissionError` propagates to the global handler in
+`quart_app`, which redirects to the login page and back — right
+for browser pages, wrong for JSON APIs consumed by iframes/clients.
+
+Usage:
+
+```default
+@admin_only_page()
+async def handler(...): ...
+
+@admin_only_page("view_admin_info")
+def handler(...): ...
+```
+
+### kaithem.api.web.admin_only_api(permission: str = 'system_admin')
+
+Decorator factory: require `permission`, JSON error on failure.
+
+API-style counterpart of [`admin_only_page()`](#kaithem.api.web.admin_only_page).  Unauthenticated
+callers get `401 {"error": "not_logged_in"}`; authenticated users
+lacking the permission get `403 {"error": "forbidden"}`.  Never
+redirects, so iframe/API callers can render the failure themselves.
+
+Usage:
+
+```default
+@admin_only_api()
+async def handler(...): ...
+
+@admin_only_api("chandler_operator")
+def handler(...): ...
+```
+
+### kaithem.api.web.admin_only(f: F) → F
+
+Full-trust code: only legal inside an `@authenticator` body.
+
+On a handler this means params are untainted.  Prefer
+`admin_only_page`/`admin_only_api` from `kaithem.api.web`,
+which actually perform the check.
+
+### kaithem.api.web.authenticator(f: F) → F
+
+Meta-decorator: `f` is a decorator that authenticates its target.
+
+### kaithem.api.web.no_untrusted(f: F) → F
+
+Cannot accept untrusted input (a taint sink).
+
+### kaithem.api.web.public_endpoint(f: F) → F
+
+Externally accessible endpoint: inputs are untrusted by default.
+
+### kaithem.api.web.returns_untrusted(f: F) → F
+
+Returns an untrusted value.
+
+### kaithem.api.web.router(f: F) → F
+
+Meta-decorator: `f` is a router; its targets are public endpoints.
+
+### kaithem.api.web.sanitizer(f: F) → F
+
+Returns a sanitized version of (some of) its untrusted arguments.
+
+### kaithem.api.web.unauthenticated(f: F) → F
+
+Intentionally open endpoint (public or custom-protected).

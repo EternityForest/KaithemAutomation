@@ -60,11 +60,13 @@ Add a checkbox
 
 #### file_input(name: str = 'file', , title: str | None = None, disabled=None)
 
-Add a file upload input. Name it ‘file’ and name an input ‘filename’  to auto link them.
+Add a file upload input. Name it ‘file’ and name
+an input ‘filename’  to auto link them.
 
 #### code_editor(name: str = 'file', , language: str, title: str | None = None, disabled=None, default='')
 
-Add a file upload input. Name it ‘file’ and name an input ‘filename’  to auto link them.
+Add a file upload input.
+Name it ‘file’ and name an input ‘filename’  to auto link them.
 
 #### selection(name: str, , options: list[str], default='', title: str | None = None, disabled=None)
 
@@ -74,8 +76,9 @@ Add a select element
 
 Add a submit button
 
-#### json_editor(name: str, schema: dict[str, Any], default: dict[str, Any] = {})
+#### json_editor(name: str, schema: dict[str, Any], default: dict[str, Any] | list[Any] = {})
 
 #### render(target: str, hidden_inputs: dict[str, str | int | float] | None = None)
 
-The form will target the given URL and have all the keys and values in hidden inputs
+The form will target the given URL and have all the keys
+and values in hidden inputs

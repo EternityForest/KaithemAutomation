@@ -59,6 +59,11 @@ export class PresentationAdmin extends LitElement {
   private statusIsError = false;
   private loading = false;
   private savingSettings = false;
+  /** Settings stay disabled until the first config arrives, so a keystroke
+   * made during the load cannot be overwritten when it resolves. */
+  private configLoaded = false;
+  /** True once a settings draft is edited; a refresh must not clobber it. */
+  private settingsDirty = false;
   private busy = false;
   /** The embedded viewer is opt-in: it downloads the whole PPTX engine. */
   private previewLoaded = false;
@@ -120,9 +125,12 @@ export class PresentationAdmin extends LitElement {
     this.requestUpdate();
     try {
       const config = await getConfig(this.ref);
+      this.configLoaded = true;
       this.screenTitle = config.title;
-      this.titleDraft = config.title;
-      this.viewPermission = config.view_permission;
+      if (!this.settingsDirty) {
+        this.titleDraft = config.title;
+        this.viewPermission = config.view_permission;
+      }
       if (includeFiles) {
         this.files = await listFiles(this.ref);
         this.bookmarks = await listBookmarks(this.ref);
@@ -173,6 +181,7 @@ export class PresentationAdmin extends LitElement {
       });
       this.screenTitle = title;
       this.titleDraft = title;
+      this.settingsDirty = false;
       this.setStatus('Settings saved');
     } catch (error) {
       this.setError(`Could not save settings: ${errorMessage(error)}`);
@@ -470,11 +479,13 @@ export class PresentationAdmin extends LitElement {
 
   private updateTitle(event: Event): void {
     this.titleDraft = (event.target as HTMLInputElement).value;
+    this.settingsDirty = true;
     this.requestUpdate();
   }
 
   private updateViewPermission(event: Event): void {
     this.viewPermission = (event.target as HTMLInputElement).value;
+    this.settingsDirty = true;
     this.requestUpdate();
   }
 
@@ -631,6 +642,7 @@ export class PresentationAdmin extends LitElement {
               <input
                 data-testid="admin-title-input"
                 type="text"
+                ?disabled="${!this.configLoaded || this.savingSettings}"
                 .value="${this.titleDraft}"
                 @input="${this.updateTitle}"
               >
@@ -641,6 +653,7 @@ export class PresentationAdmin extends LitElement {
                 data-testid="admin-view-permission"
                 type="text"
                 placeholder="e.g. system_admin"
+                ?disabled="${!this.configLoaded || this.savingSettings}"
                 .value="${this.viewPermission}"
                 @input="${this.updateViewPermission}"
               >
@@ -652,7 +665,7 @@ export class PresentationAdmin extends LitElement {
             <button
               class="ps-primary"
               data-testid="admin-save-settings"
-              ?disabled="${this.savingSettings}"
+              ?disabled="${!this.configLoaded || this.savingSettings}"
               @click="${this.saveSettings}"
             >
               ${this.savingSettings ? 'Saving…' : 'Save settings'}

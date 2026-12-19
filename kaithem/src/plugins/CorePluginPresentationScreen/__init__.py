@@ -769,10 +769,11 @@ async def presentation_delete_file(module: str, resource: str, filename: str):
 
 @api_bp.route("/config/<module>/<resource>", methods=["GET"])
 async def presentation_get_config(module: str, resource: str):
-    error = _check_admin()
+    # Readable by anyone who may view the screen (open by default);
+    # writing stays admin-only.  _check_view_access still 403s when locked.
+    data, error = _check_view_access(module, resource)
     if error is not None:
         return error
-    data = _resource_data(module, resource)
     if data is None:
         return quart.jsonify({"error": "not_found"}), 404
     return quart.jsonify(

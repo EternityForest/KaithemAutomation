@@ -492,4 +492,6 @@ class TestConfigApi:
 
         client = quart_app.app.test_client(use_cookies=True)
         response = await client.get(f"/bluetooth/api/devices/{ADDRESS}/config")
-        assert response.status_code == 403
+        # Unauthenticated guests get 401 from admin_only_api; 403 is
+        # reserved for authenticated users lacking the permission.
+        assert response.status_code == 401
