@@ -39,6 +39,24 @@ def build_index(
             refined.append(known if known is not None else lock)
         info.entry_locks = tuple(refined)
 
+    # A bare key registered without scope (e.g. an annotation seen
+    # where the class stack was unknown) must not override a scoped
+    # constructor identity: prefer a known scoped entry when one
+    # exists for the same receiver name.
+    for key in list(collected.locks):
+        if "::" in key:
+            continue
+        scoped_variants = [
+            lock
+            for scoped_key, lock in collected.locks.items()
+            if scoped_key.endswith(f"::{key}")
+        ]
+        known_scoped = [
+            lock for lock in scoped_variants if lock.kind != "unknown"
+        ]
+        if known_scoped and collected.locks[key].kind == "unknown":
+            collected.locks[key] = known_scoped[0]
+
     # Extract events with the complete lock registry.
     for path, tree in trees.items():
         _extract_from_tree(tree, path, config, collected)

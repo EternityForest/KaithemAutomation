@@ -10,6 +10,10 @@ from typing import override
 # Lock classification values stored on a LockInfo.
 KIND_SYNC = "sync"
 KIND_ASYNC = "async"
+# Semaphores are counting permits, not ownership locks: acquire/release
+# may happen on different threads, and holding a permit is not mutex
+# ownership.  Exempt from LOCK_LEAK / LOCK_REACQUIRE / lock-order edges.
+KIND_SEMAPHORE = "semaphore"
 KIND_UNKNOWN = "unknown"
 
 
@@ -18,18 +22,31 @@ class LockId:
     """A lock identity: where it lives, not which instance.
 
     ``key`` is a dotted receiver (``self._lock``, ``obj.lock``,
-    ``_global_lock``) or a family key (``locks[]``) for container
-    accesses.  Different instances of the same class share a key when
-    receiver expressions collide (``self.lock``); that is a deliberate
-    may-analysis over-approximation.
+    ``_global_lock``), class-scoped as ``<path>:<Class>::self._lock``
+    for ``self.*`` attributes, or a family key (``locks[]``) for
+    container accesses.  Different instances of the same class share
+    a key when receiver expressions collide (``self.lock``); that is
+    a deliberate may-analysis over-approximation.
     """
 
     key: str
-    kind: str = KIND_UNKNOWN  # sync | async | unknown
+    kind: str = KIND_UNKNOWN  # sync | async | semaphore | unknown
     reentrant: bool = False
 
     def family(self) -> LockId:
         return LockId(self.key, self.kind, self.reentrant)
+
+    @property
+    def display(self) -> str:
+        """Human-readable name: scoped keys show as ``Class.attr``."""
+        if "::" in self.key:
+            head, _, tail = self.key.partition("::")
+            # head is ``<path>`` or ``<path>:<Class>``
+            if ":" in head:
+                _, _, klass = head.rpartition(":")
+                return f"{klass}.{tail}" if klass else tail
+            return tail
+        return self.key
 
 
 @dataclass(frozen=True)

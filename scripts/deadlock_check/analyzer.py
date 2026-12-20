@@ -107,7 +107,7 @@ class Analyzer:
         functions = collected.functions
         self._findings = []
 
-        self._check_leaks(functions)
+        self._check_leaks(collected, functions)
         entry_sets, order_edges, thread_edges, direct_sync_calls = (
             self._run_state_graph(collected)
         )
@@ -144,13 +144,24 @@ class Analyzer:
 
     # -- leak check ----------------------------------------------------------
 
-    def _check_leaks(self, functions: dict[str, FunctionInfo]) -> None:
+    def _check_leaks(
+        self, collected: Collected, functions: dict[str, FunctionInfo]
+    ) -> None:
+        locks = collected.locks
         for info in functions.values():
             deltas = getattr(info, "exit_deltas", [])
             for kind, site, leaked in deltas:
                 if not leaked:
                     continue
                 for key in sorted(leaked):
+                    known = locks.get(key)
+                    # Semaphores are permits, not owned locks: exiting
+                    # with a permit held has no leaked-lock semantics.
+                    if (
+                        known is not None
+                        and known.kind == model.KIND_SEMAPHORE
+                    ):
+                        continue
                     self._emit(
                         "LOCK_LEAK",
                         _SEVERITY_ERROR,
@@ -278,17 +289,29 @@ class Analyzer:
         for event in info.events:
             if event.kind == "acquire" and event.lock is not None:
                 held_key = event.lock.key
-                for held_lock in sorted(held):
-                    if held_lock == held_key:
-                        continue
-                    edge = (held_lock, held_key)
-                    if edge not in order_edges:
-                        order_edges[edge] = LockOrderWitness(
-                            site=event.site, chain=chain
+                acquired_known = locks.get(held_key, event.lock)
+                # Semaphore permits have no owner and no lock order:
+                # they neither form order edges nor self-deadlock.
+                is_semaphore = (
+                    acquired_known.kind == model.KIND_SEMAPHORE
+                )
+                if not is_semaphore:
+                    for held_lock in sorted(held):
+                        if held_lock == held_key:
+                            continue
+                        held_known = locks.get(
+                            held_lock, model.LockId(held_lock)
                         )
+                        if held_known.kind == model.KIND_SEMAPHORE:
+                            continue
+                        edge = (held_lock, held_key)
+                        if edge not in order_edges:
+                            order_edges[edge] = LockOrderWitness(
+                                site=event.site, chain=chain
+                            )
                 # Re-acquire of a non-reentrant lock already held.
-                if held_key in held:
-                    known = locks.get(held_key, event.lock)
+                if held_key in held and not is_semaphore:
+                    known = acquired_known
                     if not known.reentrant:
                         self._emit_reacquire(info, event, known, chain)
                 held.add(held_key)
@@ -356,7 +379,7 @@ class Analyzer:
         self._emit(
             "LOCK_REACQUIRE",
             _SEVERITY_ERROR,
-            f"{known.key} re-acquired in {info.name}() while already "
+            f"{known.display} re-acquired in {info.name}() while already "
             f"held by this task/thread ({kind_note})",
             event.site,
             detail=(
@@ -497,7 +520,11 @@ class Analyzer:
                 "dead code, or entered only via callbacks/"
                 "registration the analyser cannot see)."
             )
-            lines = [f"lock-order cycle: {' -> '.join(cycle)}", reach_note]
+            cycle_display = [_lock_display(name) for name in cycle]
+            lines = [
+                f"lock-order cycle: {' -> '.join(cycle_display)}",
+                reach_note,
+            ]
             seen_pairs: set[tuple[str, str]] = set()
             for src, dst in zip(cycle, cycle[1:]):
                 if (src, dst) in seen_pairs:
@@ -506,13 +533,14 @@ class Analyzer:
                 witness = order_edges.get((src, dst))
                 if witness is not None:
                     lines.append(
-                        f"  {src} -> {dst}: acquired at {witness.site} "
+                        f"  {_lock_display(src)} -> {_lock_display(dst)}: "
+                        f"acquired at {witness.site} "
                         f"(via {' -> '.join(_short(n) for n in witness.chain)})"
                     )
             self._emit(
                 "LOCK_ORDER_CYCLE",
                 _SEVERITY_ERROR,
-                f"inconsistent lock order: {' -> '.join(cycle)}",
+                f"inconsistent lock order: {' -> '.join(cycle_display)}",
                 site,
                 detail="\n".join(lines),
             )
@@ -639,6 +667,10 @@ class Analyzer:
 
 def _short(qname: str) -> str:
     return qname.split(":", 1)[-1]
+
+
+def _lock_display(key: str) -> str:
+    return model.LockId(key).display
 
 
 def _has_pragma(source: str, line: int) -> bool:

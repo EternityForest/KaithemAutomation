@@ -765,3 +765,192 @@ def test_fanout_cap_drops_ubiquitous_names(tmp_path: Path) -> None:
         "        get()\n",
     )
     assert _by_code(findings, "LOCK_REACQUIRE") == []
+
+
+# -- scoped lock identities (regression) ----------------------------------
+
+
+def test_rlock_not_poisoned_by_other_class_lock(tmp_path: Path) -> None:
+    # Regression: ``self.lock`` merged across classes ANDed
+    # reentrancy, so an RLock in one class was reported as a
+    # non-reentrant Lock because another class used Lock().
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+
+class A:
+    def __init__(self):
+        self.lock = threading.RLock()
+
+    def helper(self):
+        with self.lock:
+            pass
+
+    def entry(self):
+        with self.lock:
+            self.helper()
+
+class B:
+    def __init__(self):
+        self.lock = threading.Lock()
+
+    def helper(self):
+        with self.lock:
+            pass
+
+    def entry(self):
+        with self.lock:
+            self.helper()
+""",
+    )
+    reacquire = _by_code(findings, "LOCK_REACQUIRE")
+    # Only B (plain Lock) is a genuine self-deadlock; A is clean.
+    assert reacquire
+    assert all("B" in finding.message or "helper" in finding.message
+               for finding in reacquire)
+    assert not any(
+        "A." in finding.message for finding in reacquire
+    )
+
+
+def test_module_global_lock_not_merged_across_files(tmp_path: Path) -> None:
+    # Same-name module globals in different files are distinct locks.
+    (tmp_path / "one.py").write_text(
+        "import threading\n"
+        "lock = threading.RLock()\n"
+        "def helper():\n"
+        "    with lock:\n"
+        "        pass\n"
+        "def entry():\n"
+        "    with lock:\n"
+        "        helper()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "two.py").write_text(
+        "import threading\n"
+        "lock = threading.Lock()\n"
+        "def helper():\n"
+        "    with lock:\n"
+        "        pass\n"
+        "def entry():\n"
+        "    with lock:\n"
+        "        helper()\n",
+        encoding="utf-8",
+    )
+    collected, sources = build_index(
+        [tmp_path / "one.py", tmp_path / "two.py"], Config()
+    )
+    findings = Analyzer().analyze(collected, sources)
+    reacquire = _by_code(findings, "LOCK_REACQUIRE")
+    paths = {str(f.site.path) for f in reacquire}
+    assert any(p.endswith("two.py") for p in paths)
+    assert not any(p.endswith("one.py") for p in paths)
+
+
+# -- semaphores ------------------------------------------------------------
+
+
+def test_semaphore_is_not_an_ownership_lock(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+wake = threading.Semaphore(0)
+
+def consumer():
+    while True:
+        wake.acquire(timeout=10)
+        work()
+
+def work():
+    pass
+
+def producer():
+    wake.release()
+""",
+    )
+    assert _by_code(findings, "LOCK_LEAK") == []
+    assert _by_code(findings, "LOCK_REACQUIRE") == []
+
+
+def test_semaphore_nested_acquire_is_not_reacquire(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+sem = threading.Semaphore(2)
+
+def entry():
+    with sem:
+        with sem:
+            pass
+""",
+    )
+    assert _by_code(findings, "LOCK_REACQUIRE") == []
+
+
+# -- context manager pairing / guarded acquires -----------------------------
+
+
+def test_enter_exit_lock_pairing_is_not_a_leak(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+
+class Ctx:
+    def __init__(self):
+        self._lock = threading.RLock()
+
+    def __enter__(self):
+        if not self._lock.acquire(timeout=1):
+            raise RuntimeError("locked")
+        return self
+
+    def __exit__(self, *a):
+        self._lock.release()
+""",
+    )
+    assert _by_code(findings, "LOCK_LEAK") == []
+
+
+def test_failed_acquire_guard_raise_is_not_a_leak(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+lock = threading.RLock()
+
+def entry():
+    if lock.acquire(timeout=1):
+        try:
+            pass
+        finally:
+            lock.release()
+    else:
+        raise RuntimeError("busy")
+""",
+    )
+    assert _by_code(findings, "LOCK_LEAK") == []
+
+
+def test_guarded_acquire_raise_inside_guard_is_not_a_leak(
+    tmp_path: Path,
+) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+lock = threading.RLock()
+
+def entry():
+    if not lock.acquire(timeout=1):
+        raise RuntimeError("busy")
+    try:
+        pass
+    finally:
+        lock.release()
+""",
+    )
+    assert _by_code(findings, "LOCK_LEAK") == []

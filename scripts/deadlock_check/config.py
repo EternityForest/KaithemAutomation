@@ -39,7 +39,7 @@ JsonObject: TypeAlias = dict[str, JsonValue]
 
 ANY_VALUE = "*"
 
-_LOCK_KINDS = frozenset({"sync", "async"})
+_LOCK_KINDS = frozenset({"sync", "async", "semaphore"})
 
 _CONFIG_KEYS = frozenset(
     {
@@ -154,7 +154,9 @@ def builtin_patterns() -> tuple[LockPattern, ...]:
     """
     return (
         LockPattern("Lock", "async", module="asyncio"),
-        LockPattern("Semaphore", "async", module="asyncio"),
+        LockPattern("Semaphore", "semaphore", module="asyncio"),
+        LockPattern("Semaphore", "semaphore", module="threading"),
+        LockPattern("BoundedSemaphore", "semaphore", module="threading"),
         LockPattern("Lock", "sync", module="threading"),
         LockPattern("Lock", "sync", module="_thread"),
         LockPattern("RLock", "sync", module="threading", reentrant=True),
@@ -167,8 +169,8 @@ def builtin_patterns() -> tuple[LockPattern, ...]:
         ),
         LockPattern("Lock", "sync"),
         LockPattern("RLock", "sync", reentrant=True),
-        LockPattern("Semaphore", "sync"),
-        LockPattern("BoundedSemaphore", "sync"),
+        LockPattern("Semaphore", "semaphore"),
+        LockPattern("BoundedSemaphore", "semaphore"),
     )
 
 

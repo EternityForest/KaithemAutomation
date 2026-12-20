@@ -7,8 +7,13 @@ companion ``route_taint`` analyser:
 * A lock is created where a constructor call matches a
   :class:`~deadlock_check.config.LockPattern`.  The variable that
   receives it (plain name, ``self.attr``, ``obj.attr``, subscript-free
-  assignments) becomes its identity.  Annotations alone
-  (``self._lock: threading.Lock``) register the identity as
+  assignments) becomes its identity.  ``self.attr`` identities are
+  scoped by the enclosing class (``<path>:<Class>::self.attr``) so a
+  ``threading.Lock`` in one class cannot silently turn a
+  ``threading.RLock`` in another into a non-reentrant lock; usages
+  resolve to the scoped identity when the enclosing class is known
+  and fall back to the bare receiver key otherwise.  Annotations
+  alone (``self._lock: threading.Lock``) register the identity as
   ``unknown`` kind until a constructor refines it.
 * ``with <expr>:`` / ``async with`` where ``<expr>`` resolves to a
   known lock identity is an acquire/release pair.  ``async with`` on a
@@ -99,6 +104,61 @@ def _receiver_key(node: ast.AST) -> str | None:
     return None
 
 
+def scoped_receiver_key(
+    key: str | None, class_stack: list[str], path: Path
+) -> str | None:
+    """Scope a receiver key to its owning class or module-global file.
+
+    Two unrelated classes using ``self.lock`` must not share a lock
+    identity: merging them ANDs their reentrancy, so an ``RLock`` in
+    one class is reported as a non-reentrant ``Lock`` merely because
+    another class uses ``Lock``.  The same applies to module globals
+    (``lock = threading.Lock()`` in one module must not poison an
+    ``RLock`` named ``lock`` in another).  Bare names and ``self.*``
+    resolve by file + class scope; ``obj.attr`` receivers are
+    returned unchanged (their owning type is unknown name-based).
+    """
+    if key is None:
+        return None
+    if key.startswith("self."):
+        if not class_stack:
+            return key
+        return f"{path}:{'.'.join(class_stack)}::{key}"
+    if "." not in key and "[]" not in key:
+        # Bare name (module global or local).  Scope by file so
+        # same-named globals in different modules stay distinct.
+        return f"{path}::{key}"
+    return key
+
+
+def resolve_lock(
+    locks: dict[str, LockId], key: str | None, info: FunctionInfo | None
+) -> LockId | None:
+    """Look up ``key`` preferring the scoped identity.
+
+    ``info`` carries the enclosing function (``path`` + ``qname``);
+    the class qualname is recovered from the qname suffix.  Falls
+    back to the bare key when no scoped identity is registered.
+    """
+    if key is None:
+        return None
+    if info is not None:
+        studly = key.startswith("self.") or (
+            "." not in key and "[]" not in key
+        )
+        if studly:
+            qname_parts = info.qname.split(":", 1)[-1].rsplit(".", 1)[0]
+            candidates = []
+            if key.startswith("self."):
+                candidates.append(f"{info.path}:{qname_parts}::{key}")
+            candidates.append(f"{info.path}::{key}")
+            for scoped in candidates:
+                found = locks.get(scoped)
+                if found is not None:
+                    return found
+    return locks.get(key)
+
+
 def _annotation_lock_kind(node: ast.AST, config: Config) -> LockPattern | None:
     dotted = dotted_name(node)
     if not dotted:
@@ -130,6 +190,9 @@ class _IndexVisitor(ast.NodeVisitor):
         self.collected.locks[key] = LockId(key, kind, reentrant)
         self.collected.lock_sites.setdefault(key, site)
 
+    def _owning_key(self, key: str | None) -> str | None:
+        return scoped_receiver_key(key, self.class_stack, self.path)
+
     def _register_from_call(
         self, call: ast.Call, targets: list[ast.AST]
     ) -> None:
@@ -142,7 +205,7 @@ class _IndexVisitor(ast.NodeVisitor):
         site = _site(self.path, call)
         for target in targets:
             for name_node in _target_names(target):
-                key = _receiver_key(name_node)
+                key = self._owning_key(_receiver_key(name_node))
                 if key is not None:
                     self._register_lock(key, pattern, site)
 
@@ -152,13 +215,12 @@ class _IndexVisitor(ast.NodeVisitor):
             return
         site = _site(self.path, ann)
         for target in targets:
-            for name_node in _target_names(target):
-                key = _receiver_key(name_node)
-                if key is not None and key not in self.collected.locks:
-                    self.collected.locks[key] = LockId(
-                        key, model.KIND_UNKNOWN, pattern.reentrant
-                    )
-                    self.collected.lock_sites[key] = site
+            key = self._owning_key(_receiver_key(target))
+            if key is not None and key not in self.collected.locks:
+                self.collected.locks[key] = LockId(
+                    key, model.KIND_UNKNOWN, pattern.reentrant
+                )
+                self.collected.lock_sites[key] = site
 
     # -- visitors ---------------------------------------------------------
 

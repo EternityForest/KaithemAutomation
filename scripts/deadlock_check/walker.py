@@ -9,7 +9,12 @@ The walker also computes *exit deltas*: the set of locks acquired with
 a bare ``.acquire()`` (not via ``with``) that are still held at each
 ``return``/``raise``/fall-through.  Locks held via ``with`` are
 excluded because ``with`` releases them on every exit path, as are
-locks released by a surrounding ``try/finally``.
+locks released by a surrounding ``try/finally``, locks whose
+``acquire()`` was guarded (``if not lock.acquire(...):`` — the raise
+inside the guard runs with nothing held), and locks acquired in
+``__enter__`` and released by the paired ``__exit__`` (held across
+the with-body by design).  Conditional acquires (``if lock.acquire():
+``) are treated as held afterwards only on the guarded path.
 """
 
 from __future__ import annotations
@@ -19,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .config import Config
-from .index import Collected, _receiver_key, dotted_name
+from .index import Collected, _receiver_key, dotted_name, resolve_lock
 from .model import Event, FunctionInfo, Site
 
 FunctionNode = ast.FunctionDef | ast.AsyncFunctionDef
@@ -30,6 +35,9 @@ _CONTEXTMANAGER_DECORATORS = frozenset(
 
 _HELD_MANUAL = "manual"
 _HELD_WITH = "with"
+# Acquired in __enter__ and released by the paired __exit__: held
+# across the with-body by design, never a leak.
+_HELD_ENTER = "enter"
 
 
 def _site(path: Path, node: ast.AST) -> Site:
@@ -50,6 +58,10 @@ class _WalkState:
     held: list[_Held] = field(default_factory=list)
     exits: list[tuple[str, Site, frozenset[str]]] = field(default_factory=list)
     finally_release_keys: list[frozenset[str]] = field(default_factory=list)
+    # Keys the if/while guards are currently "inside" (acquire pending
+    # on the guarded path only).  Raises/returns there must not count
+    # the guarded lock as held.
+    suppressed_keys_stack: list[frozenset[str]] = field(default_factory=list)
     has_yield: bool = False
 
     def acquire_keys(self) -> set[str]:
@@ -59,10 +71,15 @@ class _WalkState:
         protected: set[str] = set()
         for keys in self.finally_release_keys:
             protected.update(keys)
+        suppressed: set[str] = set()
+        for keys in self.suppressed_keys_stack:
+            suppressed.update(keys)
         leaked = frozenset(
             entry.key
             for entry in self.held
-            if entry.origin == _HELD_MANUAL and entry.key not in protected
+            if entry.origin == _HELD_MANUAL
+            and entry.key not in protected
+            and entry.key not in suppressed
         )
         self.exits.append((kind, site, leaked))
 
@@ -74,6 +91,12 @@ class _WalkState:
             if self.held[index].key == key:
                 del self.held[index]
                 return
+
+    def snapshot_held(self) -> list[_Held]:
+        return list(self.held)
+
+    def restore_held(self, snapshot: list[_Held]) -> None:
+        self.held = list(snapshot)
 
 
 class _Extractor:
@@ -92,7 +115,17 @@ class _Extractor:
     def _lock_for_key(self, key: str | None):
         if key is None:
             return None
-        return self.collected.locks.get(key)
+        return resolve_lock(self.collected.locks, key, self.info)
+
+    def _is_unconditional_acquire(self, call: ast.Call) -> bool:
+        """True when ``call`` is a bare ``.acquire()`` statement.
+
+        Acquires used as conditions/guards (``if lock.acquire():``,
+        ``if not lock.acquire(): raise``, ``while lock.acquire():``)
+        are conditional: on the failure path nothing is held, so
+        pushing them as unconditionally held manufactures leaks.
+        """
+        return isinstance(getattr(call, "_parent", None), ast.Expr)
 
     def _emit(self, kind: str, node: ast.AST, **kwargs) -> None:
         self.state.events.append(
@@ -111,7 +144,20 @@ class _Extractor:
 
     def _with_lock(self, expr: ast.expr):
         key = _receiver_key(expr)
-        return self._lock_for_key(key)
+        lock = self._lock_for_key(key)
+        if lock is not None:
+            return lock
+        # ``with ctx:`` where ctx is a Context(exclusive=True) instance
+        # or a lock alias: resolve via the constructor registry alias
+        # map (``self._lock`` synthesized from ``exclusive``).
+        if key is not None:
+            scoped = resolve_lock(self.collected.locks, key, self.info)
+            if scoped is not None:
+                return scoped
+        return None
+
+    def _acquire_origin(self) -> str:
+        return _HELD_ENTER if self.info.name == "__enter__" else _HELD_MANUAL
 
     # -- statements ---------------------------------------------------------
 
@@ -133,6 +179,12 @@ class _Extractor:
         if isinstance(stmt, (ast.Try, ast.TryStar)):
             self._walk_try(stmt)
             return
+        if isinstance(stmt, ast.If):
+            self._walk_if(stmt)
+            return
+        if isinstance(stmt, ast.While):
+            self._walk_while(stmt)
+            return
         if isinstance(stmt, ast.Return):
             if stmt.value is not None:
                 self.walk_expr(stmt.value)
@@ -150,6 +202,94 @@ class _Extractor:
                 self.walk_expr(child)
             elif isinstance(child, ast.ExceptHandler):
                 self.walk_body(child.body)
+
+    def _walk_if(self, stmt: ast.If) -> None:
+        snapshot = self.state.snapshot_held()
+        negated_keys = self._guard_acquire_keys(stmt.test, negated=True)
+        positive_keys = self._guard_acquire_keys(stmt.test, negated=False)
+        self.walk_expr(stmt.test)
+        # Failure guard: ``if not lock.acquire(): raise`` runs with
+        # nothing held — suppress the guarded lock inside the body.
+        if negated_keys:
+            self.state.suppressed_keys_stack.append(
+                frozenset(negated_keys)
+            )
+        self.walk_body(stmt.body)
+        if negated_keys:
+            self.state.suppressed_keys_stack.pop()
+        # A conditional acquire held inside the body does not
+        # unconditionally hold after the if (and the failure path
+        # holds nothing): restore the pre-if held set.
+        self.state.restore_held(snapshot)
+        self.walk_body(stmt.orelse)
+        self.state.restore_held(snapshot)
+
+    def _walk_while(self, stmt: ast.While) -> None:
+        snapshot = self.state.snapshot_held()
+        positive_keys = self._guard_acquire_keys(stmt.test, negated=False)
+        negated_keys = self._guard_acquire_keys(stmt.test, negated=True)
+        self.walk_expr(stmt.test)
+        if positive_keys:
+            # ``while lock.acquire():`` body runs with the lock held.
+            self.walk_body(stmt.body)
+            self.state.restore_held(snapshot)
+        elif negated_keys:
+            self.state.suppressed_keys_stack.append(
+                frozenset(negated_keys)
+            )
+            self.walk_body(stmt.body)
+            self.state.suppressed_keys_stack.pop()
+            self.state.restore_held(snapshot)
+        else:
+            self.walk_body(stmt.body)
+            self.state.restore_held(snapshot)
+        self.walk_body(stmt.orelse)
+
+    def _guard_acquire_keys(
+        self, test: ast.expr, negated: bool
+    ) -> set[str]:
+        """Lock keys acquired by ``test`` under the given polarity.
+
+        ``lock.acquire()`` is positive, ``not lock.acquire()`` /
+        ``lock.acquire() == False`` are negated forms.
+        """
+        keys: set[str] = set()
+        stack: list[tuple[ast.expr, bool]] = [(test, negated)]
+        seen: set[int] = set()
+        while stack:
+            node, want_negated = stack.pop()
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            if isinstance(node, ast.UnaryOp) and isinstance(
+                node.op, ast.Not
+            ):
+                stack.append((node.operand, not want_negated))
+            elif isinstance(node, ast.BoolOp):
+                for value in node.values:
+                    stack.append((value, want_negated))
+            elif isinstance(node, ast.Compare):
+                stack.append((node.left, want_negated))
+                for comparator in node.comparators:
+                    stack.append((comparator, want_negated))
+            elif isinstance(node, ast.Call):
+                func = node.func
+                if (
+                    isinstance(func, ast.Attribute)
+                    and func.attr == "acquire"
+                ):
+                    lock = self._lock_for_key(_receiver_key(func.value))
+                    if lock is not None:
+                        keys.add(lock.key)
+                    continue
+                for child in ast.iter_child_nodes(node):
+                    if isinstance(child, ast.expr):
+                        stack.append((child, want_negated))
+            else:
+                for child in ast.iter_child_nodes(node):
+                    if isinstance(child, ast.expr):
+                        stack.append((child, want_negated))
+        return keys
 
     def _walk_with(self, stmt: ast.With | ast.AsyncWith) -> None:
         pushed: list[str] = []
@@ -272,7 +412,10 @@ class _Extractor:
 
             if lock is not None and attr == "acquire":
                 self._emit("acquire", call, lock=lock)
-                self.state.push_acquire(lock.key, _HELD_MANUAL)
+                if self._is_unconditional_acquire(call):
+                    self.state.push_acquire(
+                        lock.key, self._acquire_origin()
+                    )
                 return
             if lock is not None and attr == "release":
                 self._emit("release", call, lock=lock)
@@ -437,6 +580,12 @@ def _names_of(node: ast.AST) -> set[str]:
     return names
 
 
+def _annotate_parents(node: ast.AST) -> None:
+    for child in ast.iter_child_nodes(node):
+        child._parent = node  # type: ignore[attr-defined]
+        _annotate_parents(child)
+
+
 def extract_events(
     node: FunctionNode,
     info: FunctionInfo,
@@ -444,6 +593,7 @@ def extract_events(
     collected: Collected,
 ) -> None:
     """Fill ``info.events`` and exit deltas from a function AST."""
+    _annotate_parents(node)
     extractor = _Extractor(info, config, collected)
     extractor.walk_body(node.body)
     extractor.state.record_exit(
