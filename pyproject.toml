@@ -153,7 +153,9 @@ dev = [
     "roman-numerals==4.0.0",
     "debugpy",
     "ty",
-    "pytest-reportlog"
+    "pytest-reportlog",
+    # Static deadlock analysis (scripts/deadlock_check)
+    "rustworkx",
 ]
 
 

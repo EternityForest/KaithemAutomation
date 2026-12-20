@@ -1,0 +1,285 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Configuration for the deadlock checker.
+
+Locks are recognised by *patterns*, not by hardcoded imports: a
+:class:`LockPattern` matches a constructor call by class name (and
+optionally module) plus required keyword parameters.  That makes the
+tool usable outside Kaithem, e.g.::
+
+    {"class_name": "Context", "kind": "sync", "reentrant": true,
+     "required_params": {"exclusive": true}}
+
+matches any ``Context(..., exclusive=True)`` constructor, whatever
+module ``Context`` lives in.
+
+A config mapping (JSON file, or the ``[tool.deadlock_check]`` table in
+``pyproject.toml``) may contain:
+
+* ``lock_patterns`` — replaces the built-in pattern list.
+* ``extra_lock_patterns`` — appended to the built-in (or replacement)
+  list.  Patterns are tried in order; first match wins.
+* ``bridge_methods`` — method names treated as synchronous bridges
+  (default ``["result"]``).
+* ``join_methods`` — method names treated as thread joins
+  (default ``["join"]``).
+* ``max_states_per_function`` — widening cap for entry locksets.
+"""
+
+from __future__ import annotations
+
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TypeAlias
+
+JsonValue: TypeAlias = (
+    str | int | float | bool | None | list["JsonValue"] | dict[str, "JsonValue"]
+)
+JsonObject: TypeAlias = dict[str, JsonValue]
+
+ANY_VALUE = "*"
+
+_LOCK_KINDS = frozenset({"sync", "async"})
+
+_CONFIG_KEYS = frozenset(
+    {
+        "lock_patterns",
+        "extra_lock_patterns",
+        "bridge_methods",
+        "join_methods",
+        "max_states_per_function",
+    }
+)
+
+_PATTERN_KEYS = frozenset(
+    {"class_name", "module", "kind", "reentrant", "required_params"}
+)
+
+
+@dataclass(frozen=True)
+class LockPattern:
+    """One constructor shape that creates a lock.
+
+    ``class_name`` matches the final dotted component of the callee
+    (``threading.Lock`` matches ``Lock``).  ``module``, when set, must
+    match the dotted prefix (``asyncio`` matches ``asyncio.Lock`` and
+    ``x.asyncio.Lock``, but not a bare ``Lock``).  ``required_params``
+    maps keyword names to the literal value they must have; the
+    string ``"*"`` means "present with any value".
+    """
+
+    class_name: str
+    kind: str
+    module: str | None = None
+    reentrant: bool = False
+    required_params: tuple[tuple[str, JsonValue], ...] = ()
+
+    def matches_class(self, dotted: str) -> bool:
+        if dotted.rsplit(".", 1)[-1] != self.class_name:
+            return False
+        if self.module is None:
+            return "." not in self.class_name or (
+                dotted == self.class_name
+                or dotted.endswith("." + self.class_name)
+            )
+        prefix = dotted[: -len(self.class_name)].rstrip(".")
+        return prefix == self.module or prefix.endswith("." + self.module)
+
+    def params_match(
+        self, keywords: dict[str, object], positional_count: int
+    ) -> bool:
+        for name, expected in self.required_params:
+            if name.startswith("#"):
+                index = int(name[1:])
+                present = positional_count > index
+            else:
+                present = name in keywords
+            if not present:
+                return False
+            if expected == ANY_VALUE:
+                continue
+            value = keywords.get(name)
+            if value is None or value != expected:
+                return False
+        return True
+
+
+def _pattern_from_mapping(raw: JsonValue) -> LockPattern:
+    if not isinstance(raw, dict):
+        raise TypeError(f"lock pattern must be an object, got {raw!r}")
+    unknown = set(raw) - _PATTERN_KEYS
+    if unknown:
+        raise ValueError(
+            f"unknown lock pattern keys {sorted(unknown)}; "
+            f"allowed: {sorted(_PATTERN_KEYS)}"
+        )
+    class_name = raw.get("class_name")
+    kind = raw.get("kind")
+    if not isinstance(class_name, str) or not class_name:
+        raise ValueError(f"lock pattern needs class_name, got {raw!r}")
+    if kind not in _LOCK_KINDS:
+        raise ValueError(
+            f"lock pattern kind must be one of {sorted(_LOCK_KINDS)}, "
+            f"got {kind!r}"
+        )
+    module = raw.get("module")
+    if module is not None and not isinstance(module, str):
+        raise ValueError(f"lock pattern module must be a string: {raw!r}")
+    reentrant = raw.get("reentrant", False)
+    if not isinstance(reentrant, bool):
+        raise TypeError(f"lock pattern reentrant must be bool: {raw!r}")
+    required_raw = raw.get("required_params", {})
+    if not isinstance(required_raw, dict):
+        raise TypeError(
+            f"lock pattern required_params must be an object: {raw!r}"
+        )
+    required = tuple(
+        sorted((str(name), value) for name, value in required_raw.items())
+    )
+    return LockPattern(
+        class_name=class_name,
+        kind=str(kind),
+        module=module,
+        reentrant=reentrant,
+        required_params=required,
+    )
+
+
+def builtin_patterns() -> tuple[LockPattern, ...]:
+    """Default patterns: threading/asyncio locks plus generic names.
+
+    Module-specific patterns come first so ``asyncio.Lock`` is async
+    while a bare ``Lock()`` (e.g. ``from threading import Lock``)
+    falls through to the generic sync pattern.
+    """
+    return (
+        LockPattern("Lock", "async", module="asyncio"),
+        LockPattern("Semaphore", "async", module="asyncio"),
+        LockPattern("Lock", "sync", module="threading"),
+        LockPattern("Lock", "sync", module="_thread"),
+        LockPattern("RLock", "sync", module="threading", reentrant=True),
+        LockPattern("RLock", "sync", module="_thread", reentrant=True),
+        LockPattern(
+            "Context",
+            "sync",
+            reentrant=True,
+            required_params=(("exclusive", True),),
+        ),
+        LockPattern("Lock", "sync"),
+        LockPattern("RLock", "sync", reentrant=True),
+        LockPattern("Semaphore", "sync"),
+        LockPattern("BoundedSemaphore", "sync"),
+    )
+
+
+@dataclass(frozen=True)
+class Config:
+    lock_patterns: tuple[LockPattern, ...] = field(
+        default_factory=builtin_patterns
+    )
+    bridge_methods: frozenset[str] = frozenset({"result"})
+    join_methods: frozenset[str] = frozenset({"join"})
+    max_states_per_function: int = 64
+
+    def match_lock(
+        self, dotted: str, keywords: dict[str, object], positional: int
+    ) -> LockPattern | None:
+        for pattern in self.lock_patterns:
+            if pattern.matches_class(dotted) and pattern.params_match(
+                keywords, positional
+            ):
+                return pattern
+        return None
+
+
+def _str_tuple(raw: JsonValue, key: str) -> tuple[str, ...]:
+    if not isinstance(raw, list):
+        raise TypeError(f"config {key!r} must be a list of strings")
+    result: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise TypeError(f"config {key!r} must be a list of strings")
+        result.append(item)
+    return tuple(result)
+
+
+def config_from_mapping(raw: JsonObject) -> Config:
+    """Build a Config from a JSON/TOML mapping (see module docstring)."""
+    unknown = set(raw) - _CONFIG_KEYS
+    if unknown:
+        raise ValueError(
+            f"unknown deadlock_check config keys {sorted(unknown)}; "
+            f"allowed: {sorted(_CONFIG_KEYS)}"
+        )
+    patterns: tuple[LockPattern, ...] = builtin_patterns()
+    if "lock_patterns" in raw:
+        patterns = tuple(
+            _pattern_from_mapping(p)
+            for p in _str_list_of_objects(raw["lock_patterns"])
+        )
+    if "extra_lock_patterns" in raw:
+        patterns += tuple(
+            _pattern_from_mapping(p)
+            for p in _str_list_of_objects(raw["extra_lock_patterns"])
+        )
+    config = Config(lock_patterns=patterns)
+    if "bridge_methods" in raw:
+        config = Config(
+            lock_patterns=config.lock_patterns,
+            bridge_methods=frozenset(
+                _str_tuple(raw["bridge_methods"], "bridge_methods")
+            ),
+            join_methods=config.join_methods,
+            max_states_per_function=config.max_states_per_function,
+        )
+    if "join_methods" in raw:
+        config = Config(
+            lock_patterns=config.lock_patterns,
+            bridge_methods=config.bridge_methods,
+            join_methods=frozenset(
+                _str_tuple(raw["join_methods"], "join_methods")
+            ),
+            max_states_per_function=config.max_states_per_function,
+        )
+    if "max_states_per_function" in raw:
+        cap = raw["max_states_per_function"]
+        if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
+            raise ValueError(
+                f"max_states_per_function must be a positive int, got {cap!r}"
+            )
+        config = Config(
+            lock_patterns=config.lock_patterns,
+            bridge_methods=config.bridge_methods,
+            join_methods=config.join_methods,
+            max_states_per_function=cap,
+        )
+    return config
+
+
+def _str_list_of_objects(raw: JsonValue) -> list[JsonValue]:
+    if not isinstance(raw, list):
+        raise TypeError(f"expected a list, got {raw!r}")
+    return list(raw)
+
+
+def find_project_config(start: Path) -> Config | None:
+    """First ``[tool.deadlock_check]`` in a pyproject.toml at/above start."""
+    current = start.resolve()
+    if current.is_file():
+        current = current.parent
+    for directory in (current, *current.parents):
+        candidate = directory / "pyproject.toml"
+        if not candidate.is_file():
+            continue
+        with candidate.open("rb") as handle:
+            data = tomllib.load(handle)
+        tool = data.get("tool", {})
+        if isinstance(tool, dict) and "deadlock_check" in tool:
+            table = tool["deadlock_check"]
+            if not isinstance(table, dict):
+                raise ValueError(
+                    f"[tool.deadlock_check] in {candidate} must be a table"
+                )
+            return config_from_mapping(table)
+        return None
+    return None

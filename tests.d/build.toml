@@ -135,6 +135,12 @@ description = "Check route handlers for unsafe paths / missing auth (ckbridge ac
 cmd = "uv run python3 scripts/check_route_security.py"
 
 [[actions]]
+name = "Check deadlocks"
+category = "Diagnostics"
+description = "Static lock-order / deadlock analysis over kaithem/src, kaithem/api, cooperskeep_bridge (ckbridge actions/diagnostics/check-deadlocks; exits 1 on error-severity findings)"
+cmd = "uv run python3 scripts/check_deadlocks.py kaithem/src kaithem/api cooperskeep_bridge"
+
+[[actions]]
 name = "Count lines"
 category = "Diagnostics"
 description = "Line count summary via pygount (ckbridge actions/diagnostics/count-lines)"

@@ -1,0 +1,767 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Tests for the deadlock checker (run: pytest scripts/deadlock_check)."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from deadlock_check import Analyzer, Config, config_from_mapping  # noqa: E402
+from deadlock_check.cli import main as cli_main  # noqa: E402
+from deadlock_check.config import LockPattern  # noqa: E402
+from deadlock_check.project import build_index  # noqa: E402
+
+
+def _findings(tmp_path: Path, source: str, name: str = "sample.py"):
+    path = tmp_path / name
+    path.write_text(source, encoding="utf-8")
+    collected, sources = build_index([path], Config())
+    return Analyzer().analyze(collected, sources)
+
+
+def _codes(findings) -> set[str]:
+    return {finding.code for finding in findings}
+
+
+def _by_code(findings, code: str):
+    return [finding for finding in findings if finding.code == code]
+
+
+# -- lock-order cycles ----------------------------------------------------
+
+
+def test_direct_lock_order_inversion(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+lock_c = threading.Lock()
+lock_d = threading.Lock()
+
+def a():
+    with lock_c:
+        with lock_d:
+            pass
+
+def b():
+    with lock_d:
+        with lock_c:
+            pass
+""",
+    )
+    cycles = _by_code(findings, "LOCK_ORDER_CYCLE")
+    assert len(cycles) == 1
+    assert "lock_c -> lock_d -> lock_c" in cycles[0].message
+
+
+def test_indirect_inversion_through_helper(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+lock_c = threading.Lock()
+lock_d = threading.Lock()
+
+def take_d():
+    with lock_d:
+        pass
+
+def a():
+    with lock_c:
+        take_d()
+
+def b():
+    with lock_d:
+        with lock_c:
+            pass
+""",
+    )
+    cycles = _by_code(findings, "LOCK_ORDER_CYCLE")
+    assert len(cycles) == 1
+    assert "lock_c" in cycles[0].message and "lock_d" in cycles[0].message
+    assert "take_d" in cycles[0].detail
+
+
+def test_three_way_cycle(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+lock_c = threading.Lock()
+lock_d = threading.Lock()
+lock_e = threading.Lock()
+
+def a():
+    with lock_c:
+        with lock_d:
+            pass
+
+def b():
+    with lock_d:
+        with lock_e:
+            pass
+
+def c():
+    with lock_e:
+        with lock_c:
+            pass
+""",
+    )
+    cycles = _by_code(findings, "LOCK_ORDER_CYCLE")
+    assert len(cycles) == 1
+    message = cycles[0].message
+    assert "lock_c" in message and "lock_d" in message and "lock_e" in message
+
+
+def test_same_order_is_clean(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+lock_c = threading.Lock()
+lock_d = threading.Lock()
+
+def a():
+    with lock_c:
+        with lock_d:
+            pass
+
+def b():
+    with lock_c:
+        with lock_d:
+            pass
+""",
+    )
+    assert _by_code(findings, "LOCK_ORDER_CYCLE") == []
+
+
+def test_mutual_recursion_cycle_reports_reachability(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+lock_c = threading.Lock()
+lock_d = threading.Lock()
+
+def a():
+    with lock_c:
+        b()
+
+def b():
+    with lock_d:
+        a()
+""",
+    )
+    cycles = _by_code(findings, "LOCK_ORDER_CYCLE")
+    assert cycles
+    # Neither function is called from outside the cycle; the report
+    # must say reachability could not be established.
+    assert "no reaching entry point" in cycles[0].detail
+
+
+def test_mutual_recursion_reachable_from_entry(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+lock_c = threading.Lock()
+lock_d = threading.Lock()
+
+def a():
+    with lock_c:
+        b()
+
+def b():
+    with lock_d:
+        a()
+
+def entry():
+    a()
+""",
+    )
+    cycles = _by_code(findings, "LOCK_ORDER_CYCLE")
+    assert cycles
+    assert "reachable from an entry point" in cycles[0].detail
+
+
+def test_context_lock_pattern_requires_exclusive(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+from context_restrictions import Context
+shared = Context("shared")
+plain = Context("plain", exclusive=False)
+hot = Context("hot", exclusive=True)
+
+def a():
+    with shared:
+        with hot:
+            pass
+
+def b():
+    with hot:
+        with shared:
+            pass
+""",
+    )
+    # shared/plain are not locks (no exclusive=True), so no cycle
+    # involving them; hot alone cannot form a cycle.
+    assert _by_code(findings, "LOCK_ORDER_CYCLE") == []
+
+
+def test_exclusive_context_forms_cycle(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+from context_restrictions import Context
+one = Context("one", exclusive=True)
+two = Context("two", exclusive=True)
+
+def a():
+    with one:
+        with two:
+            pass
+
+def b():
+    with two:
+        with one:
+            pass
+""",
+    )
+    cycles = _by_code(findings, "LOCK_ORDER_CYCLE")
+    assert len(cycles) == 1
+    assert "one" in cycles[0].message and "two" in cycles[0].message
+
+
+# -- re-acquire ------------------------------------------------------------
+
+
+def test_asyncio_lock_reacquire_via_helper(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import asyncio
+lock = asyncio.Lock()
+
+async def helper():
+    async with lock:
+        pass
+
+async def entry():
+    async with lock:
+        await helper()
+""",
+    )
+    reacquire = _by_code(findings, "LOCK_REACQUIRE")
+    assert reacquire
+    assert any(
+        "never reentrant" in finding.detail or "deadlocks" in finding.detail
+        for finding in reacquire
+    )
+    assert any("helper" in finding.message for finding in reacquire)
+
+
+def test_rlock_reentry_is_clean(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+lock = threading.RLock()
+
+def helper():
+    with lock:
+        pass
+
+def entry():
+    with lock:
+        helper()
+""",
+    )
+    assert _by_code(findings, "LOCK_REACQUIRE") == []
+
+
+def test_sync_lock_reacquire_is_flagged(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+lock = threading.Lock()
+
+def entry():
+    with lock:
+        with lock:
+            pass
+""",
+    )
+    assert _by_code(findings, "LOCK_REACQUIRE")
+
+
+# -- async hazards ----------------------------------------------------------
+
+
+def test_await_under_sync_lock(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import asyncio, threading
+lock = threading.Lock()
+
+async def work():
+    with lock:
+        await asyncio.sleep(0)
+""",
+    )
+    assert _by_code(findings, "ASYNC_HOLDS_SYNC_LOCK")
+
+
+def test_await_under_async_lock_is_clean(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import asyncio
+lock = asyncio.Lock()
+
+async def work():
+    async with lock:
+        await asyncio.sleep(0)
+""",
+    )
+    assert _by_code(findings, "ASYNC_HOLDS_SYNC_LOCK") == []
+
+
+def test_bridge_result_under_async_lock(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import asyncio
+
+lock = asyncio.Lock()
+
+async def work(loop, coro):
+    async with lock:
+        future = asyncio.run_coroutine_threadsafe(coro, loop)
+        return future.result()
+""",
+    )
+    bridges = _by_code(findings, "BRIDGE_UNDER_LOCK")
+    assert bridges
+    assert bridges[0].severity == "error"
+
+
+def test_async_calls_sync_lock_function(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import asyncio, threading
+lock = threading.Lock()
+
+def blocking():
+    with lock:
+        pass
+
+async def entry():
+    blocking()
+""",
+    )
+    warnings = _by_code(findings, "ASYNC_CALLS_SYNC_LOCK")
+    assert warnings
+    assert warnings[0].severity == "warning"
+
+
+def test_to_thread_exempts_sync_call(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import asyncio, threading
+lock = threading.Lock()
+
+def blocking():
+    with lock:
+        pass
+
+async def entry():
+    await asyncio.to_thread(blocking)
+""",
+    )
+    assert _by_code(findings, "ASYNC_CALLS_SYNC_LOCK") == []
+
+
+def test_run_in_executor_exempts_sync_call(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import asyncio, threading
+lock = threading.Lock()
+
+def blocking():
+    with lock:
+        pass
+
+async def entry(loop):
+    await loop.run_in_executor(None, blocking)
+""",
+    )
+    assert _by_code(findings, "ASYNC_CALLS_SYNC_LOCK") == []
+
+
+# -- hold and wait -----------------------------------------------------------
+
+
+def test_join_under_lock(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+lock = threading.Lock()
+
+def worker():
+    pass
+
+def entry():
+    worker_thread = threading.Thread(target=worker)
+    with lock:
+        worker_thread.join()
+""",
+    )
+    joins = _by_code(findings, "JOIN_UNDER_LOCK")
+    assert joins
+    assert joins[0].severity == "error"
+
+
+def test_join_with_timeout_is_warning(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+lock = threading.Lock()
+
+def entry(thread):
+    with lock:
+        thread.join(timeout=1)
+""",
+    )
+    joins = _by_code(findings, "JOIN_UNDER_LOCK")
+    assert joins
+    assert joins[0].severity == "warning"
+
+
+def test_event_wait_under_lock(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+lock = threading.Lock()
+done = threading.Event()
+
+def entry():
+    with lock:
+        done.wait()
+""",
+    )
+    waits = _by_code(findings, "WAIT_UNDER_LOCK")
+    assert waits
+    assert waits[0].severity == "error"
+
+
+def test_event_wait_with_timeout_is_warning(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+lock = threading.Lock()
+done = threading.Event()
+
+def entry():
+    with lock:
+        done.wait(timeout=5)
+""",
+    )
+    waits = _by_code(findings, "WAIT_UNDER_LOCK")
+    assert waits
+    assert waits[0].severity == "warning"
+
+
+def test_queue_get_under_lock(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import queue, threading
+lock = threading.Lock()
+work_queue = queue.Queue()
+
+def entry():
+    with lock:
+        work_queue.get()
+""",
+    )
+    assert _by_code(findings, "WAIT_UNDER_LOCK")
+
+
+def test_condition_wait_is_exempt(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+lock = threading.Lock()
+cond = threading.Condition(lock)
+
+def entry():
+    with lock:
+        cond.wait()
+""",
+    )
+    assert _by_code(findings, "WAIT_UNDER_LOCK") == []
+
+
+# -- leaks -------------------------------------------------------------------
+
+
+def test_manual_acquire_leak_on_return(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+lock = threading.Lock()
+
+def entry():
+    lock.acquire()
+    return 1
+""",
+    )
+    leaks = _by_code(findings, "LOCK_LEAK")
+    assert leaks
+    assert "return" in leaks[0].message
+
+
+def test_manual_acquire_leak_on_raise(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+lock = threading.Lock()
+
+def entry(flag):
+    lock.acquire()
+    if flag:
+        raise ValueError("boom")
+    lock.release()
+""",
+    )
+    leaks = _by_code(findings, "LOCK_LEAK")
+    assert leaks
+    assert "raise" in leaks[0].message
+
+
+def test_with_block_never_leaks(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+lock = threading.Lock()
+
+def entry():
+    with lock:
+        return 1
+""",
+    )
+    assert _by_code(findings, "LOCK_LEAK") == []
+
+
+def test_finally_release_prevents_leak(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+lock = threading.Lock()
+
+def entry():
+    lock.acquire()
+    try:
+        return 1
+    finally:
+        lock.release()
+""",
+    )
+    assert _by_code(findings, "LOCK_LEAK") == []
+
+
+def test_balanced_manual_acquire_is_clean(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+lock = threading.Lock()
+
+def entry():
+    lock.acquire()
+    lock.release()
+""",
+    )
+    assert _by_code(findings, "LOCK_LEAK") == []
+
+
+# -- config ------------------------------------------------------------------
+
+
+def test_generic_lock_pattern_with_required_param() -> None:
+    config = config_from_mapping(
+        {
+            "extra_lock_patterns": [
+                {
+                    "class_name": "Gate",
+                    "kind": "sync",
+                    "required_params": {"exclusive": True},
+                }
+            ]
+        }
+    )
+    assert config.match_lock("Gate", {"exclusive": True}, 0) is not None
+    assert config.match_lock("Gate", {"exclusive": False}, 0) is None
+    assert config.match_lock("Gate", {}, 0) is None
+
+
+def test_builtin_context_pattern() -> None:
+    pattern = Config().match_lock(
+        "context_restrictions.Context", {"exclusive": True}, 1
+    )
+    assert pattern is not None
+    assert pattern.reentrant is True
+    assert (
+        Config().match_lock(
+            "context_restrictions.Context", {"exclusive": False}, 1
+        )
+        is None
+    )
+    assert Config().match_lock("Context", {}, 1) is None
+
+
+def test_bad_config_rejected() -> None:
+    with pytest.raises(ValueError):
+        config_from_mapping({"nope": []})
+    with pytest.raises(ValueError):
+        config_from_mapping(
+            {"extra_lock_patterns": [{"class_name": "X", "kind": "sideways"}]}
+        )
+
+
+def test_lock_pattern_module_matching() -> None:
+    pattern = LockPattern("Lock", "async", module="asyncio")
+    assert pattern.matches_class("asyncio.Lock")
+    assert pattern.matches_class("foo.asyncio.Lock")
+    assert not pattern.matches_class("Lock")
+    assert not pattern.matches_class("threading.Lock")
+
+
+# -- CLI -----------------------------------------------------------------------
+
+
+def test_cli_json_output_and_exit_code(tmp_path: Path, capsys) -> None:
+    source = tmp_path / "bad.py"
+    source.write_text(
+        "import threading\n"
+        "lock_c = threading.Lock()\n"
+        "lock_d = threading.Lock()\n"
+        "def a():\n"
+        "    with lock_c:\n"
+        "        with lock_d:\n"
+        "            pass\n"
+        "def b():\n"
+        "    with lock_d:\n"
+        "        with lock_c:\n"
+        "            pass\n",
+        encoding="utf-8",
+    )
+    code = cli_main(["--format", "json", str(source)])
+    assert code == 1
+    payload = capsys.readouterr().out
+    assert "LOCK_ORDER_CYCLE" in payload
+
+
+def test_cli_clean_file_exit_zero(tmp_path: Path) -> None:
+    source = tmp_path / "ok.py"
+    source.write_text(
+        "import threading\n"
+        "lock = threading.Lock()\n"
+        "def a():\n"
+        "    with lock:\n"
+        "        pass\n",
+        encoding="utf-8",
+    )
+    assert cli_main([str(source)]) == 0
+
+
+def test_self_method_helper_chain_is_followed(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+lock_c = threading.Lock()
+lock_d = threading.Lock()
+
+class Worker:
+    def take_d(self):
+        with lock_d:
+            pass
+
+    def a(self):
+        with lock_c:
+            self.take_d()
+
+    def b(self):
+        with lock_d:
+            with lock_c:
+                pass
+""",
+    )
+    cycles = _by_code(findings, "LOCK_ORDER_CYCLE")
+    assert len(cycles) == 1
+    assert "lock_c" in cycles[0].message and "lock_d" in cycles[0].message
+
+
+def test_computed_receiver_get_does_not_merge(tmp_path: Path) -> None:
+    # (files or {}).get(...) must not resolve to an unrelated get()
+    # that acquires a lock: its receiver is a computed expression.
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+lock = threading.Lock()
+
+def get():
+    with lock:
+        pass
+
+class Worker:
+    def a(self, files):
+        with lock:
+            (files or {}).get("x")
+""",
+    )
+    # No re-acquire via Worker.a holding lock into get()'s acquire.
+    assert _by_code(findings, "LOCK_ORDER_CYCLE") == []
+    assert _by_code(findings, "LOCK_REACQUIRE") == []
+
+
+def test_fanout_cap_drops_ubiquitous_names(tmp_path: Path) -> None:
+    # A bare call to a name defined by >12 functions carries no
+    # identity information and must not propagate locksets.
+    classes = "\n".join(
+        f"class C{i}:\n"
+        "    def get(self):\n"
+        "        with lock:\n"
+        "            pass\n"
+        for i in range(14)
+    )
+    findings = _findings(
+        tmp_path,
+        "import threading\nlock = threading.Lock()\n"
+        + classes
+        + "\ndef entry():\n"
+        "    with lock:\n"
+        "        get()\n",
+    )
+    assert _by_code(findings, "LOCK_REACQUIRE") == []
