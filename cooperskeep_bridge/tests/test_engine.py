@@ -1305,6 +1305,59 @@ async def test_tui_dashboard_live_log_flush(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_tui_clear_console_stays_cleared(
+    tmp_path: Path,
+) -> None:
+    """Clearing a node's console stays cleared on reselection.
+
+    Regression: clear emptied the widget, but _load_log replayed
+    the whole engine log on every selection, so cleared output
+    came back after switching away and back. Only lines emitted
+    after the clear may reappear; engine history is untouched.
+    """
+    config = _write(tmp_path)
+    from textual.widgets import Log
+
+    from cooperskeep_bridge.app import BridgeApp, ConfirmModal
+
+    engine = Engine(config)
+    app = BridgeApp(engine)
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        node_id = "test:echo:t_one.py"
+        node = engine.nodes[node_id]
+        node.log.append("before-clear")
+        app._select_node(node_id)
+        await pilot.pause()
+        pane = app.query_one("#log-pane", Log)
+        assert any("before-clear" in str(line) for line in pane.lines)
+        app.action_clear_console()
+        await pilot.pause()
+        assert isinstance(app.screen, ConfirmModal)
+        await pilot.click("#confirm-yes")
+        await pilot.pause()
+        assert list(pane.lines) == []
+        # New output after the clear is shown live...
+        node.log.append("after-clear")
+        app._emitted[node_id] = app._emitted.get(node_id, 0) + 1
+        app._log_dirty = True
+        app._flush_log()
+        await pilot.pause()
+        assert any("after-clear" in str(line) for line in pane.lines)
+        # ...while pre-clear output stays gone after switching
+        # away and back.
+        app._select_node("dashboard")
+        await pilot.pause()
+        app._select_node(node_id)
+        await pilot.pause()
+        texts = [str(line) for line in pane.lines]
+        assert not any("before-clear" in text for text in texts)
+        assert any("after-clear" in text for text in texts)
+        assert any("before-clear" in line for line in node.log)
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_tui_pages_scroll(tmp_path: Path) -> None:
     """Long pages scroll: Markdown sits in a VerticalScroll.
 

@@ -25,72 +25,111 @@ async function openEditor(page: Page, url: string): Promise<void> {
   await sleep(1000);
 }
 
-/** Draw a short freehand stroke in the middle of the canvas. */
-async function drawStroke(page: Page): Promise<void> {
-  const box = await page.locator('#app canvas').first().boundingBox();
+/** The topmost (interactive) Excalidraw canvas. */
+function drawingCanvas(page: Page) {
+  // Excalidraw stacks a static canvas below an interactive one; the
+  // interactive canvas intercepts pointer events aimed at the static
+  // one, so element clicks must target it (or use raw mouse coords).
+  return page.locator('#app canvas.interactive');
+}
+
+/** Draw a rectangle in the middle of the canvas. */
+async function drawShape(page: Page): Promise<void> {
+  // The default tool is selection, which draws nothing on an empty
+  // canvas.  Toolbar tools are radio inputs whose visible label is
+  // the click target (the input itself may be visually hidden);
+  // the snapshot advertises the shortcut "Rectangle — R or 2", so
+  // focus the canvas and use it, falling back to clicking the label.
+  const box = await drawingCanvas(page).boundingBox();
   expect(box).not.toBeNull();
   const x = box!.x + box!.width / 2;
   const y = box!.y + box!.height / 2;
-  await page.mouse.move(x - 80, y);
-  await page.keyboard.down('Shift');
+
+  await page.mouse.click(x, y);
+  await page.keyboard.press('2');
+  const rectangle = page.getByRole('radio', { name: 'Rectangle' });
+  if (!(await rectangle.isChecked())) {
+    await page.getByText('Rectangle', { exact: true }).click();
+  }
+  expect(await rectangle.isChecked()).toBe(true);
+
+  await page.mouse.move(x - 100, y - 60);
   await page.mouse.down();
-  await page.mouse.move(x + 80, y, { steps: 12 });
+  await page.mouse.move(x + 100, y + 60, { steps: 12 });
   await page.mouse.up();
-  await page.keyboard.up('Shift');
   await sleep(500);
 }
 
-/** Is there any non-background ink on the canvas? */
+/** Is there any non-background ink on either Excalidraw canvas? */
 async function canvasHasInk(page: Page): Promise<boolean> {
   return page.evaluate(() => {
-    const canvas = document.querySelector<HTMLCanvasElement>(
+    // Committed elements render on the static canvas; in-progress
+    // drawing/selection overlays render on the interactive one.
+    // A loaded scene may only paint the static canvas, so check both.
+    const canvases = document.querySelectorAll<HTMLCanvasElement>(
       '#app canvas'
     );
-    if (!canvas) {
-      return false;
-    }
-    const ctx = canvas.getContext('2d');
-    if (!ctx) {
-      return false;
-    }
-    const { data } = ctx.getImageData(
-      0,
-      0,
-      canvas.width,
-      canvas.height
-    );
-    const colors = new Set<string>();
-    for (let i = 0; i < data.length; i += 40) {
-      colors.add(
-        `${data[i]},${data[i + 1]},${data[i + 2]},${data[i + 3]}`
+    for (const canvas of canvases) {
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        continue;
+      }
+      const { data } = ctx.getImageData(
+        0,
+        0,
+        canvas.width,
+        canvas.height
       );
-      if (colors.size > 3) {
-        return true;
+      const colors = new Set<string>();
+      for (let i = 0; i < data.length; i += 40) {
+        colors.add(
+          `${data[i]},${data[i + 1]},${data[i + 2]},${data[i + 3]}`
+        );
+        if (colors.size > 3) {
+          return true;
+        }
       }
     }
-    return colors.size > 3;
+    return false;
   });
 }
 
 /** Use the editor's main menu "Save to Server" item. */
 async function saveToServer(page: Page): Promise<void> {
-  await page.getByRole('button', { name: 'Main menu' }).click();
-  await page.getByRole('menuitem', { name: 'Save to Server' }).click();
+  // Bound every step so a wrong selector fails in seconds, not at
+  // the 3-minute test timeout.  The main-menu button is icon-only
+  // with no accessible name in this build (first button in the
+  // editor chrome); fall back to its text if a future build labels it.
+  const menuButton = page
+    .locator('.excalidraw button')
+    .first();
+  if ((await menuButton.textContent())?.trim()) {
+    await page
+      .getByRole('button', { name: 'Main menu' })
+      .click({ timeout: 15_000 });
+  } else {
+    await menuButton.click({ timeout: 15_000 });
+  }
+  await page
+    .getByRole('button', { name: 'Save to Server' })
+    .click({ timeout: 15_000 });
   // quick_save is a fire-and-forget fetch; give the round-trip a moment.
   await sleep(1500);
 }
 
 test('excalidraw draw, save and reload', async ({ page }) => {
-  test.setTimeout(2_400_000);
+  test.setTimeout(180_000);
 
   await login(page);
   await makeModule(page, MODULE);
 
   // Create the drawing through the module plugin dialog.
   await page.getByTestId('add-resource-button').click();
-  await page.getByRole('link', { name: 'Excalidraw', exact: true }).click();
+  await page
+    .locator('a[href^="/excalidraw-plugin/module_plugin"]')
+    .click();
   await page.getByLabel('Resource').fill(DRAWING);
-  await page.getByRole('button', { name: 'Create' }).click();
+  await page.getByRole('button', { name: 'Submit' }).click();
 
   // The dialog submits to /excalidraw-plugin/edit, which redirects to
   // the editor page.  This is a brand-new drawing, so there is
@@ -98,16 +137,21 @@ test('excalidraw draw, save and reload', async ({ page }) => {
   await expect(page.locator('#app .excalidraw')).toBeVisible({
     timeout: 60_000,
   });
+  await expect(drawingCanvas(page)).toBeVisible({
+    timeout: 60_000,
+  });
   await sleep(1000);
 
-  await drawStroke(page);
-  expect(await canvasHasInk(page)).toBe(true);
+  await drawShape(page);
+  await expect
+    .poll(() => canvasHasInk(page), { timeout: 10_000 })
+    .toBe(true);
 
   await saveToServer(page);
 
   // The saved file is now a module file resource.
   await page.goto(`${BASE}/modules/module/${MODULE}`);
-  await expect(page.getByRole('term')).toContainText(DRAWING, {
+  await expect(page.getByText(DRAWING).first()).toBeVisible({
     timeout: 30_000,
   });
 
@@ -116,19 +160,21 @@ test('excalidraw draw, save and reload', async ({ page }) => {
   await page
     .getByRole('link', { name: 'Edit' })
     .first()
-    .click();
+    .click({ timeout: 15_000 });
   await expect(page.locator('#app .excalidraw')).toBeVisible({
     timeout: 60_000,
   });
   await sleep(2000);
-  expect(await canvasHasInk(page)).toBe(true);
+  await expect
+    .poll(() => canvasHasInk(page), { timeout: 10_000 })
+    .toBe(true);
 
   await deleteModule(page, MODULE);
   await logout(page);
 });
 
 test('excalidraw edit page loads an existing file', async ({ page }) => {
-  test.setTimeout(2_400_000);
+  test.setTimeout(180_000);
 
   await login(page);
   await makeModule(page, MODULE);
@@ -139,7 +185,7 @@ test('excalidraw edit page loads an existing file', async ({ page }) => {
   await page.locator('#upload').setInputFiles('badges/linux.png');
   await page.getByTestId('filename').fill(DRAWING);
   await page.getByRole('button', { name: 'Upload' }).click();
-  await expect(page.getByRole('term')).toContainText(DRAWING, {
+  await expect(page.getByText(DRAWING).first()).toBeVisible({
     timeout: 30_000,
   });
 

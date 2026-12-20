@@ -50,7 +50,7 @@ from textual.widgets import (
 from textual.widgets._tree import TreeNode
 
 from .config import Config, GroupDef, command_text
-from .engine import Engine, NodeState, ProcStats, Status
+from .engine import ActionSession, Engine, NodeState, ProcStats, Status
 
 # One glyph per lifecycle state, used everywhere the tree is drawn.
 GLYPH = {
@@ -374,6 +374,9 @@ class BridgeApp(App[None]):
         # find unseen lines even after a deque wraps (maxlen).
         self._log_dirty = False
         self._emitted: dict[str, int] = {}
+        # node_id -> _emitted count at last console clear; output
+        # before that stays hidden when the node is reselected.
+        self._cleared_at: dict[str, int] = {}
         self._label_cache: dict[str, str] = {}
         self._group_files_cache: dict[str, list[str]] = {}
         self._insp_text_cache: str | None = None
@@ -396,6 +399,12 @@ class BridgeApp(App[None]):
         self._vt_expanded_session: str | None = None
         self._vt_rendered_session: str | None = None
         self._vt_last_expanded_render = 0.0
+        # session_id -> len(raw_output) at last console clear.
+        self._cleared_bytes: dict[str, int] = {}
+        # session_id -> raw_output offset the VT screen has been
+        # fed up to (live chunks), so a rebuild after a clear does
+        # not re-feed bytes the fresh screen already received.
+        self._vt_fed: dict[str, int] = {}
         engine.listener = self._on_engine_line
 
     # -- threading --------------------------------------------------------
@@ -516,6 +525,7 @@ class BridgeApp(App[None]):
             stream.feed(data)
         except Exception:  # noqa: BLE001 - terminal must never kill UI
             return
+        self._vt_fed[node_id] = self._vt_fed.get(node_id, 0) + len(data)
         self._vt_dirty.add(node_id)
 
     def _console_size(self) -> tuple[int, int]:
@@ -1065,30 +1075,36 @@ class BridgeApp(App[None]):
         )
 
     def action_clear_console(self) -> None:
-        """Clear the visible console/log pane (with confirmation)."""
+        """Clear the visible console/log pane (with confirmation).
+
+        The clear is remembered per node: reselecting the node
+        replays only output emitted after the clear. Engine-side
+        history is untouched.
+        """
 
         async def _confirm() -> None:
             answer = await self.push_screen_wait(
                 ConfirmModal(
                     "Clear the console output for the selected "
-                    "node? This only clears the view, not history."
+                    "node? It stays cleared until new output arrives."
                 )
             )
             if not answer:
                 return
             selected = self._selected
-            if (
-                selected.startswith("session:")
-                and self._console_session == selected
-            ):
-                self.query_one("#console-log", RichLog).clear()
-            elif selected.startswith("page:"):
+            if selected.startswith("page:"):
                 return
-            else:
-                self.query_one("#log-pane", Log).clear()
+            if selected.startswith("session:"):
+                session = self.engine.sessions.get(selected)
+                if session is not None and session.interactive:
+                    self._clear_console_session(selected, session)
+                    return
             node = self.engine.nodes.get(selected)
-            if node is not None:
-                self._mark_seen(selected, node)
+            if node is None:
+                return
+            self._cleared_at[selected] = self._emitted_count(selected, node)
+            self.query_one("#log-pane", Log).clear()
+            self._mark_seen(selected, node)
 
         self.run_worker(
             _confirm(),
@@ -1101,6 +1117,64 @@ class BridgeApp(App[None]):
     def _btn_clear_console(self) -> None:
         self.action_clear_console()
 
+    def _clear_console_session(
+        self, session_id: str, session: ActionSession
+    ) -> None:
+        """Remember the clear point and blank the VT screen."""
+        self._cleared_bytes[session_id] = len(session.raw_output)
+        self._vt_fed[session_id] = len(session.raw_output)
+        # Drop the screen so live chunks feed a fresh one; _load_log
+        # replays only post-clear bytes if it is ever rebuilt.
+        self._vt_screens.pop(session_id, None)
+        self._vt_streams.pop(session_id, None)
+        self._vt_for(session_id)
+        if self._vt_expanded_session == session_id:
+            self._vt_expanded_session = None
+        self._vt_dirty.discard(session_id)
+        node = self.engine.nodes.get(session_id)
+        if node is not None:
+            self._mark_seen(session_id, node)
+        if self._console_session == session_id:
+            self._render_vt(session_id)
+
+    def _reset_cleared_vt(
+        self, session_id: str, session: ActionSession
+    ) -> None:
+        """Drop VT state so reselection replays post-clear bytes."""
+        cleared = self._cleared_bytes.get(session_id)
+        if cleared is None:
+            return
+        if cleared > len(session.raw_output):
+            # raw_output was trimmed (1MB cap) past the clear
+            # point: the offset is meaningless, replay the rest.
+            self._cleared_bytes[session_id] = 0
+            self._vt_fed.pop(session_id, None)
+        self._vt_screens.pop(session_id, None)
+        self._vt_streams.pop(session_id, None)
+        self._vt_dirty.discard(session_id)
+        if self._vt_expanded_session == session_id:
+            self._vt_expanded_session = None
+        if self._vt_rendered_session == session_id:
+            self._vt_rendered_session = None
+
+    def _log_slice(self, node_id: str, node: NodeState, keep: int) -> list[str]:
+        """Lines of ``node.log`` to show now, honoring clears.
+
+        Returns at most ``keep`` lines. A recorded clear means
+        only lines emitted after it are shown; counts are in the
+        _emitted/log-index space shared with _flush_log, clamped
+        when the deque has wrapped under them.
+        """
+        total = self._emitted_count(node_id, node)
+        cleared = self._cleared_at.get(node_id, 0)
+        start_index = max(0, len(node.log) - keep)
+        if cleared > 0:
+            hidden = cleared - (total - len(node.log))
+            start_index = max(start_index, hidden)
+        if start_index >= len(node.log):
+            return []
+        return list(islice(node.log, start_index, None))
+
     def _emitted_count(self, node_id: str, node: NodeState) -> int:
         return self._emitted.get(node_id, len(node.log))
 
@@ -1109,9 +1183,16 @@ class BridgeApp(App[None]):
 
         Seeding both counters together keeps _flush_log's pending
         arithmetic in lockstep even when the engine deque has
-        wrapped past its maxlen.
+        wrapped past its maxlen. A recorded console clear is in
+        the same counter space, so rebase it by the same drift.
         """
+        total = self._emitted_count(node_id, node)
         seen = len(node.log)
+        drift = total - seen
+        if drift > 0 and node_id in self._cleared_at:
+            self._cleared_at[node_id] = max(
+                0, self._cleared_at[node_id] - drift
+            )
         self._emitted[node_id] = seen
         self._lines_seen[node_id] = seen
 
@@ -1135,9 +1216,11 @@ class BridgeApp(App[None]):
         )
         if show_console and interactive:
             self._console_session = node_id
-            # Reuse the cached VT screen: live PTY chunks have been
-            # feeding it all along. Replay raw_output only on first
-            # view — replaying a megabyte stream took seconds.
+            if node_id in self._cleared_bytes:
+                self._reset_cleared_vt(node_id, session)
+            # Replay raw_output only on first view — replaying a
+            # megabyte stream took seconds. Live PTY chunks feed
+            # the cached screen meanwhile.
             cached = node_id in self._vt_screens
             pair = self._vt_for(node_id)
             sess = self.engine.sessions.get(node_id)
@@ -1145,7 +1228,13 @@ class BridgeApp(App[None]):
                 if not cached:
                     _screen, stream = pair
                     try:
-                        stream.feed(bytes(sess.raw_output))  # type: ignore[attr-defined]
+                        start = self._cleared_bytes.get(node_id, 0)
+                        fed = self._vt_fed.get(node_id, 0)
+                        raw = bytes(sess.raw_output)
+                        if start > len(raw) or fed < start:
+                            start, fed = 0, 0
+                        stream.feed(raw[max(start, fed) :])
+                        self._vt_fed[node_id] = len(raw)
                     except Exception:  # noqa: BLE001
                         pass
                 self._render_vt(node_id)
@@ -1154,7 +1243,9 @@ class BridgeApp(App[None]):
                 console.clear()
                 node = self.engine.nodes.get(node_id)
                 if node is not None:
-                    for line in node.log:
+                    for line in self._log_slice(
+                        node_id, node, console.max_lines or len(node.log)
+                    ):
                         console.write(line)
             node = self.engine.nodes.get(node_id)
             if node is not None:
@@ -1169,8 +1260,7 @@ class BridgeApp(App[None]):
         # One batched write of only what the widget can hold;
         # per-line writes on a 10k-line log froze the UI for seconds.
         keep = log.max_lines or len(node.log)
-        start = max(0, len(node.log) - keep)
-        fresh = list(islice(node.log, start, None))
+        fresh = self._log_slice(node_id, node, keep)
         if fresh:
             log.write_lines(fresh)
         self._mark_seen(node_id, node)
@@ -2102,12 +2192,15 @@ class BridgeApp(App[None]):
                 return
             self._vt_screens.pop(selected, None)
             self._vt_streams.pop(selected, None)
+            self._vt_fed.pop(selected, None)
             if self._vt_expanded_session == selected:
                 self._vt_expanded_session = None
             if self._vt_rendered_session == selected:
                 self._vt_rendered_session = None
             self._lines_seen.pop(selected, None)
             self._emitted.pop(selected, None)
+            self._cleared_at.pop(selected, None)
+            self._cleared_bytes.pop(selected, None)
             self._label_cache.pop(selected, None)
             self._stats_cache.pop(selected, None)
             tree_node = self._tree_nodes.pop(selected, None)
