@@ -2256,7 +2256,9 @@ class Group:
                 self.default_alpha = val
                 self.push_to_frontend(keys={"alpha", "default_alpha"})
             else:
-                self.push_to_frontend(keys={"alpha", "default_alpha"})
+                # Only the current alpha changed; re-sending default_alpha
+                # here can clobber a just-entered Default Alpha value.
+                self.push_to_frontend(keys={"alpha"})
             self.poll_again_flag = True
             self.lighting_manager.mark_need_repaint_onto_universes()
 

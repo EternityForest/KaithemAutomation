@@ -36,6 +36,7 @@ variables are an error, never silently empty.
 from __future__ import annotations
 
 import grp
+import hashlib
 import os
 import re
 from dataclasses import dataclass, field
@@ -135,7 +136,11 @@ def project_name_for(
 
 
 def derive_container_name(project_name: str, node_name: str) -> str:
-    """Default container name: ``<project>-<node>``, sanitized."""
+    """Default container name: ``<project>-<node>``, sanitized.
+
+    Only used when no image is available to key on; see
+    :func:`derive_shared_container_name`.
+    """
     parts = [
         _UNSANITARY_RE.sub("-", part).strip("-._")
         for part in (project_name, node_name)
@@ -144,6 +149,21 @@ def derive_container_name(project_name: str, node_name: str) -> str:
     if not cleaned:
         raise ContainerError("cannot derive a container name")
     return cleaned[:128].rstrip("-._")
+
+
+def derive_shared_container_name(project_name: str, image: str) -> str:
+    """Default shared-container name for a project+image.
+
+    Every node in a project that uses the same image shares one
+    container (one writable layer), so an install performed by one
+    node -- ``uv sync`` writing ``.venv`` into the project folder,
+    say -- is visible to the next.  The image is hashed because
+    names cannot carry ``:``/``/`` and must stay short; differing
+    specs under one name are still caught by ``spec_key`` checks.
+    """
+    slug = _UNSANITARY_RE.sub("-", project_name).strip("-._") or "project"
+    digest = hashlib.sha256(image.encode("utf-8")).hexdigest()[:12]
+    return f"{slug}-{digest}"[:128].rstrip("-._")
 
 
 def validate_container_name(name: str, where: str = "container.name") -> str:
@@ -444,7 +464,9 @@ def process_container(
             expand_host_env(str(name_raw), env, f"{where} name")
         )
     else:
-        name = derive_container_name(project_name, node_name)
+        # No explicit name: one shared container per project+image,
+        # regardless of which node (fixture/action/group) asks.
+        name = derive_shared_container_name(project_name, image)
 
     ephemeral = spec.get("ephemeral", False)
     if not isinstance(ephemeral, bool):

@@ -126,11 +126,12 @@ def test_process_flags_and_options(tmp_path: Path) -> None:
         base_dir=str(tmp_path),
         groups={"video": 44},
     )
-    assert processed.name == "myproj-web"
+    assert processed.name.startswith("myproj-")
+    assert processed.name != "myproj-web"
     assert processed.environment == {"WHO": "daniel", "PASSED": "yes"}
     assert processed.group_add == ["44", "44"]
     flags = processed.cli_flags(uid=1000, gid=1000)
-    assert flags[:2] == ["--name", "myproj-web"]
+    assert flags[:2] == ["--name", processed.name]
     assert "--rm" in flags
     assert "--network" in flags and "host" in flags
     assert (
@@ -167,7 +168,9 @@ def test_process_name_and_project(tmp_path: Path) -> None:
         node_name="Foo/Bar Baz",
         host_env={},
     )
-    assert derived.name == "My-App-Foo-Bar-Baz"
+    # Default name keys on project+image, not the requesting node.
+    assert derived.name.startswith("My-App-")
+    assert "Foo" not in derived.name and "Bar" not in derived.name
     with pytest.raises(ContainerError, match="invalid container name"):
         process_container(
             {"image": "alpine", "name": "-bad"},
@@ -203,6 +206,51 @@ def test_process_env_expansion_errors() -> None:
         host_env={},
     )
     assert literal.environment == {"X": "$HOME"}
+
+
+def test_default_name_shared_per_project_and_image() -> None:
+    # Nodes in one project using the same image share one container:
+    # the name must not depend on which node asked.  An explicit
+    # name still wins, and a different image gets a different name.
+    image = "docker.io/jfxs/devcontainer-uv:0.13.8-001"
+    sync = process_container(
+        {"image": image},
+        project_name="pyapp_default",
+        node_name="sync",
+        host_env={},
+    )
+    app = process_container(
+        {"image": image},
+        project_name="pyapp_default",
+        node_name="app",
+        host_env={},
+    )
+    assert sync.name == app.name
+    assert sync.name.startswith("pyapp_default-")
+
+    other_image = process_container(
+        {"image": "docker.io/library/alpine:3.20"},
+        project_name="pyapp_default",
+        node_name="sync",
+        host_env={},
+    )
+    assert other_image.name != sync.name
+
+    other_project = process_container(
+        {"image": image},
+        project_name="otherproj",
+        node_name="sync",
+        host_env={},
+    )
+    assert other_project.name != sync.name
+
+    explicit = process_container(
+        {"image": image, "name": "pinned"},
+        project_name="pyapp_default",
+        node_name="sync",
+        host_env={},
+    )
+    assert explicit.name == "pinned"
 
 
 def test_process_passthrough_env() -> None:

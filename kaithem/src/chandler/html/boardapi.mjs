@@ -183,6 +183,13 @@ async function initializeState(board) {
 
 let cueSetData = {};
 
+// Group-property writes not yet echoed back by the server, keyed by
+// group + property. A groupmeta snapshot taken before the write (e.g. a
+// queued alpha push) can arrive after the local edit; applying it would
+// clobber the new value back to the pre-write one. While a write is
+// pending, ignore incoming values for that property that differ from it.
+const pendingGroupPropertyWrites = {};
+
 function triggerShortcut(sc) {
   api_link.send(['shortcut', sc]);
 }
@@ -206,7 +213,16 @@ async function setGroupProperty(group, property, value) {
     var b = {};
     b[property] = value;
 
-    setAwaitMessage((m) => m[0] == 'groupmeta' && m[1] == group);
+    pendingGroupPropertyWrites[group + property] = value;
+    // Ack only on an echo actually carrying the value we sent; any
+    // groupmeta message for this group is not proof the write landed.
+    setAwaitMessage(
+      (m) =>
+        m[0] == 'groupmeta' &&
+        m[1] == group &&
+        m[2] != undefined &&
+        m[2][property] == value
+    );
 
     let response = fetch('/chandler/api/set-group-properties/' + group, {
       method: 'PUT',
@@ -229,6 +245,7 @@ async function setGroupProperty(group, property, value) {
         resolve(0);
       }, 0)
     );
+    delete pendingGroupPropertyWrites[group + property];
 
     await awaitMessage();
   });
@@ -1509,6 +1526,19 @@ function _handleServerMessage(v) {
 
     if (v[2].alpha != undefined) {
       old_vue_set(alphas.value, v[1], v[2].alpha);
+    }
+
+    // Don't let a snapshot taken before a local write revert that write.
+    if (v[2]) {
+      for (var prop_key in v[2]) {
+        const pending_key = v[1] + prop_key;
+        if (
+          pending_key in pendingGroupPropertyWrites &&
+          v[2][prop_key] !== pendingGroupPropertyWrites[pending_key]
+        ) {
+          delete v[2][prop_key];
+        }
+      }
     }
 
     //Just update existing data if we can

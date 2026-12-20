@@ -621,7 +621,10 @@ def test_runtime_fixture_and_main_lifecycle(tmp_path, monkeypatch):
         assert (project / "started.flag").exists()
         fixtures = {f["name"]: f for f in rt.get_fixtures()}
         assert fixtures["app"]["status"] == "running"
-        assert fixtures["app"]["container_name"] == "demo-app"
+        # Default name keys on project+image (shared container), so
+        # it no longer carries the fixture/node name.
+        assert fixtures["app"]["container_name"].startswith("demo-")
+        assert fixtures["app"]["container_name"] != "demo-app"
         # /ipc is always injected, /app and /data came from the spec.
         mounts = " ".join(fake.run_calls[0]["mounts"])
         assert "dst=/ipc" in mounts

@@ -88,15 +88,7 @@ test('test', async ({ page }) => {
   await page.getByLabel('Default Alpha').fill('0.22');
   await page.getByLabel('Default Alpha').blur();
 
-  // This one line is flaky.
-  const inputvalue = await page.getByLabel('Default Alpha').inputValue();
-  if (!(inputvalue == '0.22')) {
-    await delay(2500);
-    await page.getByLabel('Default Alpha').click();
-    await page.getByLabel('Default Alpha').fill('0.22');
-  }
-  await delay(200);
-  expect(await page.getByLabel('Default Alpha').inputValue()).toBe('0.22');
+  await expect(page.getByLabel('Default Alpha')).toHaveValue('0.22');
 
   await page.getByRole('heading', { name: 'Sound' }).click();
 
