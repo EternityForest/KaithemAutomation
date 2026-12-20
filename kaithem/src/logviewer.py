@@ -3,15 +3,13 @@
 
 import io
 import logging
-import os
-import re
 import time
 from collections import deque
+from typing import override
 
-import quart
 from scullery import ratelimits, workers
 
-from . import directories, fsutil, pages, quart_app, util, widgets
+from . import pages, quart_app, widgets
 
 syslogwidget = widgets.ScrollingWindow(2500)
 syslogwidget.require("view_admin_info")
@@ -77,6 +75,7 @@ def f():
 
 
 class WebHandler(logging.Handler):
+    @override
     def emit(self, record: logging.LogRecord):
         if ratelimiter.limit():
             if len(buffer) > 1024:
@@ -89,28 +88,16 @@ class WebHandler(logging.Handler):
 
 handler = WebHandler()
 handler.setLevel(logging.INFO)
+# Share logconfig's formatter when available so web rendering matches the
+# console exactly (single traceback, structlog fields rendered once).
+try:
+    from . import logconfig
+
+    handler.setFormatter(logconfig.shared_formatter)
+except Exception:
+    pass
 rootlogger = logging.getLogger()
 rootlogger.addHandler(handler)
-
-
-def listlogdumps():
-    where = os.path.join(directories.logdir, "dumps")
-    logz = []
-    r = re.compile(r"^.+_([0-9]*\.[0-9]*)\.log(\.gz|\.bz2)?$")
-    for i in util.get_files(where):
-        m = r.match(i)
-        if m is not None:
-            # Make time,fn,ext,size tuple
-            # I have no clue how this line is suppoed to work.
-            logz.append(
-                (
-                    float(m.groups("")[0]),
-                    i,
-                    m.groups("Uncompressed")[1],
-                    os.path.getsize(os.path.join(where, i)),
-                )
-            )
-    return logz
 
 
 @quart_app.app.route("/syslog")
@@ -120,31 +107,3 @@ def logindex():
     except PermissionError:
         return pages.loginredirect(pages.geturl())
     return pages.get_template("syslog/index.html").render()
-
-
-@quart_app.app.route("/syslog/servelog/<filename>")
-async def servelog(filename):
-    try:
-        pages.require("view_admin_info")
-    except PermissionError:
-        return pages.loginredirect(pages.geturl())
-    try:
-        filename = fsutil.safe_join(directories.logdir, "dumps", filename)
-    except ValueError:
-        quart.abort(404)
-    return await quart.send_file(
-        filename,
-        as_attachment=True,
-        attachment_filename=os.path.split(filename)[1],
-    )
-
-
-@quart_app.app.route("/syslog/archive")
-def logarchive():
-    try:
-        pages.require("view_admin_info")
-    except PermissionError:
-        return pages.loginredirect(pages.geturl())
-    return pages.get_template("syslog/archive.html").render(
-        files=listlogdumps()
-    )

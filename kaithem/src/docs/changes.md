@@ -40,11 +40,10 @@ Replacing it is the brand new debugger, a true DAP debugger that can debug the k
 * [coffin] Resource types using scan_dir deprecated(Currently only pages and events)
 * [sparkles] New resource type: Voice Agent, trigger shortcuts or talk to AI agents with Cactus Compute STT
 * [security]  GHSA-3rvq-2f4m-7477 path traversal allowed unauthenticated users to read any path.
+* [developer] Static analysis and taint checking for aforementioned path traversal.
 * [developer] New test runner tool cooperskeep-bridge replaces makefiles for project build tasks with a TUI.  Run with ./scripts/cooperskeep-bridge.
 * [developer] cooperskeep-bridge gains the `ckbridge` CLI: `ckbridge tests/pytest`, `ckbridge actions/build/docker/create-buildx-builder`, `ckbridge fixtures/<name>` (and `ckbridge --stop fixtures/<name>`) run one node non-interactively, exit code reporting pass/fail. The TUI inspector shows the CLI equivalent for the selected node.
-
-
-
+* [bug] Duplicate log entries.
 
 
 
