@@ -1,0 +1,15 @@
+# Build context for most images is the parent of this repo (see
+# docker/docker-compose.yaml: context: ../../). These runtime state
+# dirs live inside the repo and must never be sent as context:
+# .kaithem-podman-storage-in-container contains root-owned overlay
+# work dirs that fail with "permission denied" during context
+# transfer and abort the whole bake. Bare names cover contexts
+# rooted at this repo; KaithemAutomation/ names cover ../.. contexts.
+.kaithem-podman-storage/
+.kaithem-podman-storage-in-container/
+.kaithem-web-resources-cache-in-container/
+.kaithem-hf-cache-in-container/
+KaithemAutomation/.kaithem-podman-storage/
+KaithemAutomation/.kaithem-podman-storage-in-container/
+KaithemAutomation/.kaithem-web-resources-cache-in-container/
+KaithemAutomation/.kaithem-hf-cache-in-container/

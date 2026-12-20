@@ -98,6 +98,7 @@ category = "Build/Docker"
 description = "Multiarch bake + push to the local registry + pull (ckbridge actions/build/docker/build-production-docker-images)"
 depends = "registry"
 cmd = """
+set -e
 echo "Building docker cross platform images for Kaithem ${KAITHEM_VERSION}"
 cd ./docker
 mkdir -p ${DOCKER_BUILD_DIR}
@@ -117,6 +118,7 @@ category = "Build/Docker"
 description = "Embedded-lab multiarch bake + push to the local registry + pull (ckbridge actions/build/docker/build-embedded-lab-docker-image)"
 depends = "registry"
 cmd = """
+set -e
 echo "Building docker cross platform images for Kaithem ${KAITHEM_VERSION}"
 cd ./docker
 mkdir -p ${DOCKER_BUILD_DIR}

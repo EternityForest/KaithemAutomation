@@ -165,9 +165,7 @@ class _Extractor:
             return found
         # Imported lock alias: ``from app import y_lock`` used here.
         if "." not in key:
-            scoped = self.collected.var_aliases.get(
-                (self.info.path, key)
-            )
+            scoped = self.collected.var_aliases.get((self.info.path, key))
             if scoped is not None:
                 return self.collected.locks.get(scoped)
         return None
@@ -192,9 +190,7 @@ class _Extractor:
             return None
         return f"{scoped}::set"
 
-    def _fact_for_test_atom(
-        self, node: ast.expr, depth: int = 0
-    ) -> str | None:
+    def _fact_for_test_atom(self, node: ast.expr, depth: int = 0) -> str | None:
         """Fact token a bare test atom asserts, or None.
 
         Handles ``<tls>.attr``, ``getattr(<tls>, "attr", ...)``,
@@ -234,9 +230,7 @@ class _Extractor:
             return None
         return None
 
-    def _facts_for_condition(
-        self, test: ast.expr, truthy: bool
-    ) -> set[str]:
+    def _facts_for_condition(self, test: ast.expr, truthy: bool) -> set[str]:
         """Facts known on the ``truthy`` branch of ``test``.
 
         ``A or B`` true-branch asserts at least one of A/B (not each),
@@ -250,16 +244,12 @@ class _Extractor:
             if isinstance(test.op, ast.And) and truthy:
                 result: set[str] = set()
                 for value in test.values:
-                    result.update(
-                        self._facts_for_condition(value, True)
-                    )
+                    result.update(self._facts_for_condition(value, True))
                 return result
             if isinstance(test.op, ast.Or) and not truthy:
                 result = set()
                 for value in test.values:
-                    result.update(
-                        self._facts_for_condition(value, False)
-                    )
+                    result.update(self._facts_for_condition(value, False))
                 return result
             return set()
         fact = self._fact_for_test_atom(test)
@@ -267,9 +257,7 @@ class _Extractor:
             return set()
         return {fact} if truthy else set()
 
-    def _absent_for_condition(
-        self, test: ast.expr, truthy: bool
-    ) -> set[str]:
+    def _absent_for_condition(self, test: ast.expr, truthy: bool) -> set[str]:
         """Facts known absent on the ``truthy`` branch of ``test``."""
         if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
             return self._absent_for_condition(test.operand, not truthy)
@@ -282,9 +270,7 @@ class _Extractor:
             if isinstance(test.op, ast.Or) and not truthy:
                 result = set()
                 for value in test.values:
-                    result.update(
-                        self._absent_for_condition(value, False)
-                    )
+                    result.update(self._absent_for_condition(value, False))
                 return result
             return set()
         if isinstance(test, ast.BoolOp):
@@ -301,9 +287,7 @@ class _Extractor:
             return {fact}
         return set()
 
-    def _dnf_facts(
-        self, test: ast.expr, truthy: bool
-    ) -> list[frozenset[str]]:
+    def _dnf_facts(self, test: ast.expr, truthy: bool) -> list[frozenset[str]]:
         """DNF alternatives of fact sets asserted on a branch.
 
         ``A or B`` (true) → ``[{A}, {B}]``; ``A and B`` (true) →
@@ -325,11 +309,7 @@ class _Extractor:
                     if len(dnf) == 1:
                         merged.update(dnf[0])
                     else:
-                        merged.update(
-                            fact
-                            for alt in dnf
-                            for fact in alt
-                        )
+                        merged.update(fact for alt in dnf for fact in alt)
                 return [frozenset(merged)] if merged else []
             if isinstance(test.op, ast.And) and not truthy:
                 result = []
@@ -460,12 +440,8 @@ class _Extractor:
             fact = self._tls_fact_for(target)
             if fact is not None:
                 value = stmt.value
-                truthy = isinstance(value, ast.Constant) and bool(
-                    value.value
-                )
-                self._emit(
-                    "fact", stmt, fact=fact, fact_value=truthy
-                )
+                truthy = isinstance(value, ast.Constant) and bool(value.value)
+                self._emit("fact", stmt, fact=fact, fact_value=truthy)
                 self.state.set_fact(fact, truthy)
         for child in ast.iter_child_nodes(stmt):
             if isinstance(child, ast.expr):
@@ -485,15 +461,11 @@ class _Extractor:
         # Failure guard: ``if not lock.acquire(): raise`` runs with
         # nothing held — suppress the guarded lock inside the body.
         if negated_keys:
-            self.state.suppressed_keys_stack.append(
-                frozenset(negated_keys)
-            )
+            self.state.suppressed_keys_stack.append(frozenset(negated_keys))
         if true_facts:
             self.state.fact_guards_stack.append(frozenset(true_facts))
         if true_absent:
-            self.state.absent_guards_stack.append(
-                frozenset(true_absent)
-            )
+            self.state.absent_guards_stack.append(frozenset(true_absent))
         # Positive guard: body runs with the lock held — emit an
         # acquire/release pair around it so downstream events see
         # the lock held (order edges), without leaking past the if.
@@ -520,37 +492,35 @@ class _Extractor:
         # raise/return``): code after the if holds the lock.  Emit
         # the acquire now (linear order: body events precede it,
         # matching the failure path where nothing is held).
-        if negated_keys and stmt.body and isinstance(
-            stmt.body[-1], (ast.Return, ast.Raise)
+        if (
+            negated_keys
+            and stmt.body
+            and isinstance(stmt.body[-1], (ast.Return, ast.Raise))
         ):
             for key in sorted(negated_keys):
                 lock = self.collected.locks.get(key)
-                if lock is not None and key not in {
-                    h.key for h in snapshot
-                }:
+                if lock is not None and key not in {h.key for h in snapshot}:
                     self._emit("acquire", stmt, lock=lock)
-                    self.state.push_acquire(
-                        key, self._acquire_origin()
-                    )
+                    self.state.push_acquire(key, self._acquire_origin())
         # A conditional acquire held inside the body does not
         # unconditionally hold after the if (and the failure path
         # holds nothing): restore the pre-if held set — except the
         # negated-early-exit acquire just emitted, which holds on
         # the fallthrough path.
-        fallthrough_held = [
-            h for h in self.state.held if h.key in negated_keys
-        ] if negated_keys and stmt.body and isinstance(
-            stmt.body[-1], (ast.Return, ast.Raise)
-        ) else []
+        fallthrough_held = (
+            [h for h in self.state.held if h.key in negated_keys]
+            if negated_keys
+            and stmt.body
+            and isinstance(stmt.body[-1], (ast.Return, ast.Raise))
+            else []
+        )
         self.state.restore_held(snapshot)
         for held_entry in fallthrough_held:
             self.state.push_acquire(held_entry.key, held_entry.origin)
         if false_facts:
             self.state.fact_guards_stack.append(frozenset(false_facts))
         if false_absent:
-            self.state.absent_guards_stack.append(
-                frozenset(false_absent)
-            )
+            self.state.absent_guards_stack.append(frozenset(false_absent))
         # Else branch of a positive guard runs with nothing acquired
         # for it; else of a negated guard runs with it held.  (With
         # no else body, the fallthrough emission above already
@@ -603,21 +573,15 @@ class _Extractor:
                 self.state.pop_release(key)
             self.state.restore_held(snapshot)
         elif negated_keys:
-            self.state.suppressed_keys_stack.append(
-                frozenset(negated_keys)
-            )
+            self.state.suppressed_keys_stack.append(frozenset(negated_keys))
             self.walk_body(stmt.body)
             self.state.suppressed_keys_stack.pop()
             self.state.restore_held(snapshot)
         else:
             if true_facts:
-                self.state.fact_guards_stack.append(
-                    frozenset(true_facts)
-                )
+                self.state.fact_guards_stack.append(frozenset(true_facts))
             if true_absent:
-                self.state.absent_guards_stack.append(
-                    frozenset(true_absent)
-                )
+                self.state.absent_guards_stack.append(frozenset(true_absent))
             self.walk_body(stmt.body)
             if true_absent:
                 self.state.absent_guards_stack.pop()
@@ -626,25 +590,25 @@ class _Extractor:
             self.state.restore_held(snapshot)
         self.walk_body(stmt.orelse)
 
-    def _guard_acquire_keys(
-        self, test: ast.expr, negated: bool
-    ) -> set[str]:
+    def _guard_acquire_keys(self, test: ast.expr, negated: bool) -> set[str]:
         """Lock keys acquired by ``test`` under the given polarity.
 
         ``lock.acquire()`` is positive, ``not lock.acquire()`` /
         ``lock.acquire() == False`` are negated forms.
         """
         keys: set[str] = set()
-        stack: list[tuple[ast.expr, bool]] = [(test, negated)]
+        # Accumulated polarity starts unnegated; each ``not`` flips
+        # it.  A leaf records only when the accumulated polarity
+        # equals the queried one (bare ``lock.acquire()`` is positive
+        # even when querying for negated acquires).
+        stack: list[tuple[ast.expr, bool]] = [(test, False)]
         seen: set[int] = set()
         while stack:
             node, want_negated = stack.pop()
             if id(node) in seen:
                 continue
             seen.add(id(node))
-            if isinstance(node, ast.UnaryOp) and isinstance(
-                node.op, ast.Not
-            ):
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
                 stack.append((node.operand, not want_negated))
             elif isinstance(node, ast.BoolOp):
                 for value in node.values:
@@ -655,17 +619,12 @@ class _Extractor:
                     stack.append((comparator, want_negated))
             elif isinstance(node, ast.Call):
                 func = node.func
-                if (
-                    isinstance(func, ast.Attribute)
-                    and func.attr == "acquire"
-                ):
+                if isinstance(func, ast.Attribute) and func.attr == "acquire":
                     # Only record acquires whose accumulated polarity
                     # matches the queried one: ``not lock.acquire()``
                     # is a negated acquire, not a positive one.
                     if want_negated == negated:
-                        lock = self._lock_for_key(
-                            _receiver_key(func.value)
-                        )
+                        lock = self._lock_for_key(_receiver_key(func.value))
                         if lock is not None:
                             keys.add(lock.key)
                     continue
@@ -800,9 +759,7 @@ class _Extractor:
             if lock is not None and attr == "acquire":
                 if self._is_unconditional_acquire(call):
                     self._emit("acquire", call, lock=lock)
-                    self.state.push_acquire(
-                        lock.key, self._acquire_origin()
-                    )
+                    self.state.push_acquire(lock.key, self._acquire_origin())
                 return
             if lock is not None and attr == "release":
                 self._emit("release", call, lock=lock)
@@ -822,9 +779,7 @@ class _Extractor:
                 fact = self._event_fact_for(func.value)
                 if fact is not None:
                     value = attr == "set"
-                    self._emit(
-                        "fact", call, fact=fact, fact_value=value
-                    )
+                    self._emit("fact", call, fact=fact, fact_value=value)
                     self.state.set_fact(fact, value)
                     return
 
@@ -854,14 +809,35 @@ class _Extractor:
                 return
 
             if attr in self.config.join_methods:
-                self._emit(
-                    "join",
-                    call,
-                    callee_label=dotted,
-                    has_timeout=self._has_timeout(call) or bool(call.args),
-                    target_hint=receiver_key or dotted_name(func.value),
+                # ``os.path.join`` & friends are path joins, not thread
+                # joins.  Skip path-module receivers and calls with
+                # >=2 positional args (Thread.join takes at most a
+                # single timeout).
+                receiver_dotted = dotted_name(func.value)
+                receiver_head = (
+                    receiver_dotted.split(".")[0] if receiver_dotted else ""
                 )
-                return
+                is_path_module = receiver_dotted in {
+                    "os.path",
+                    "posixpath",
+                    "ntpath",
+                    "pathlib",
+                    "pathlib.PosixPath",
+                    "pathlib.WindowsPath",
+                    "pathlib.Path",
+                    "PurePath",
+                    "PurePosixPath",
+                    "PureWindowsPath",
+                } or receiver_head in {"posixpath", "ntpath"}
+                if not is_path_module and len(call.args) < 2:
+                    self._emit(
+                        "join",
+                        call,
+                        callee_label=dotted,
+                        has_timeout=self._has_timeout(call) or bool(call.args),
+                        target_hint=receiver_key or dotted_name(func.value),
+                    )
+                    return
 
             if attr == "wait" and not awaited:
                 hint = (receiver_key or "").lower()
@@ -1008,9 +984,7 @@ def _entry_guard_alternatives(
     saved_aliases = dict(extractor.state.aliases)
     for stmt in node.body:
         # Docstring / bare string statement: not a guard, skip.
-        if isinstance(stmt, ast.Expr) and isinstance(
-            stmt.value, ast.Constant
-        ):
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
             continue
         if isinstance(stmt, ast.Assign):
             for target in stmt.targets:
@@ -1020,9 +994,7 @@ def _entry_guard_alternatives(
         if isinstance(stmt, ast.If) and extractor._is_early_return_body(
             stmt.body
         ):
-            alternatives.extend(
-                extractor._dnf_facts(stmt.test, True)
-            )
+            alternatives.extend(extractor._dnf_facts(stmt.test, True))
             continue
         break
     extractor.state.aliases = saved_aliases
@@ -1043,15 +1015,10 @@ def _event_facts_guaranteed(
 
     def visit(body: list[ast.stmt]) -> None:
         for stmt in body:
-            if isinstance(stmt, ast.Expr) and isinstance(
-                stmt.value, ast.Call
-            ):
+            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
                 call = stmt.value
                 func = call.func
-                if (
-                    isinstance(func, ast.Attribute)
-                    and func.attr == "set"
-                ):
+                if isinstance(func, ast.Attribute) and func.attr == "set":
                     fact = extractor._event_fact_for(func.value)
                     if fact is not None:
                         facts.add(fact)

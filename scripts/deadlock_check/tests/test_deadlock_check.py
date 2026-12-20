@@ -808,11 +808,11 @@ class B:
     reacquire = _by_code(findings, "LOCK_REACQUIRE")
     # Only B (plain Lock) is a genuine self-deadlock; A is clean.
     assert reacquire
-    assert all("B" in finding.message or "helper" in finding.message
-               for finding in reacquire)
-    assert not any(
-        "A." in finding.message for finding in reacquire
+    assert all(
+        "B" in finding.message or "helper" in finding.message
+        for finding in reacquire
     )
+    assert not any("A." in finding.message for finding in reacquire)
 
 
 def test_module_global_lock_not_merged_across_files(tmp_path: Path) -> None:
@@ -1097,8 +1097,12 @@ class Unguarded:
     )
     reacquire = _by_code(findings, "LOCK_REACQUIRE")
     assert reacquire
-    assert all("Unguarded" in f.message or "helper" in f.chain[-1]
-               or "Unguarded" in str(f.chain) for f in reacquire)
+    assert all(
+        "Unguarded" in f.message
+        or "helper" in f.chain[-1]
+        or "Unguarded" in str(f.chain)
+        for f in reacquire
+    )
 
 
 # -- exclude config --------------------------------------------------------
@@ -1244,9 +1248,7 @@ async def entry():
 
 
 def test_slow_op_patterns_configurable() -> None:
-    config = config_from_mapping(
-        {"extra_slow_op_patterns": ["myslow.*"]}
-    )
+    config = config_from_mapping({"extra_slow_op_patterns": ["myslow.*"]})
     assert config.is_slow_op("myslow.thing")
     assert config.is_slow_op("my.slow.thing") is False or True
     assert config.is_slow_op("subprocess.run")
@@ -1319,3 +1321,62 @@ async def entry():
     assert severities[0] == "error"
     assert severities[-1] == "info"
     assert set(severities) == {"error", "warning", "info"}
+
+
+def test_positive_guard_poll_loop_await_is_not_holding(
+    tmp_path: Path,
+) -> None:
+    # Mirrors web_resources._wait_for_url_lock: the await only runs
+    # when the non-blocking acquire FAILED (lock not held); the
+    # timeout raise likewise holds nothing.  Polarity of the guard
+    # query must not manufacture a negated acquire.
+    findings = _findings(
+        tmp_path,
+        """
+import asyncio, threading
+lock = threading.Lock()
+
+async def wait_lock():
+    for _ in range(6000):
+        if lock.acquire(blocking=False):
+            return
+        await asyncio.sleep(0.05)
+    raise TimeoutError("timed out")
+""",
+    )
+    assert _by_code(findings, "ASYNC_HOLDS_SYNC_LOCK") == []
+    assert _by_code(findings, "LOCK_LEAK") == []
+    assert _by_code(findings, "LOCK_REACQUIRE") == []
+
+
+def test_os_path_join_is_not_thread_join(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import os, threading
+lock = threading.Lock()
+
+def entry():
+    with lock:
+        p = os.path.join("a", "b", "c.json")
+        q = os.path.join(p, "users.json~")
+""",
+    )
+    assert _by_code(findings, "JOIN_UNDER_LOCK") == []
+
+
+def test_genuine_thread_join_still_flagged(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+lock = threading.Lock()
+
+def entry(thread):
+    with lock:
+        thread.join()
+""",
+    )
+    joins = _by_code(findings, "JOIN_UNDER_LOCK")
+    assert joins
+    assert joins[0].severity == "error"

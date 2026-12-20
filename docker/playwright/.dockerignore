@@ -5,3 +5,11 @@ vendor
 .venv
 .test_venvs
 __pycache__
+.kaithem-podman-storage/
+.kaithem-podman-storage-in-container/
+.kaithem-web-resources-cache-in-container/
+.kaithem-hf-cache-in-container/
+KaithemAutomation/.kaithem-podman-storage/
+KaithemAutomation/.kaithem-podman-storage-in-container/
+KaithemAutomation/.kaithem-web-resources-cache-in-container/
+KaithemAutomation/.kaithem-hf-cache-in-container/
