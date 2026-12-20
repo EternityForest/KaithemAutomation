@@ -26,6 +26,7 @@ import threading
 import time
 import urllib.parse
 from collections.abc import Awaitable, Callable
+from itertools import islice
 from pathlib import Path
 from typing import cast, override
 
@@ -33,7 +34,7 @@ import pyte
 from textual import on
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.events import Click, Key, Paste
+from textual.events import Click, Key, MouseScrollDown, MouseScrollUp, Paste
 from textual.screen import ModalScreen
 from textual.widgets import (
     Button,
@@ -48,7 +49,7 @@ from textual.widgets import (
 )
 from textual.widgets._tree import TreeNode
 
-from .config import Config, command_text
+from .config import Config, GroupDef, command_text
 from .engine import Engine, NodeState, ProcStats, Status
 
 # One glyph per lifecycle state, used everywhere the tree is drawn.
@@ -293,6 +294,25 @@ class TerminalLog(RichLog):
             event.stop()
             event.prevent_default()
 
+    @override
+    def _on_mouse_scroll_up(self, event: MouseScrollUp) -> None:
+        # First wheel-up over a screen-only console expands it to
+        # full scrollback (rendering 500 history rows every frame
+        # would cost ~100ms); later notches scroll normally.
+        app = cast("TestRunnerApp", self.app)
+        if app.expand_console_history():
+            event.stop()
+            return
+        super()._on_mouse_scroll_up(event)
+
+    @override
+    def _on_mouse_scroll_down(self, event: MouseScrollDown) -> None:
+        super()._on_mouse_scroll_down(event)
+        # Wheeling back to the live bottom collapses the expanded
+        # scrollback render back to the cheap screen-only path.
+        app = cast("TestRunnerApp", self.app)
+        app.collapse_console_history()
+
 
 class TestRunnerApp(App[None]):
     """Dashboard TUI over an Engine instance."""
@@ -310,6 +330,7 @@ class TestRunnerApp(App[None]):
     #console-toolbar { height: 3; }
     #pages-pane { height: 1fr; display: none; }
     #pages-pane.visible { display: block; }
+    #pages-scroll { height: 1fr; }
     #pw-box, #confirm-box {
         width: 60; height: auto; padding: 1 2;
         background: $surface; border: thick $primary;
@@ -348,6 +369,16 @@ class TestRunnerApp(App[None]):
         # Log lines arrive far faster than the UI can repaint; only
         # append on each line and flush labels/inspector on the tick.
         self._panes_dirty = False
+        # Batched log flush (100ms): counts of engine _emit appends
+        # per node, mirroring the engine deques; lets _flush_log
+        # find unseen lines even after a deque wraps (maxlen).
+        self._log_dirty = False
+        self._emitted: dict[str, int] = {}
+        self._label_cache: dict[str, str] = {}
+        self._group_files_cache: dict[str, list[str]] = {}
+        self._insp_text_cache: str | None = None
+        self._pending_cache: tuple[str, bool] = ("", False)
+        self._insp_status_cache: str | None = None
         self._dyn_signature: tuple[tuple[str, str], ...] | None = None
         self._dyn_generation = 0
         # node_id -> (monotonic stamp, stats); node_stats walks /proc,
@@ -357,9 +388,14 @@ class TestRunnerApp(App[None]):
         self._tick_count = 0
         self._periodic_scan_active = False
         # VT100 terminal state per interactive session (pyte).
-        self._vt_screens: dict[str, pyte.Screen] = {}
+        self._vt_screens: dict[str, pyte.HistoryScreen] = {}
         self._vt_streams: dict[str, pyte.ByteStream] = {}
         self._vt_dirty: set[str] = set()
+        # Scrollback expansion is opt-in per session (wheel-up):
+        # the ordinary render stays screen-only and cheap.
+        self._vt_expanded_session: str | None = None
+        self._vt_rendered_session: str | None = None
+        self._vt_last_expanded_render = 0.0
         engine.listener = self._on_engine_line
 
     # -- threading --------------------------------------------------------
@@ -415,6 +451,13 @@ class TestRunnerApp(App[None]):
             data = line if isinstance(line, bytes) else str(line).encode()
             self._dispatch_to_app(self._feed_pty, node_id, data)
             return
+        # "line"/"state" events append to the target node's deque
+        # (if it exists) and to the dashboard deque in the engine;
+        # mirror those counts for the batched log flush. PTY data
+        # bypasses the text logs entirely.
+        if node_id in self.engine.nodes:
+            self._emitted[node_id] = self._emitted.get(node_id, 0) + 1
+        self._emitted["dashboard"] = self._emitted.get("dashboard", 0) + 1
         if kind == "state":
             self._dispatch_to_app(self._refresh_state_only, node_id)
             return
@@ -426,6 +469,7 @@ class TestRunnerApp(App[None]):
         # Lifecycle transitions (start/stop/finish) invalidate the
         # cached live-process stats for that node.
         self._stats_cache.pop(node_id, None)
+        self._log_dirty = True
         self._update_tree_labels()
         self._refresh_inspector()
 
@@ -445,7 +489,7 @@ class TestRunnerApp(App[None]):
 
     def _vt_for(
         self, session_id: str
-    ) -> tuple[pyte.Screen, pyte.ByteStream] | None:
+    ) -> tuple[pyte.HistoryScreen, pyte.ByteStream] | None:
         if pyte is None:
             return None
         existing = self._vt_screens.get(session_id)
@@ -454,7 +498,10 @@ class TestRunnerApp(App[None]):
         session = self.engine.sessions.get(session_id)
         cols = session.cols if session else 100
         rows = session.rows if session else 30
-        screen = pyte.Screen(cols, rows)
+        # HistoryScreen keeps lines that scroll off the top (up to
+        # the history cap) so the console pane has real scrollback
+        # to wheel through instead of only the live screenful.
+        screen = pyte.HistoryScreen(cols, rows, history=500)
         stream = pyte.ByteStream(screen)
         self._vt_screens[session_id] = screen
         self._vt_streams[session_id] = stream
@@ -498,18 +545,97 @@ class TestRunnerApp(App[None]):
                 pass
             self.engine.resize_session(session_id, cols, rows)
         console = self.query_one("#console-log", RichLog)
+        # Preserve the reading position across the clear+rewrite:
+        # output arriving while the user is scrolled into the
+        # scrollback must not yank the view back to the bottom.
+        # A different session than last rendered starts at the
+        # bottom regardless of where the old view was scrolled.
+        prev_y = console.scroll_y
+        max_y = console.max_scroll_y
+        at_bottom = prev_y >= max_y
+        if self._vt_rendered_session != session_id:
+            prev_y = 0.0
+            at_bottom = True
+        # Scrollback rendering is gated: writing up to 500 history
+        # rows per frame costs ~100ms, so history is rendered only
+        # after a wheel-up expands the console, throttled to ~80ms,
+        # until a wheel-down back to the bottom collapses it.
+        expanded = self._vt_expanded_session == session_id
+        if expanded:
+            now = time.monotonic()
+            if now - self._vt_last_expanded_render < 0.08:
+                self._vt_dirty.add(session_id)
+                return
+        self._vt_rendered_session = session_id
         console.clear()
-        # Index buffer by row number: pyte >= 0.8 buffer is a dict of
-        # row index -> row (iterating it yields int keys, not rows;
-        # indexing creates blank rows on demand); older buffers are
-        # lists indexed the same way.  The cursor is overlaid on its
-        # own row/column, not appended after the last row.
+        # Render scrollback (lines that scrolled off the VT screen
+        # into HistoryScreen.history.top) above the live screen so
+        # the RichLog has content to wheel through. Index buffer by
+        # row number: pyte >= 0.8 buffer is a dict of row index ->
+        # row (iterating it yields int keys, not rows; indexing
+        # creates blank rows on demand); older buffers are lists
+        # indexed the same way.  The cursor is overlaid on its own
+        # row/column, not appended after the last row.
+        if expanded:
+            for row in screen.history.top:
+                console.write(self._vt_row_text(row), scroll_end=False)
         buffer = screen.buffer
         cursor = screen.cursor
         show_cursor = cursor is not None and not cursor.hidden
         for y in range(screen.lines):
             cursor_x = cursor.x if show_cursor and y == cursor.y else None
-            console.write(self._vt_row_text(buffer[y], cursor_x))
+            console.write(
+                self._vt_row_text(buffer[y], cursor_x), scroll_end=False
+            )
+
+        # Writes are deferred renders: virtual size (and thus
+        # max_scroll_y) only catches up after refresh, so position
+        # the view from a post-refresh callback or it lands at 0.
+        def _restore_view() -> None:
+            try:
+                if at_bottom:
+                    console.scroll_end(animate=False)
+                elif prev_y:
+                    console.scroll_to(y=prev_y, animate=False)
+            except Exception:  # noqa: BLE001 - widgets mid-teardown
+                pass
+
+        console.call_after_refresh(_restore_view)
+        if expanded:
+            # Stamp completion, not start: an expanded render can
+            # take longer than the throttle window itself.
+            self._vt_last_expanded_render = time.monotonic()
+
+    def expand_console_history(self) -> bool:
+        """Expand the shown console to full scrollback (wheel-up).
+
+        Returns True when this call expanded (the wheel notch is
+        consumed by the expansion itself); False when already
+        expanded or no interactive console is shown.
+        """
+        session_id = self._console_session
+        if session_id is None or self._vt_expanded_session == session_id:
+            return False
+        session = self.engine.sessions.get(session_id)
+        if session is None or not session.interactive:
+            return False
+        self._vt_expanded_session = session_id
+        self._render_vt(session_id)
+        return True
+
+    def collapse_console_history(self) -> None:
+        """Drop the expanded scrollback render when at the bottom."""
+        session_id = self._vt_expanded_session
+        if session_id is None:
+            return
+        try:
+            console = self.query_one("#console-log", RichLog)
+        except Exception:  # noqa: BLE001 - widgets mid-teardown
+            return
+        if console.scroll_y < console.max_scroll_y:
+            return
+        self._vt_expanded_session = None
+        self._render_vt(session_id)
 
     def _render_vt_dirty(self) -> None:
         """Render the selected session's VT screen if it changed.
@@ -612,10 +738,14 @@ class TestRunnerApp(App[None]):
                         id="console-log", highlight=False, max_lines=5000
                     )
                 with Vertical(id="pages-pane"):
-                    yield Markdown(
-                        "# Help\n\nPick a page in the sidebar.",
-                        id="pages-markdown",
-                    )
+                    # Markdown is height:auto with overflow hidden;
+                    # without a scrollable ancestor long pages are
+                    # clipped with no way to reach the rest.
+                    with VerticalScroll(id="pages-scroll"):
+                        yield Markdown(
+                            "# Help\n\nPick a page in the sidebar.",
+                            id="pages-markdown",
+                        )
             with Vertical(id="inspector"):
                 yield Static("Inspector", id="insp-title")
                 yield VerticalScroll(Static("…", id="insp-body"))
@@ -634,6 +764,9 @@ class TestRunnerApp(App[None]):
         self._load_log("dashboard")
         self._refresh_inspector()
         self.set_interval(0.5, self._tick)
+        # Batched log-pane writes: coalesce bursts into one
+        # write_lines() call per flush instead of per line.
+        self.set_interval(0.1, self._flush_log)
         # VT repaint on its own fast timer: keystroke echo must not
         # wait for the 0.5s inspector tick.
         self.set_interval(0.016, self._render_vt_dirty)
@@ -694,9 +827,12 @@ class TestRunnerApp(App[None]):
         self._tree_nodes.clear()
         self._action_parents.clear()
         self._session_nodes.clear()
+        self._label_cache.clear()
         root = tree.root
         root.set_label("Tests")
-        dash = root.add(self._label("dashboard"), data="dashboard")
+        dash_label = self._label("dashboard")
+        self._label_cache["dashboard"] = dash_label
+        dash = root.add(dash_label, data="dashboard")
         self._tree_nodes["dashboard"] = dash
         # Fixtures stay top-level (actions may depend on them later).
         fixture_nodes = [
@@ -707,15 +843,14 @@ class TestRunnerApp(App[None]):
         if fixture_nodes or not needle:
             parent = root.add("Fixtures", data=None)
             for nid in fixture_nodes:
-                parent.add_leaf(self._label(nid), data=nid)
-                leaf = self._find_node(root, nid)
-                if leaf is not None:
-                    self._tree_nodes[nid] = leaf
+                label = self._label(nid)
+                self._label_cache[nid] = label
+                self._tree_nodes[nid] = parent.add_leaf(label, data=nid)
         tests_root = root.add("Tests", data=None)
         for gname, group in self.engine.config.groups.items():
             files = [
                 fname
-                for fname in self.engine.config.group_files(group)
+                for fname in self._cached_group_files(gname, group)
                 if not needle or self._matches(f"test:{gname}:{fname}", needle)
             ]
             if not files and needle:
@@ -724,10 +859,9 @@ class TestRunnerApp(App[None]):
             self._tree_nodes[f"group:{gname}"] = gnode
             for fname in files:
                 tid = f"test:{gname}:{fname}"
-                gnode.add_leaf(self._label(tid), data=tid)
-                leaf = self._find_node(gnode, tid)
-                if leaf is not None:
-                    self._tree_nodes[tid] = leaf
+                label = self._label(tid)
+                self._label_cache[tid] = label
+                self._tree_nodes[tid] = gnode.add_leaf(label, data=tid)
         if self.engine.config.actions:
             actions_root = root.add("Actions", data=None)
             self._build_action_tree(actions_root, needle)
@@ -760,10 +894,9 @@ class TestRunnerApp(App[None]):
                     existing = parent.add(part, data=None)
                     self._action_parents[key] = existing
                 parent = existing
-            parent.add_leaf(self._label(aid), data=aid)
-            leaf = self._find_node(root, aid)
-            if leaf is not None:
-                self._tree_nodes[aid] = leaf
+            label = self._label(aid)
+            self._label_cache[aid] = label
+            self._tree_nodes[aid] = parent.add_leaf(label, data=aid)
 
     def _build_pages_tree(self, root: TreeNode, needle: str) -> None:
         """Nested shortcut tree; leaves are page: nodes."""
@@ -782,10 +915,9 @@ class TestRunnerApp(App[None]):
                     existing = parent.add(part, data=None)
                     self._action_parents[key] = existing
                 parent = existing
-            parent.add_leaf(parts[-1], data=pid)
-            leaf = self._find_node(root, pid)
-            if leaf is not None:
-                self._tree_nodes[pid] = leaf
+            # Not label-cached: the leaf shows the bare page name
+            # until the first _update_tree_labels puts the glyph on.
+            self._tree_nodes[pid] = parent.add_leaf(parts[-1], data=pid)
 
     def _ensure_session_node(self, session_id: str) -> TreeNode | None:
         """Attach a session leaf under its action definition node."""
@@ -798,32 +930,45 @@ class TestRunnerApp(App[None]):
         parent = self._tree_nodes.get(session.action_id)
         if parent is None:
             return None
-        leaf = parent.add_leaf(self._label(session_id), data=session_id)
+        leaf_label = self._label(session_id)
+        self._label_cache[session_id] = leaf_label
+        leaf = parent.add_leaf(leaf_label, data=session_id)
         self._session_nodes[session_id] = leaf
         self._tree_nodes[session_id] = leaf
         parent.expand()
         return leaf
 
+    def _cached_group_files(self, gname: str, group: GroupDef) -> list[str]:
+        """group_files() globbed once per group for this app run.
+
+        The engine built its nodes from the same glob at startup,
+        so the displayed tree cannot diverge from this cache.
+        """
+        cached = self._group_files_cache.get(gname)
+        if cached is None:
+            cached = self.engine.config.group_files(group)
+            self._group_files_cache[gname] = cached
+        return cached
+
     def _update_tree_labels(self) -> None:
-        """Refresh glyphs in place (no rebuild, no scroll reset)."""
+        """Refresh glyphs in place (no rebuild, no scroll reset).
+
+        set_label() re-processes markup and schedules a reflow even
+        when the label is unchanged, so only nodes whose label
+        actually changed are touched.
+        """
         for session_id in list(self.engine.sessions):
             self._ensure_session_node(session_id)
         for node_id, tree_node in list(self._tree_nodes.items()):
-            tree_node.set_label(self._label(node_id))
+            label = self._label(node_id)
+            if self._label_cache.get(node_id) != label:
+                self._label_cache[node_id] = label
+                tree_node.set_label(label)
 
     def _matches(self, node_id: str, needle: str) -> bool:
         node = self.engine.nodes.get(node_id)
         haystack = f"{node_id} {node.label if node else ''}".lower()
         return needle in haystack
-
-    def _find_node(self, node: TreeNode, wanted: object) -> TreeNode | None:
-        if node.data == wanted:
-            return node
-        for child in node.children:
-            found = self._find_node(child, wanted)
-            if found is not None:
-                return found
-        return None
 
     def _node_id_for_data(self, data: object) -> str | None:
         if isinstance(data, str) and data in self.engine.nodes:
@@ -855,6 +1000,11 @@ class TestRunnerApp(App[None]):
             None,
         )
         markdown = self.query_one("#pages-markdown", Markdown)
+        # A freshly shown page starts at the top, not wherever the
+        # previous page was scrolled to.
+        self.query_one("#pages-scroll", VerticalScroll).scroll_home(
+            animate=False
+        )
         if page is None:
             markdown.update("# Help\n\nPage not found.")
             return
@@ -910,6 +1060,9 @@ class TestRunnerApp(App[None]):
             return
         self._current_page_file = target
         self.query_one("#pages-markdown", Markdown).update(text)
+        self.query_one("#pages-scroll", VerticalScroll).scroll_home(
+            animate=False
+        )
 
     def action_clear_console(self) -> None:
         """Clear the visible console/log pane (with confirmation)."""
@@ -935,7 +1088,7 @@ class TestRunnerApp(App[None]):
                 self.query_one("#log-pane", Log).clear()
             node = self.engine.nodes.get(selected)
             if node is not None:
-                self._lines_seen[selected] = len(node.log)
+                self._mark_seen(selected, node)
 
         self.run_worker(
             _confirm(),
@@ -947,6 +1100,20 @@ class TestRunnerApp(App[None]):
     @on(Button.Pressed, "#btn-clear-console")
     def _btn_clear_console(self) -> None:
         self.action_clear_console()
+
+    def _emitted_count(self, node_id: str, node: NodeState) -> int:
+        return self._emitted.get(node_id, len(node.log))
+
+    def _mark_seen(self, node_id: str, node: NodeState) -> None:
+        """Baseline seen/emitted at the node's current log length.
+
+        Seeding both counters together keeps _flush_log's pending
+        arithmetic in lockstep even when the engine deque has
+        wrapped past its maxlen.
+        """
+        seen = len(node.log)
+        self._emitted[node_id] = seen
+        self._lines_seen[node_id] = seen
 
     def _load_log(self, node_id: str) -> None:
         pages_pane = self.query_one("#pages-pane", Vertical)
@@ -968,18 +1135,19 @@ class TestRunnerApp(App[None]):
         )
         if show_console and interactive:
             self._console_session = node_id
-            # Replay the raw byte stream into a fresh VT screen so
-            # cursor edits/colours are correct, then render once.
-            self._vt_screens.pop(node_id, None)
-            self._vt_streams.pop(node_id, None)
+            # Reuse the cached VT screen: live PTY chunks have been
+            # feeding it all along. Replay raw_output only on first
+            # view — replaying a megabyte stream took seconds.
+            cached = node_id in self._vt_screens
             pair = self._vt_for(node_id)
             sess = self.engine.sessions.get(node_id)
             if pair is not None and sess is not None:
-                _screen, stream = pair
-                try:
-                    stream.feed(bytes(sess.raw_output))  # type: ignore[attr-defined]
-                except Exception:  # noqa: BLE001
-                    pass
+                if not cached:
+                    _screen, stream = pair
+                    try:
+                        stream.feed(bytes(sess.raw_output))  # type: ignore[attr-defined]
+                    except Exception:  # noqa: BLE001
+                        pass
                 self._render_vt(node_id)
             else:
                 console = self.query_one("#console-log", RichLog)
@@ -990,7 +1158,7 @@ class TestRunnerApp(App[None]):
                         console.write(line)
             node = self.engine.nodes.get(node_id)
             if node is not None:
-                self._lines_seen[node_id] = len(node.log)
+                self._mark_seen(node_id, node)
             return
         self._console_session = None
         log = self.query_one("#log-pane", Log)
@@ -998,37 +1166,60 @@ class TestRunnerApp(App[None]):
         node = self.engine.nodes.get(node_id)
         if node is None:
             return
-        for line in node.log:
-            log.write_line(line)
-        self._lines_seen[node_id] = len(node.log)
+        # One batched write of only what the widget can hold;
+        # per-line writes on a 10k-line log froze the UI for seconds.
+        keep = log.max_lines or len(node.log)
+        start = max(0, len(node.log) - keep)
+        fresh = list(islice(node.log, start, None))
+        if fresh:
+            log.write_lines(fresh)
+        self._mark_seen(node_id, node)
 
     def _refresh_panes(self, node_id: str, _line: str) -> None:
-        selected = self._selected
-        node = self.engine.nodes.get(selected)
-        if selected == node_id and node is not None:
-            seen = self._lines_seen.get(selected, 0)
-            fresh = list(node.log)[seen:]
-            if node_id.startswith("session:"):
-                session = self.engine.sessions.get(node_id)
-                if session and session.interactive:
-                    # VT rendering happens on the tick from the raw
-                    # stream; nothing to write here per line.
-                    pass
-                else:
-                    log = self.query_one("#log-pane", Log)
-                    for line in fresh:
-                        log.write_line(line)
-            else:
-                log = self.query_one("#log-pane", Log)
-                for line in fresh:
-                    log.write_line(line)
-            self._lines_seen[selected] = len(node.log)
+        # Per-line widget writes pegged the UI during verbose runs.
+        # Just flag dirty; _flush_log (100ms) batches the unseen
+        # lines into one write_lines() call. This also fixes the
+        # dashboard live log: lines emitted for a real node never
+        # matched the selected "dashboard" id here before.
         if node_id.startswith("session:"):
             self._ensure_session_node(node_id)
         # Labels/inspector refresh on the 0.5s tick, not per line:
         # per-line relabeling of every node is quadratic in log size
         # and pegs a core during verbose test runs.
         self._panes_dirty = True
+        self._log_dirty = True
+
+    def _flush_log(self) -> None:
+        """Append unseen lines for the selected node, batched."""
+        if not self._log_dirty or not self.is_running:
+            return
+        self._log_dirty = False
+        try:
+            selected = self._selected
+            if selected.startswith("page:"):
+                return
+            node = self.engine.nodes.get(selected)
+            if node is None:
+                return
+            if selected.startswith("session:"):
+                session = self.engine.sessions.get(selected)
+                if session is not None and session.interactive:
+                    # VT path renders from the raw stream.
+                    self._mark_seen(selected, node)
+                    return
+            total = self._emitted_count(selected, node)
+            seen = self._lines_seen.get(selected, total)
+            pending = total - seen
+            if pending <= 0:
+                self._lines_seen[selected] = total
+                return
+            start = max(0, len(node.log) - pending)
+            fresh = list(islice(node.log, start, None))
+            self._lines_seen[selected] = total
+            if fresh:
+                self.query_one("#log-pane", Log).write_lines(fresh)
+        except Exception:  # noqa: BLE001 - widgets mid-teardown
+            return
 
     def _tick(self) -> None:
         if not self.is_running:
@@ -1053,7 +1244,9 @@ class TestRunnerApp(App[None]):
             self._refresh_inspector()
             pending, waiting, failed = self._queued_nodes()
             button = self.query_one("#btn-pending", Button)
-            if pending or waiting or failed:
+            visible = bool(pending or waiting or failed)
+            label_text = ""
+            if visible:
                 bits: list[str] = []
                 for status, nodes in (
                     (Status.PENDING, pending),
@@ -1062,21 +1255,24 @@ class TestRunnerApp(App[None]):
                 ):
                     if nodes:
                         bits.append(f"{GLYPH[status]} {len(nodes)} {status}")
-                button.label = "  ".join(bits)
-                button.set_class(True, "visible")
-            else:
-                button.set_class(False, "visible")
+                label_text = "  ".join(bits)
+            if (label_text, visible) != self._pending_cache:
+                self._pending_cache = (label_text, visible)
+                if visible:
+                    button.label = label_text
+                button.set_class(visible, "visible")
         except Exception:  # noqa: BLE001 - widgets mid-teardown
             return
         if self._selected.startswith("session:"):
             session = self.engine.sessions.get(self._selected)
             if session is not None and session.ended_at is None:
-                try:
-                    self.query_one("#insp-status", Static).update(
-                        f"● session running {session.elapsed():.0f}s"
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
+                text = f"● session running {session.elapsed():.0f}s"
+                if text != self._insp_status_cache:
+                    self._insp_status_cache = text
+                    try:
+                        self.query_one("#insp-status", Static).update(text)
+                    except Exception:  # noqa: BLE001
+                        pass
 
     # -- pending actions --------------------------------------------------
 
@@ -1127,7 +1323,11 @@ class TestRunnerApp(App[None]):
             text = self._dashboard_summary()
         else:
             text = self._node_summary(node)
-        body.update(text)
+        # Static.update() re-visualizes + reflows even when the
+        # text is unchanged; the tick calls this twice a second.
+        if text != self._insp_text_cache:
+            self._insp_text_cache = text
+            body.update(text)
         self._refresh_buttons()
 
     # -- dynamic inspector buttons --------------------------------------
@@ -1347,8 +1547,9 @@ class TestRunnerApp(App[None]):
             host = self.query_one("#dyn-buttons", Vertical)
         except Exception:  # noqa: BLE001 - shutting down
             return
+        buttons = self._context_buttons()
         signature: tuple[tuple[str, str], ...] = tuple(
-            (bid, label) for bid, label, _v in self._context_buttons()
+            (bid, label) for bid, label, _v in buttons
         ) + (("busy", str(self.engine.busy)),)
         if getattr(self, "_dyn_signature", None) == signature:
             return
@@ -1359,7 +1560,7 @@ class TestRunnerApp(App[None]):
         self._dyn_generation = getattr(self, "_dyn_generation", 0) + 1
         generation = self._dyn_generation
         host.remove_children()
-        for bid, label, variant in self._context_buttons():
+        for bid, label, variant in buttons:
             button_variant = (
                 variant
                 if variant in ("primary", "success", "warning", "error")
@@ -1798,7 +1999,9 @@ class TestRunnerApp(App[None]):
         self.run_worker(_wrapped(), name=name, exclusive=True, thread=False)
 
     def _notify_error(self, text: str) -> None:
-        self.query_one("#insp-status", Static).update(f"⚠ {text}")
+        message = f"⚠ {text}"
+        self._insp_status_cache = message
+        self.query_one("#insp-status", Static).update(message)
 
     def action_run_selected(self) -> None:
         selected = self._selected
@@ -1894,7 +2097,13 @@ class TestRunnerApp(App[None]):
                 return
             self._vt_screens.pop(selected, None)
             self._vt_streams.pop(selected, None)
+            if self._vt_expanded_session == selected:
+                self._vt_expanded_session = None
+            if self._vt_rendered_session == selected:
+                self._vt_rendered_session = None
             self._lines_seen.pop(selected, None)
+            self._emitted.pop(selected, None)
+            self._label_cache.pop(selected, None)
             self._stats_cache.pop(selected, None)
             tree_node = self._tree_nodes.pop(selected, None)
             self._session_nodes.pop(selected, None)
@@ -2018,9 +2227,9 @@ class TestRunnerApp(App[None]):
             value = await self.push_screen_wait(PasswordModal())
             if value:
                 self.engine._sudo_password = value  # noqa: SLF001
-                self.query_one("#insp-status", Static).update(
-                    "🔑 sudo password set (RAM only)"
-                )
+                message = "🔑 sudo password set (RAM only)"
+                self._insp_status_cache = message
+                self.query_one("#insp-status", Static).update(message)
             self._refresh_inspector()
 
         self.run_worker(_ask(), name="password", exclusive=False, thread=False)

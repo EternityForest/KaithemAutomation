@@ -37,6 +37,7 @@ Replacing it is the brand new debugger, a true DAP debugger that can debug the k
 
 * [coffin] User pages and python events deprecated.
 * [coffin] Python events code checks removed.
+* [coffin] Resource types using scan_dir deprecated(Currently only pages and events)
 * [sparkles] New resource type: Voice Agent, trigger shortcuts or talk to AI agents with Cactus Compute STT
 * [security]  GHSA-3rvq-2f4m-7477 path traversal allowed unauthenticated users to read any path.
 

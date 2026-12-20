@@ -20,10 +20,11 @@ import uuid
 
 import pytest
 
+from kaithem.src import quart_app
 from kaithem.src.plugins import CorePluginTextEditor as plugin
-from kaithem.src.plugins.CorePluginLanguageServers import lsp
+from kaithem.src.plugins.CorePluginLanguageServers import lsp, pool
 
-from .helpers import make_client
+from .helpers import assert_websocket_closed, make_client
 
 
 def _write(path: str, name: str, text: str) -> None:
@@ -419,3 +420,74 @@ async def test_edit_redirects_guests_to_the_login_page(module_file):
     )
     assert response.status_code == 302
     assert "/login" in response.headers["Location"]
+
+
+# -- the LSP websocket ----------------------------------------------------
+#
+# Every refusal must arrive as a real websocket close with a specific
+# code (the socket is accepted first), never as an opaque handshake
+# failure.  These tests pin the codes the browser switches on.
+
+
+async def test_lsp_ws_rejects_guests_with_not_logged_in(workspace):
+    client = quart_app.app.test_client(use_cookies=True)
+    await assert_websocket_closed(
+        client.websocket(
+            "/text-editor-plugin/lsp-ws",
+            query_string={"workspace": workspace, "language": "python"},
+        ),
+        code=4401,
+    )
+
+
+async def test_lsp_ws_rejects_unknown_language(workspace):
+    client = await make_client()
+    await assert_websocket_closed(
+        client.websocket(
+            "/text-editor-plugin/lsp-ws",
+            query_string={"workspace": workspace, "language": "cobol"},
+        ),
+        code=4004,
+    )
+
+
+async def test_lsp_ws_rejects_a_missing_workspace(workspace):
+    client = await make_client()
+    missing = os.path.join(workspace, "gone")
+    await assert_websocket_closed(
+        client.websocket(
+            "/text-editor-plugin/lsp-ws",
+            query_string={"workspace": missing, "language": "python"},
+        ),
+        code=4004,
+    )
+
+
+async def test_lsp_ws_rejects_low_memory(workspace, monkeypatch):
+    client = await make_client()
+    monkeypatch.setattr(pool, "available_memory_bytes", lambda: 1024)
+    await assert_websocket_closed(
+        client.websocket(
+            "/text-editor-plugin/lsp-ws",
+            query_string={"workspace": workspace, "language": "python"},
+        ),
+        code=4513,
+    )
+
+
+async def test_lsp_info_reports_memory_headroom(workspace):
+    client = await make_client()
+    response = await client.get(
+        "/text-editor-plugin/api/lsp_info",
+        query_string={"workspace": workspace},
+    )
+    assert response.status_code == 200
+    body = await response.get_json()
+    assert body["minFreeMemoryBytes"] == pool.MIN_FREE_MEMORY_BYTES
+    assert body["availableMemoryBytes"] is None or isinstance(
+        body["availableMemoryBytes"], int
+    )
+    assert body["lspAvailable"] is (
+        body["availableMemoryBytes"] is None
+        or body["availableMemoryBytes"] >= pool.MIN_FREE_MEMORY_BYTES
+    )

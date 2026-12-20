@@ -334,8 +334,45 @@ def _descendants_from(parents: dict[int, int], root_pid: int) -> set[int]:
     return seen
 
 
+def _tree_pids(root_pid: int) -> set[int] | None:
+    """Root pid plus descendants via /proc/<pid>/task/<pid>/children.
+
+    Walking children files costs one small read per tree pid
+    instead of a full /proc scan (~100ms) per sampler tick.
+    Returns None when the root's children file cannot be read
+    (e.g. permission), signalling the caller should fall back to
+    a full snapshot. A vanished pid is just a leaf.
+    """
+    seen: set[int] = {root_pid}
+    stack = [root_pid]
+    while stack:
+        pid = stack.pop()
+        try:
+            text = (
+                Path("/proc") / str(pid) / "task" / str(pid) / "children"
+            ).read_text()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            if pid == root_pid:
+                return None
+            continue
+        for token in text.split():
+            try:
+                child = int(token)
+            except ValueError:
+                continue
+            if child not in seen:
+                seen.add(child)
+                stack.append(child)
+    return seen
+
+
 def descendant_pids(root_pid: int) -> set[int]:
     """Root pid plus all transitive children."""
+    walked = _tree_pids(root_pid)
+    if walked is not None:
+        return walked
     return _descendants_from(_read_proc_pids(), root_pid)
 
 
@@ -586,21 +623,33 @@ class Engine:
 
     async def _sample_loop(self) -> None:
         """Accumulate disk/net totals for every tracked process tree."""
+        tick = 0
         while True:
             await asyncio.sleep(SAMPLE_INTERVAL)
+            tick += 1
             roots = dict(self._stat_roots)
             if not roots:
                 continue
             try:
-                parents = _read_proc_pids()
                 # /proc metrics first: ``ss`` can take seconds (or
                 # hit its timeout), and CPU/RAM/disk must not wait
-                # on it — only the net counters do.
+                # on it — only the net counters do. Process trees
+                # come from children-file walks, not a full /proc
+                # scan per tick.
                 proc_pids: dict[str, set[int]] = {}
+                parents: dict[int, int] | None = None
                 for node_id, root_pid in roots.items():
-                    proc_pids[node_id] = self._sample_proc(
-                        node_id, root_pid, parents
-                    )
+                    pids = _tree_pids(root_pid)
+                    if pids is None:
+                        if parents is None:
+                            parents = _read_proc_pids()
+                        pids = _descendants_from(parents, root_pid)
+                    proc_pids[node_id] = self._sample_proc_pids(node_id, pids)
+                # ``ss -tinp`` is a subprocess worth ~200ms; net
+                # counters are cumulative deltas, so sampling every
+                # 4th tick (~2s) loses nothing but responsiveness.
+                if tick % 4 != 0:
+                    continue
                 sockets = await sample_sockets()
                 for node_id, pids in proc_pids.items():
                     if pids:
@@ -632,10 +681,16 @@ class Engine:
         Returns the tree's pids (empty if the node is untracked or
         its root is gone), for the caller's net pass.
         """
+        if self._metrics.get(node_id) is None:
+            return set()
+        pids = _descendants_from(parents, root_pid)
+        return self._sample_proc_pids(node_id, pids)
+
+    def _sample_proc_pids(self, node_id: str, pids: set[int]) -> set[int]:
+        """_sample_proc core for an already-resolved pid set."""
         metrics = self._metrics.get(node_id)
         if metrics is None:
             return set()
-        pids = _descendants_from(parents, root_pid)
         if not pids:
             return set()
         disk_live: dict[int, int] = {}

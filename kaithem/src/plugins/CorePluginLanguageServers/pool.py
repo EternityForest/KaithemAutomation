@@ -21,6 +21,7 @@ import time
 from typing import Any
 from urllib.parse import quote, unquote
 
+import psutil
 import structlog
 from scullery import scheduling
 
@@ -33,6 +34,45 @@ IDLE_TIMEOUT = 180.0
 
 #: How often the reaper runs.
 REAP_INTERVAL = 30.0
+
+#: Minimum available RAM required to start a *new* language server
+#: container.  Opening the editor must never OOM the host; reusing an
+#: already-running pooled server is always allowed.
+MIN_FREE_MEMORY_BYTES = 512 * 1024 * 1024
+
+
+class InsufficientMemoryError(RuntimeError):
+    """Not enough available RAM to start a new language server."""
+
+    def __init__(self, available_bytes: int, required_bytes: int) -> None:
+        super().__init__(
+            f"Need {required_bytes} bytes free RAM to start a language "
+            f"server, only {available_bytes} available"
+        )
+        self.available_bytes = available_bytes
+        self.required_bytes = required_bytes
+
+
+def available_memory_bytes() -> int | None:
+    """Available system RAM in bytes, or None if it cannot be determined."""
+    try:
+        return int(psutil.virtual_memory().available)
+    except Exception:
+        logger.exception("Could not read available memory")
+        return None
+
+
+def ensure_memory_available() -> None:
+    """Raise InsufficientMemoryError unless a new server may start.
+
+    Unknown memory is treated as available: the gate exists to avoid a
+    predictable OOM on a known-starved host, not to fail closed when the
+    platform cannot report memory.  Callers that already hold a live
+    pooled server never reach this (see ``_get_or_create``).
+    """
+    available = available_memory_bytes()
+    if available is not None and available < MIN_FREE_MEMORY_BYTES:
+        raise InsufficientMemoryError(available, MIN_FREE_MEMORY_BYTES)
 
 _URI_PREFIX = "file:///workspace"
 
@@ -89,6 +129,9 @@ def _get_or_create(key: tuple[str, str], language: str) -> _Entry:
 
     server: lsp.LanguageServer | None = None
     try:
+        # A live pooled server was returned above, so reaching here
+        # always means starting a new container: gate it on free RAM.
+        ensure_memory_available()
         server = lsp.LanguageServer(
             language,
             key[0],

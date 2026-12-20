@@ -1234,7 +1234,17 @@ path = "help/notes.md"
         assert app.query_one("#pages-pane").has_class("visible")
         # Category parent click is a no-op (no dashboard jump).
         app._selected = "dashboard"
-        event_node = app._find_node(tree.root, None)
+
+        def _find_data_none(node: object) -> object | None:
+            if getattr(node, "data", "x") is None:
+                return node
+            for child in getattr(node, "children", []):
+                found = _find_data_none(child)
+                if found is not None:
+                    return found
+            return None
+
+        event_node = _find_data_none(tree.root)
         assert event_node is not None  # a category parent exists
 
         class _FakeEvent:
@@ -1254,6 +1264,146 @@ path = "help/notes.md"
         assert "Console" in str(
             app.query_one("#console-title", Static).render()
         )
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_tui_dashboard_live_log_flush(tmp_path: Path) -> None:
+    """Batched flush shows live lines on the dashboard pane.
+
+    Regression: _refresh_panes only wrote when the selected id
+    equalled the emitting node, so the combined dashboard log
+    never updated live.
+    """
+    config = _write(tmp_path)
+    from testrunner.app import TestRunnerApp
+    from textual.widgets import Log
+
+    engine = Engine(config)
+    app = TestRunnerApp(engine)
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        assert app._selected == "dashboard"
+        engine._emit("line", "dashboard", "hello-dashboard")
+        app._flush_log()
+        await pilot.pause()
+        pane = app.query_one("#log-pane", Log)
+        lines = [str(line) for line in pane.lines]
+        assert any("hello-dashboard" in line for line in lines)
+        # A flush with nothing new must not duplicate lines.
+        app._flush_log()
+        await pilot.pause()
+        again = [str(line) for line in pane.lines]
+        assert again == lines
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_tui_pages_scroll(tmp_path: Path) -> None:
+    """Long pages scroll: Markdown sits in a VerticalScroll.
+
+    Regression: Markdown (height:auto, overflow hidden) was a
+    direct child of the pages Vertical, so content past the pane
+    was clipped with no scrollable ancestor.
+    """
+    (tmp_path / "help.md").write_text(
+        "# Help\n\n" + "\n\n".join(f"Paragraph {i}." for i in range(200))
+    )
+    config = _write(
+        tmp_path,
+        """
+[[pages]]
+page = "Guide"
+path = "help.md"
+""",
+    )
+    from testrunner.app import TestRunnerApp
+    from textual.containers import VerticalScroll
+
+    engine = Engine(config)
+    app = TestRunnerApp(engine)
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        app._select_node("page:Guide")
+        await pilot.pause()
+        await pilot.pause()
+        scroller = app.query_one("#pages-scroll", VerticalScroll)
+        assert scroller.max_scroll_y > 0
+        scroller.scroll_to(y=100, animate=False)
+        await pilot.pause()
+        await pilot.pause()
+        assert scroller.scroll_y == 100
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_tui_console_scrollback(tmp_path: Path) -> None:
+    """Interactive console keeps scrollback and reading position.
+
+    Regression: only the live pyte screenful was rendered, so
+    scrolled-off lines were gone and there was nothing to scroll.
+    """
+    config = _write(tmp_path)
+    from testrunner.app import TestRunnerApp
+    from textual.widgets import RichLog
+
+    engine = Engine(config)
+    app = TestRunnerApp(engine)
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        app._select_node("action:Foo/Bar Baz/Cat")
+        await pilot.press("r")
+        for _ in range(30):
+            await asyncio.sleep(0.2)
+            await pilot.pause()
+            if app._selected.startswith("session:"):
+                break
+        assert app._selected.startswith("session:")
+        session_id = app._selected
+        console = app.query_one("#console-log", RichLog)
+        app._feed_pty(
+            session_id,
+            "".join(f"line-{i:03d}\r\n" for i in range(100)).encode(),
+        )
+        app._render_vt(session_id)
+        await pilot.pause()
+        await pilot.pause()
+        await pilot.pause()
+        # Fast path: screen-only render fits the pane (no scroll
+        # yet); wheel-up expansion renders the full scrollback.
+        assert console.max_scroll_y == 0
+        assert app.expand_console_history() is True
+        # Already expanded: a second expand is a no-op.
+        assert app.expand_console_history() is False
+        for _ in range(20):
+            await asyncio.sleep(0.05)
+            await pilot.pause()
+            if console.max_scroll_y > 0:
+                break
+        # Scrollback exists and the view starts at the bottom.
+        assert console.max_scroll_y > 0
+        assert console.scroll_y == console.max_scroll_y
+        # Earliest lines are reachable at the top of the scrollback.
+        console.scroll_home(animate=False)
+        await pilot.pause()
+        await pilot.pause()
+        assert console.scroll_y == 0
+        assert "line-000" in str(console.render_line(0))
+        # New output must not yank a scrolled-up view to the bottom.
+        console.scroll_to(y=10, animate=False)
+        await pilot.pause()
+        await pilot.pause()
+        assert console.scroll_y == 10
+        app._feed_pty(
+            session_id,
+            "".join(f"more-{i:03d}\r\n" for i in range(10)).encode(),
+        )
+        await asyncio.sleep(0.2)
+        app._render_vt(session_id)
+        await pilot.pause()
+        await pilot.pause()
+        await pilot.pause()
+        assert console.scroll_y == 10
         await engine.shutdown()
 
 

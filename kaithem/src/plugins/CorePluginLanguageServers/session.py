@@ -136,9 +136,14 @@ class BrowserSession:
         if method == "textDocument/didOpen":
             language = text_document.get("languageId") or self.language
             text = text_document.get("text") or ""
+            # Forward the browser's version: its client drops published
+            # diagnostics whose version differs from the one it sent.
+            version = text_document.get("version")
+            if not isinstance(version, int):
+                version = None
             with self._lock:
                 self._docs.add(uri)
-            self._server.open_document(self, uri, language, text)
+            self._server.open_document(self, uri, language, text, version)
         elif method == "textDocument/didChange":
             changes = params.get("contentChanges") or []
             if changes and isinstance(changes[-1], dict):

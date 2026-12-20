@@ -300,3 +300,55 @@ def test_session_close_releases_the_pool_lease(fake_podman, tmp_path):
     with pool._lock:
         entry = next(iter(pool._entries.values()))
         assert not entry.users
+
+
+# -- the RAM gate -----------------------------------------------------------
+#
+# Starting a new language server container is refused below the free
+# memory floor, but reusing one that is already running is always
+# allowed; the fake server makes both paths cheap to exercise.
+
+
+def test_pool_refuses_new_server_below_memory_floor(
+    fake_podman, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(pool, "available_memory_bytes", lambda: 1024)
+    with pytest.raises(pool.InsufficientMemoryError) as excinfo:
+        pool.acquire("python", str(tmp_path), "owner")
+    assert excinfo.value.available_bytes == 1024
+    assert excinfo.value.required_bytes == pool.MIN_FREE_MEMORY_BYTES
+    # Nothing was started or pooled.
+    assert not fake_podman
+    with pool._lock:
+        assert not pool._entries
+        assert not pool._creating
+
+
+def test_pool_allows_new_server_with_unknown_memory(
+    fake_podman, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(pool, "available_memory_bytes", lambda: None)
+    server = pool.acquire("python", str(tmp_path), "owner")
+    try:
+        assert server.is_alive()
+    finally:
+        pool.release("python", str(tmp_path), "owner")
+
+
+def test_pool_reuses_live_server_below_memory_floor(
+    fake_podman, tmp_path, monkeypatch
+):
+    workspace = str(tmp_path)
+    monkeypatch.setattr(
+        pool, "available_memory_bytes", lambda: pool.MIN_FREE_MEMORY_BYTES
+    )
+    first = pool.acquire("python", workspace, "a")
+    try:
+        # Memory vanishes after the first start: leasing the already
+        # running server again must not be gated.
+        monkeypatch.setattr(pool, "available_memory_bytes", lambda: 1024)
+        second = pool.acquire("python", workspace, "b")
+        assert second is first
+    finally:
+        pool.release("python", workspace, "a")
+        pool.release("python", workspace, "b")

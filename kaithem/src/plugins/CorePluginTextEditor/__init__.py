@@ -36,6 +36,9 @@ from kaithem.src.plugins.CorePluginLanguageServers import (
     lsp as lsp_protocol,
 )
 from kaithem.src.plugins.CorePluginLanguageServers import (
+    pool as lsp_pool,
+)
+from kaithem.src.plugins.CorePluginLanguageServers import (
     session as lsp_session,
 )
 
@@ -85,6 +88,68 @@ def _admin_api(f: Callable[..., Any]) -> Callable[..., Any]:
         return await f(*arg, **kwargs)  # noqa: F821
 
     return wrapper
+
+
+# Websocket close codes for the editor sockets.  44xx codes are in the
+# private-use range the browser passes through untouched, so the client
+# can tell *why* a socket was refused instead of guessing from an
+# opaque handshake failure.
+WS_CLOSE_NOT_LOGGED_IN = 4401
+WS_CLOSE_FORBIDDEN = 4403
+WS_CLOSE_NO_WORKSPACE = 4004
+WS_CLOSE_NO_LSP = 4004
+WS_CLOSE_LSP_START_FAILED = 4505
+WS_CLOSE_INSUFFICIENT_MEMORY = 4513
+
+
+async def _ws_reject(
+    code: int, reason: str, detail: str = ""
+) -> None:
+    """Log and close a websocket with a specific, client-visible reason.
+
+    The socket must already be accepted: closing before accept is what
+    turned every refusal into an opaque handshake 403 in the browser.
+    """
+    logger.warning(
+        "text editor websocket rejected",
+        close_code=code,
+        reason=reason,
+        user=pages.getAcessingUser(),
+        detail=detail,
+    )
+    await quart.websocket.close(code, reason)
+
+
+def _ws_check_admin() -> int | None:
+    """Return a rejection close code for a non-admin caller, else None.
+
+    The check runs against the websocket's ASGI scope, not the ambient
+    Quart request: ``pages.require`` falls back to ``__no_request__``
+    (trusted, server-internal) when no HTTP request context is bound,
+    which is exactly the websocket handler's situation in the test
+    client and under some ASGI servers.  Passing the scope forces real
+    cookie/header auth, the same approach CorePluginContainerApps uses
+    for its sockets.  A cross-site origin mismatch is a plain
+    PermissionError and is reported as forbidden (4403).
+    """
+    ws = quart.websocket
+    scope = getattr(ws, "scope", None)
+    user = pages.getAcessingUser(asgi=scope) if scope else pages.getAcessingUser()
+    if user == "__no_request__":
+        # No request context at all: fail closed rather than trusting
+        # the caller as server-internal code.
+        user = "__guest__"
+    try:
+        has_admin = pages.canUserDoThis(
+            "system_admin", user=user, asgi=scope
+        )
+        if has_admin:
+            return None
+    except PermissionError:
+        return WS_CLOSE_FORBIDDEN
+    if user == "__guest__":
+        return WS_CLOSE_NOT_LOGGED_IN
+    return WS_CLOSE_FORBIDDEN
 
 
 def _workspace_root(workspace: str) -> str:
@@ -573,10 +638,15 @@ async def api_lsp_info():
 
     def f():
         root = _workspace_root(workspace)
+        available = lsp_pool.available_memory_bytes()
         return quart.jsonify(
             {
                 "languages": sorted(lsp_protocol.LANGUAGE_IMAGES),
                 "workspacePath": root,
+                "availableMemoryBytes": available,
+                "minFreeMemoryBytes": lsp_pool.MIN_FREE_MEMORY_BYTES,
+                "lspAvailable": available is None
+                or available >= lsp_pool.MIN_FREE_MEMORY_BYTES,
             }
         )
 
@@ -591,15 +661,26 @@ async def text_editor_ws():
     ``watch``/``unwatch`` control messages and the ``file-changed``
     notifications travel here; LSP traffic has its own socket.
     """
-    require("system_admin")
-
     ws = quart.websocket
+    # Accept before deciding anything, so a refusal reaches the browser as
+    # a real close code instead of an opaque handshake 403.
+    await ws.accept()
+
+    if (reject_code := _ws_check_admin()) is not None:
+        reason = (
+            "not_logged_in"
+            if reject_code == WS_CLOSE_NOT_LOGGED_IN
+            else "forbidden"
+        )
+        await _ws_reject(reject_code, reason)
+        return
+
     loop = asyncio.get_running_loop()
 
     try:
         root = _workspace_root(ws.args.get("workspace", ""))
-    except ValueError:
-        await ws.close(4004, "no_workspace")
+    except ValueError as e:
+        await _ws_reject(WS_CLOSE_NO_WORKSPACE, "no_workspace", str(e))
         return
 
     send_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
@@ -656,22 +737,43 @@ async def text_editor_lsp_ws():
 
     If the language is unknown or the workspace is unusable the socket is
     closed immediately with code 4004, which the client treats as
-    "unavailable".
+    "unavailable".  Auth failures close with 4401 (not logged in) or
+    4403 (forbidden), low free RAM with 4513, and container startup
+    failures with 4505, so the editor can say exactly what happened.
     """
-    require("system_admin")
-
     ws = quart.websocket
+    # Accept before deciding anything, so a refusal reaches the browser as
+    # a real close code instead of an opaque handshake 403.
+    await ws.accept()
+
+    if (reject_code := _ws_check_admin()) is not None:
+        reason = (
+            "not_logged_in"
+            if reject_code == WS_CLOSE_NOT_LOGGED_IN
+            else "forbidden"
+        )
+        await _ws_reject(reject_code, reason)
+        return
+
     loop = asyncio.get_running_loop()
 
     language = ws.args.get("language", "")
     if language not in lsp_protocol.LANGUAGE_IMAGES:
-        await ws.close(4004, "no_lsp")
+        await _ws_reject(
+            WS_CLOSE_NO_LSP,
+            "no_lsp",
+            f"language={language!r} workspace={ws.args.get('workspace', '')!r}",
+        )
         return
 
     try:
         root = _workspace_root(ws.args.get("workspace", ""))
-    except ValueError:
-        await ws.close(4004, "no_lsp")
+    except ValueError as e:
+        await _ws_reject(
+            WS_CLOSE_NO_WORKSPACE,
+            "no_workspace",
+            f"language={language} workspace={ws.args.get('workspace', '')!r}: {e}",
+        )
         return
 
     try:
@@ -680,9 +782,31 @@ async def text_editor_lsp_ws():
         session = await asyncio.to_thread(
             lsp_session.BrowserSession, language, root
         )
-    except Exception:
-        logger.exception("Failed to start language server")
-        await ws.close(4005, "lsp_start_failed")
+    except lsp_pool.InsufficientMemoryError as e:
+        logger.warning(
+            "Language server refused: not enough free RAM",
+            language=language,
+            workspace=root,
+            available_bytes=e.available_bytes,
+            required_bytes=e.required_bytes,
+        )
+        await _ws_reject(
+            WS_CLOSE_INSUFFICIENT_MEMORY,
+            "insufficient_memory",
+            f"available={e.available_bytes} required={e.required_bytes}",
+        )
+        return
+    except Exception as e:
+        logger.exception(
+            "Failed to start language server",
+            language=language,
+            workspace=root,
+        )
+        await _ws_reject(
+            WS_CLOSE_LSP_START_FAILED,
+            "lsp_start_failed",
+            f"language={language} workspace={root}: {e}",
+        )
         return
 
     out_queue: asyncio.Queue[str] = asyncio.Queue()
@@ -771,14 +895,21 @@ async def text_editor_self_debug_ws():
     detach (if it still owns the link), ending the pydevd session so a later
     visit can attach again.
     """
-    require("system_admin")
-
     ws = quart.websocket
     loop = asyncio.get_running_loop()
 
     # Accept before deciding anything, so a refusal reaches the browser as a
     # real close code instead of an opaque handshake 403.
     await ws.accept()
+
+    if (reject_code := _ws_check_admin()) is not None:
+        reason = (
+            "not_logged_in"
+            if reject_code == WS_CLOSE_NOT_LOGGED_IN
+            else "forbidden"
+        )
+        await _ws_reject(reject_code, reason)
+        return
 
     if not self_debug.enabled():
         await ws.close(4004, "self_debug_disabled")

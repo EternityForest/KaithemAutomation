@@ -258,6 +258,7 @@ class TextEditorPage extends LitElement {
     tree: { state: true },
     collapsed: { state: true },
     lspStatus: { state: true },
+    lspError: { state: true },
     contextMenu: { state: true },
     authRequired: { state: true },
     panel: { state: true },
@@ -284,7 +285,10 @@ class TextEditorPage extends LitElement {
   // sidebar. Folders are expanded unless their path is in here, so new
   // folders appear expanded by default.
   declare collapsed: Set<string>;
-  declare lspStatus: 'connected' | 'unavailable' | 'connecting';
+  declare lspStatus: 'connected' | 'unavailable' | 'connecting' | 'error';
+  // Why the last LSP socket failed (close code + server reason), shown
+  // in the status badge so a refusal is diagnosable without devtools.
+  declare lspError: string | null;
   declare contextMenu: {
     x: number;
     y: number;
@@ -307,6 +311,7 @@ class TextEditorPage extends LitElement {
     this.tree = [];
     this.collapsed = new Set();
     this.lspStatus = 'unavailable';
+    this.lspError = null;
     this.contextMenu = null;
     this.authRequired = false;
     this.panel = null;
@@ -326,6 +331,9 @@ class TextEditorPage extends LitElement {
   private _lspClients = new Map<string, LSPClient>();
   private _lspPending = new Map<string, Promise<LSPClient | null>>();
   private _lspReady = new Set<string>();
+  // Most recent LSP socket failure per language ("lang: code reason"),
+  // surfaced in the status badge; cleared when a language connects.
+  private _lspErrors = new Map<string, string>();
   private _lspLanguages: string[] = [];
   private _lspInitialized = false;
   private _lspWorkspaceUri = '';
@@ -814,12 +822,40 @@ class TextEditorPage extends LitElement {
     socket.addEventListener('open', () => {
       this._refreshLspStatus();
     });
-    socket.addEventListener('close', () => {
+    socket.addEventListener('close', (ev) => {
       this._lspReady.delete(lang);
       this._lspSockets.delete(lang);
+      this._recordLspError(lang, ev.code, ev.reason);
       this._refreshLspStatus();
     });
+    socket.addEventListener('error', () => {
+      console.error(
+        'LSP websocket error for ' +
+          lang +
+          ' (state=' +
+          String(socket.readyState) +
+          ', url=/text-editor-plugin/lsp-ws?' +
+          qs.toString() +
+          ')'
+      );
+    });
     return socket;
+  }
+
+  // Remember why a language's socket closed so the badge can show it.
+  // 4401 means the session is gone, which the login splash already
+  // handles for HTTP calls; normal closes (1000/1001) and clean shutdown
+  // are not errors worth alarming the user with.
+  private _recordLspError(lang: string, code: number, reason: string) {
+    if (code === 4401) {
+      this.authRequired = true;
+      return;
+    }
+    if (code === 1000 || code === 1001) return;
+    const detail = reason ? `${code} ${reason}` : String(code);
+    const message = `${lang}: ${detail}`;
+    console.error('LSP socket closed for ' + lang + ': ' + message);
+    this._lspErrors.set(lang, message);
   }
 
   private _lspClientFor(lang: string): Promise<LSPClient | null> {
@@ -870,10 +906,14 @@ class TextEditorPage extends LitElement {
           // ``initializing``, so the client is only usable once it settles.
           await client.initializing;
           this._lspReady.add(lang);
+          this._lspErrors.delete(lang);
           this._refreshLspStatus();
           resolve(client);
         } catch (error) {
           console.error('LSP initialize failed for ' + lang, error);
+          const detail =
+            error instanceof Error ? error.message : String(error);
+          this._lspErrors.set(lang, `${lang}: initialize failed: ${detail}`);
           socket.removeEventListener('close', onClose);
           client.disconnect();
           this._lspClients.delete(lang);
@@ -908,9 +948,18 @@ class TextEditorPage extends LitElement {
   }
 
   private _refreshLspStatus() {
-    if (this._lspReady.size > 0) this.lspStatus = 'connected';
-    else if (this._lspSockets.size > 0) this.lspStatus = 'connecting';
-    else this.lspStatus = 'unavailable';
+    if (this._lspReady.size > 0) {
+      this.lspStatus = 'connected';
+      this.lspError = null;
+    } else if (this._lspSockets.size > 0) {
+      this.lspStatus = 'connecting';
+    } else if (this._lspErrors.size > 0) {
+      this.lspStatus = 'error';
+      this.lspError = [...this._lspErrors.values()].join('; ');
+    } else {
+      this.lspStatus = 'unavailable';
+      this.lspError = null;
+    }
   }
 
   private _lspUriFor(path: string): string {
@@ -1861,10 +1910,15 @@ class TextEditorPage extends LitElement {
         <span
           class="badge ${this.lspStatus === 'connected'
             ? 'success'
-            : ''}"
+            : this.lspStatus === 'error'
+              ? 'error'
+              : ''}"
           data-testid="lsp-badge"
+          title="${this.lspError || ''}"
         >
-          LSP ${this.lspStatus}
+          LSP ${this.lspStatus}${this.lspError
+            ? ': ' + this.lspError
+            : ''}
         </span>
       </div>
     `;

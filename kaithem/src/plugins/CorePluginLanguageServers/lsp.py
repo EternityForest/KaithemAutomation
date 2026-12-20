@@ -33,12 +33,15 @@ from kaithem.src import podman_util
 
 logger = structlog.get_logger(__name__)
 
-# Language -> lspcontainers image name
-LANGUAGE_IMAGES: dict[str, str] = {
-    "python": "ghcr.io/astral-sh/ty:1.3.0",
-    "typescript": "lspcontainers/typescript-language-server:4.3.4",  # noqa: E501
-    "javascript": "lspcontainers/typescript-language-server:4.3.4",  # noqa: E501
-    "html": "lspcontainers/html-language-server:1.4.0",
+# Language -> (image, extra container args).  The ty image's default
+# command is its type checker (`ty check`); the LSP server is its
+# `server` subcommand, so python needs that argument or the container
+# prints usage and exits before answering `initialize`.
+LANGUAGE_IMAGES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "python": ("ghcr.io/astral-sh/ty:1.3.0", ("server",)),
+    "typescript": ("lspcontainers/typescript-language-server:4.3.4", ()),
+    "javascript": ("lspcontainers/typescript-language-server:4.3.4", ()),
+    "html": ("lspcontainers/html-language-server:1.4.0", ()),
 }
 
 # File extension -> language server id.  This is what the AI tools use to
@@ -199,7 +202,7 @@ class LanguageServer:
     # -- startup / shutdown -------------------------------------------------
 
     def _start(self) -> None:
-        image = LANGUAGE_IMAGES[self.language]
+        image, extra_args = LANGUAGE_IMAGES[self.language]
         proc = podman_util.run_container(
             image,
             name=self.container_name,
@@ -208,6 +211,7 @@ class LanguageServer:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            args=list(extra_args) or None,
         )
         if proc is None or proc.stdin is None or proc.stdout is None:
             raise RuntimeError("Could not start the language server container")
@@ -251,8 +255,11 @@ class LanguageServer:
                         "relatedInformation": True,
                         "versionSupport": True,
                     },
+                    # NOTE: do not advertise ``diagnostic`` here.  Servers
+                    # like ty read it as pull-diagnostics support and stop
+                    # publishing; the pooled pull helpers retry with
+                    # ``textDocument/diagnostic`` on demand instead.
                     "definition": {"linkSupport": True},
-                    "diagnostic": {"dynamicRegistration": False},
                     "completion": {
                         "completionItem": {
                             "snippetSupport": True,
@@ -549,7 +556,12 @@ class LanguageServer:
     # -- shared documents ---------------------------------------------------
 
     def open_document(
-        self, owner: Any, uri: str, language_id: str, text: str
+        self,
+        owner: Any,
+        uri: str,
+        language_id: str,
+        text: str,
+        version: int | None = None,
     ) -> int:
         """Open a document, sharing it when another owner already has it.
 
@@ -560,7 +572,15 @@ class LanguageServer:
         with self._lock:
             doc = self._docs.get(uri)
             if doc is None:
-                doc = _Document(uri, language_id, text, 1)
+                # LSP document versions are opaque to the server but the
+                # publishing client compares them against its own counter
+                # (``@codemirror/lsp-client`` drops diagnostics whose
+                # version differs from the one it sent in didOpen).
+                # Honour the caller's version when given; backend-owned
+                # documents (AI tools) keep the internal 1-based counter.
+                doc = _Document(
+                    uri, language_id, text, version if version is not None else 1
+                )
                 self._docs[uri] = doc
                 self._send_locked(
                     {
