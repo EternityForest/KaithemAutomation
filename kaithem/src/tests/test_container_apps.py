@@ -23,6 +23,7 @@ from pathlib import Path
 import pytest
 
 from kaithem.api import resource_types
+from kaithem.src import modules_state
 from kaithem.src.plugins import CorePluginContainerApps as plugin
 from kaithem.src.plugins.CorePluginContainerApps import (
     appconfig,
@@ -362,7 +363,19 @@ def test_shipped_templates_parse():
         provisioning.TEMPLATES["uv-python"], project_name="demo"
     )
     assert uv.mains[0]["type"] == "daemon"
-    assert {a["name"] for a in uv.actions} == {"sync", "sync-offline", "debug"}
+    assert {a["name"] for a in uv.actions} == {
+        "sync",
+        "sync-offline",
+        "debug",
+        "terminal",
+    }
+    # Both templates ship an interactive terminal for the console.
+    # background= keeps it from blocking foreground actions.
+    for config in (bun, uv):
+        terminal = next(a for a in config.actions if a["name"] == "terminal")
+        assert terminal["cmd"] == "bash"
+        assert terminal["interactive"] is True
+        assert terminal["background"] is True
 
 
 def test_builtin_provision_copies_template(shm_tmp):
@@ -372,6 +385,36 @@ def test_builtin_provision_copies_template(shm_tmp):
     assert (project / "container-app.toml").is_file()
     config = appconfig.load_config(str(project), project_name="demo")
     assert config.mains[0]["type"] == "staticfiles"
+
+
+def test_create_dir_drops_filedata_tree():
+    # Browsing a project exposes <resource>.d directory resources;
+    # a new app there belongs beside the containing app/instance,
+    # not inside its filedata tree (names may not contain ".").
+    create_dir = plugin.resource_types._create_dir
+    assert create_dir("") == ""
+    assert create_dir("apps") == "apps"
+    assert create_dir("test.d/app") == ""
+    assert create_dir("apps/test.d/app") == "apps"
+    assert create_dir("apps/test_default.d/data") == "apps"
+    assert create_dir("/test.d/app/") == ""
+
+
+def test_create_rejects_dotted_folder_before_provisioning():
+    with pytest.raises(ValueError, match="Cannot create container app"):
+        plugin.resource_types.create_container_app(
+            "testmodule",
+            {
+                "name": "testapp",
+                "dir": "nope.folder",
+                "mode": "builtin",
+                "template": "uv-python",
+            },
+        )
+    root = modules_state.filename_for_file_resource(
+        "testmodule", "nope.folder/testapp.d"
+    )
+    assert not os.path.exists(root)
 
 
 # -- env_config resolution (unchanged translator behaviour) ----------------

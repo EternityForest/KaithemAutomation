@@ -37,6 +37,16 @@ cmd = "uv run --offline python -m debugpy.adapter"
 dap = true
 launch = { program = "main.py" }
 
+# An interactive shell in the console, for quick debugging and
+# testing.  background= keeps it from blocking foreground actions
+# (sync, debug, ...) while it is open; type `exit` or use the
+# Stop button to close it.
+[[actions]]
+name = "terminal"
+cmd = "bash"
+interactive = true
+background = true
+
 [fixtures.app]
 background = "uv run --offline python main.py"
 container = "default"

@@ -18,6 +18,15 @@ volumes = ["./:/app"]
 name = "build"
 cmd = "bun run ci"
 
+# An interactive shell in the console, for quick debugging and
+# testing.  background= keeps it from blocking foreground actions
+# while it is open; type `exit` or use the Stop button to close it.
+[[actions]]
+name = "terminal"
+cmd = "bash"
+interactive = true
+background = true
+
 [[main]]
 type = "staticfiles"
 for = "dist"

@@ -567,10 +567,9 @@ class ContainerAppInstanceResource(ResourceTypeRuntimeObject):
         if not app_module or not app_resource:
             raise ValueError("'app' must be a 'module:resource' reference")
 
-        # pyrefly: ignore [bad-assignment]
-        resource_type: BasicResourceType = modules_state.resource_types.get(
+        resource_type: BasicResourceType = modules_state.resource_types[
             APP_RESOURCE_TYPE
-        )
+        ]  # ty: ignore[invalid-assignment]
         app = None
         if resource_type is not None:
             app = resource_type.runtime_objects.get((app_module, app_resource))
@@ -752,7 +751,7 @@ class ContainerAppInstanceResource(ResourceTypeRuntimeObject):
         # pyrefly: ignore [bad-assignment]
         resource_type: BasicResourceType = modules_state.resource_types.get(
             APP_RESOURCE_TYPE
-        )
+        )  # ty: ignore[invalid-assignment]
         if resource_type is None:
             return None
         if self.app_module is None or self.app_resource is None:
@@ -900,12 +899,30 @@ CREATE_MODES: tuple[str, ...] = ("builtin", "custom", "clone")
 APP_VALIDATOR = Draft7Validator(APP_SCHEMA)
 
 
-def _app_create_page(module: str, path: str) -> str:
+def _create_dir(path: str) -> str:
+    """Return the folder a new app created from ``path`` belongs in.
+
+    Browsing a project in the module UI exposes synthetic
+    ``<resource>.d`` directory resources (e.g. ``test.d/app``).  A new
+    app cannot live inside that filedata tree -- resource names may
+    not contain ``.`` -- so it belongs beside the containing app or
+    instance: everything from the first ``.d`` segment on is dropped.
+    """
+    kept: list[str] = []
+    for segment in path.strip().strip("/").split("/"):
+        if segment.endswith(".d"):
+            break
+        if segment:
+            kept.append(segment)
+    return "/".join(kept)
+
+
+def _app_create_page(module: str, path: str) -> quart.Response:
     """Redirect the module's "add resource" flow to the Lit create page."""
     query = (
         "mode=create"
         f"&module={quote(module, safe='')}"
-        f"&dir={quote(path, safe='')}"
+        f"&dir={quote(_create_dir(path), safe='')}"
     )
     return quart.redirect(f"{PAGE_URL}?{query}")  # type: ignore[return-value]
 
@@ -974,8 +991,14 @@ def create_container_app(module: str, body: dict[str, Any]) -> str:
     resource's key in the module.
     """
     name = _require_slug(str(body.get("name") or ""), "Resource name")
-    dir_path = str(body.get("dir") or "").strip().strip("/")
+    dir_path = _create_dir(str(body.get("dir") or ""))
     resource = f"{dir_path}/{name}" if dir_path else name
+    try:
+        modules_state.check_forbidden(resource)
+    except ValueError as exc:
+        raise ValueError(
+            f"Cannot create container app in folder {dir_path!r}: {exc}"
+        ) from exc
 
     mode = str(body.get("mode") or "builtin")
     if mode not in CREATE_MODES:
