@@ -105,6 +105,8 @@ dd {
   --box-bg: var(--grey-2);
   --highlight-opacity: 25%;
 
+  --muted-color: color-mix(in srgb, var(--fg) 60%, var(--bg) 40%);
+
   /*typography*/
 
   --sans-font: AtkinsonHyperlegible, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto',
@@ -131,7 +133,7 @@ dd {
   /*Borders*/
   --border-color: color-mix(in srgb, var(--graphical-fg) 50%, rgb(0 0 0 / 0%));
   --border-style: solid;
-  --border-radius: 0.6rem;
+  --border-radius: 1rem;
   --border-width: 1px;
   --corner-shape: squircle;
   --box-corner-shape: var(--corner-shape);
@@ -139,7 +141,7 @@ dd {
   --border: var(--border-width) var(--border-style) var(--border-color);
   /*Inputs, buttons, etc*/
   --control-height: 1.6rem;
-  --control-border-radius: 0.5rem;
+  --control-border-radius: 0.8rem;
   --control-border-width: 1px;
 
   /*control-bg also applies to small elements like headers*/
@@ -296,6 +298,7 @@ dd {
 .warning,
 .danger,
 .success,
+.muted,
 meter,
 input[type='range'],
 .round-feathered,
@@ -793,7 +796,6 @@ footer {
   width: 100%;
   box-sizing: border-box;
   corner-shape: inherit;
-  padding-inline-start: max(var(--border-radius),var(--padding));
   margin: 0px;
   flex-grow: 0;
   min-height: var(--control-height);
@@ -808,6 +810,11 @@ footer {
     }
   }
 }
+
+:is(.card, .window) > :is(header, footer){
+    padding-inline-start: max(calc(var(--border-radius)/2),var(--padding))
+}
+
 
 /*Headers and footers */
 footer {
@@ -2039,6 +2046,12 @@ footer.padding {
   opacity: 0.5;
 }
 
+.muted{
+  color:var(--muted-color);
+  --control-fg: var(--muted-color);
+  --graphical-fg: var(--muted-color);
+}
+
 .error:not(.specificity_hack),
 .danger:not(.specificity_hack),
 .bad:not(.specificity_hack),
@@ -2969,6 +2982,7 @@ label {
   }
 }
 
+
 /*Alert boxes*/
 .alert {
   padding: 8px 12px;
@@ -2984,7 +2998,7 @@ label {
 
   & header {
     font-family: var(--heading-font);
-    color: var(--fg-color);
+    color: var(--fg);
     font-weight: bold;
     border: none !important;
     background: transparent !important;
@@ -3084,7 +3098,7 @@ label {
 }
 
 .je-tab--top:not(.specificity_hack) {
-  border-color: var(--fg-color);
+  border-color: var(--fg);
   border-width: 2px;
   border-top-left-radius: var(--control-border-radius);
   border-top-right-radius: var(--control-border-radius);
@@ -3408,4 +3422,14 @@ label {
 
 .h-fit-content {
   height: min-content;
+}
+
+.font-size-80{
+  font-size: 80%;
+}
+.font-size-60{
+  font-size: 60%;
+}
+.font-size-40{
+  font-size: 40%;
 }

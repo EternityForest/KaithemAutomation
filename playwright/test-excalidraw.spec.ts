@@ -22,7 +22,7 @@ async function openEditor(page: Page, url: string): Promise<void> {
     timeout: 60_000,
   });
   // The canvas only accepts drawing once Excalidraw has initialized.
-  await sleep(1_000);
+  await sleep(1000);
 }
 
 /** Draw a short freehand stroke in the middle of the canvas. */
@@ -77,7 +77,7 @@ async function saveToServer(page: Page): Promise<void> {
   await page.getByRole('button', { name: 'Main menu' }).click();
   await page.getByRole('menuitem', { name: 'Save to Server' }).click();
   // quick_save is a fire-and-forget fetch; give the round-trip a moment.
-  await sleep(1_500);
+  await sleep(1500);
 }
 
 test('excalidraw draw, save and reload', async ({ page }) => {
@@ -88,7 +88,7 @@ test('excalidraw draw, save and reload', async ({ page }) => {
 
   // Create the drawing through the module plugin dialog.
   await page.getByTestId('add-resource-button').click();
-  await page.getByRole('link', { name: 'Excalidraw' }).click();
+  await page.getByRole('link', { name: 'Excalidraw', exact: true }).click();
   await page.getByLabel('Resource').fill(DRAWING);
   await page.getByRole('button', { name: 'Create' }).click();
 
@@ -98,7 +98,7 @@ test('excalidraw draw, save and reload', async ({ page }) => {
   await expect(page.locator('#app .excalidraw')).toBeVisible({
     timeout: 60_000,
   });
-  await sleep(1_000);
+  await sleep(1000);
 
   await drawStroke(page);
   expect(await canvasHasInk(page)).toBe(true);
@@ -120,7 +120,7 @@ test('excalidraw draw, save and reload', async ({ page }) => {
   await expect(page.locator('#app .excalidraw')).toBeVisible({
     timeout: 60_000,
   });
-  await sleep(2_000);
+  await sleep(2000);
   expect(await canvasHasInk(page)).toBe(true);
 
   await deleteModule(page, MODULE);

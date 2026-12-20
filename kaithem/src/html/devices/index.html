@@ -37,9 +37,11 @@ import urllib.parse
 <h1>Devices</h1>
 
 <section class="window paper">
+<header>
 <div class="tool-bar">
     <a href="/devices/report">Printable Report</a>
 </div>
+</header>
 <details class="help"><summary><i class="mdi mdi-help-circle-outline"></i></summary>
     This section provides an easy way to configure devices supported
     by Kaithem's remote device abstraction layer.
@@ -68,7 +70,7 @@ if devObj.module_name and devObj.resource_name:
 %if devObj.device.subdevices:
 <hr class="w-full">
 %endif
-<article class="card margin w-sm-half" style="${greyout} min-width: min-content">
+<article class="card margin w-sm" style="${greyout} min-width: min-content">
         <header>
         <div class="tool-bar">
         <h3 title="${devObj.device.device_type}">
@@ -213,7 +215,7 @@ ${device(i)}
 %endfor
 
 %for i in disks:
-<article class="card margin w-sm-half" style="min-width: min-content; max-width: 18rem">
+<article class="card margin w-sm" style="min-width: min-content; max-width: 18rem">
     <header>
         <h3>${i}</h3>
     </header>

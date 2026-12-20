@@ -112,28 +112,28 @@ webapi = imp0rt( 'kaithem.api.web' ) %} {% block body %}
         </button>
       </div>
     </header>
-    <div class="w-full flex-row">
+    <div class="w-full flex-row gaps margin font-size-80">
       <a
-        class="button"
+        class="button w-sm-half"
         data-testid="add-permission"
         href="/modules/module/{{ url(name) }}/addresource/permission?dir={{ url('/'.join(path) ) }}"
         ><i class="mdi mdi-key"></i>Permission</a
       >
       <a
-        class="button"
+        class="button w-sm-half"
         data-testid="add-folder"
         href="/modules/module/{{ url(name) }}/addresource/directory?dir={{ url('/'.join(path) ) }}"
         ><i class="mdi mdi-folder-outline"></i>Folder</a
       >
       <a
-        class="button"
+        class="button w-sm-half"
         data-testid="add-file"
         href="/modules/module/{{ url(name) }}/addfileresource?dir={{ url('/'.join(path) ) }}"
         ><i class="mdi mdi-file-document"></i>Add File</a
       >
       {% for i in modules.resource_types %}
       <a
-        class="button"
+        class="button w-sm-half"
         data-testid="add-{{ i }}"
         href="/modules/module/{{ url(name) }}/addresource/{{ i| urlencode }}?dir={{ url('/'.join(path) ) }}">
         <i class="mdi mdi-{{modules.resource_types[i].mdi_icon}}"></i>{{

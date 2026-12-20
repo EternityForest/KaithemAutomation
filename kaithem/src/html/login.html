@@ -9,7 +9,9 @@
           If you have not configured any users, your login credentials are the same as the Linux user this is running
           under.
         </header>
-        <form method="POST" action="/login/login?go=${target}" name="login" class="flex-col gaps align-center">
+        <form method="POST"
+        action="/login/login?go=${target}"
+        name="login" class="stacked-form">
             <label>Username:
               <input name="username">
             </label>
@@ -19,8 +21,11 @@
             </label>
             <input value="Login as Registered User" type="submit" placeholder="password">
         </form>
+    <div class="muted margin-top w-sm-full">
+      <blockquote><i>${util.lorem().strip()}</i></blockquote>
+    </div>
     </section>
-    <section class="window align-center margin-top h-center w-sm-full" style="white-space: pre-line;"><i>${util.lorem().strip()}</i></section>
+
 
   </main>
   <%include file="/pagefooter.html" />

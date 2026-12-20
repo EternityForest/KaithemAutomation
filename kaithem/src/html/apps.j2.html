@@ -3,8 +3,7 @@
 {% block body %}
 <style>
     .app-button {
-    box-shadow: 4px 5px 3px #00000069;
-    margin: 3px;
+    box-shadow: var(--item-box-shadow);
 }
 
 .app-icon {
@@ -17,6 +16,7 @@
     z-index: 1001;
     background: var(--box-bg);
     border-radius: var(--control-border-radius);
+    border: 1px var(--border-color) solid;
 
 
     &>img {
@@ -34,19 +34,16 @@
 
     &>.label {
         width: 100%;
-        background-color: var(--alt-control-bg);
+        background-color: color-mix(in srgb,
+        var(--alt-control-bg) 80%,
+        transparent 20%);
+
         height: min-content;
         top: 0%;
         left: 50%;
         transform: translate(-50%, 0%);
-        text-shadow:
-            1px 1px 2px var(--contrasting-bg-color),
-            -1px 1px 2px var(--contrasting-bg-color),
-            -1px -1px 2px var(--contrasting-bg-color),
-            1px -1px 2px var(--contrasting-bg-color);
         position: absolute;
         z-index: 1002;
-        opacity: 0.85;
         border-radius: 0px;
         padding-left: 3px;
     }
@@ -84,7 +81,8 @@
     & .grow{
         flex-basis: 1rem;
         width: 1rem;
-        text-wrap-mode: nowrap;
+        text-wrap-mode: wrap;
+        word-break: auto-phrase;
     }
 
     & button{
@@ -97,15 +95,15 @@
 
 .apps{
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 16px; /* Adds spacing between rows and columns */
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+  gap: 8px; /* Adds spacing between rows and columns */
 }
 
 </style>
 <main>
     <h2>Apps</h2>
     <div class="window paper">
-        <div class="flex-row gaps noselect apps">
+        <div class="flex-row gaps noselect apps padding">
             {% for app in sorted(list(apps.keys())) %}
             {{ apps[app].render() }}
             {% endfor %}

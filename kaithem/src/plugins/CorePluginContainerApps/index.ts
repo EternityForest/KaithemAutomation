@@ -304,7 +304,11 @@ export class ContainerAppAdmin extends LitElement {
       return;
     }
     if (message.event === 'status' && this.snapshot) {
-      this.snapshot.status = String(message.status);
+      // The runtime reports its raw status ('dev'); the REST snapshot
+      // uses the resource layer's display label ('dev running').
+      // Normalize so live updates don't clobber the label.
+      const raw = String(message.status);
+      this.snapshot.status = raw === 'dev' ? 'dev running' : raw;
       this.requestUpdate();
     }
   }
@@ -587,10 +591,14 @@ export class ContainerAppAdmin extends LitElement {
       return html`<p data-testid="ca-loading">Loading…</p>`;
     }
     const dev = snapshot.type === 'app' && snapshot.dev;
+    // Badge classes are single runtime tokens ('ca-badge-dev'); the
+    // display label may contain spaces ('dev running').
+    const badgeToken =
+      snapshot.status === 'dev running' ? 'dev' : snapshot.status;
     return html`
       <section class="ca-status">
         <span
-          class="ca-badge ca-badge-${snapshot.status}"
+          class="ca-badge ca-badge-${badgeToken}"
           data-testid="ca-status"
           >${snapshot.status}</span
         >
