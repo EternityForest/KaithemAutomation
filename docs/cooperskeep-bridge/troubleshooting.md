@@ -13,8 +13,9 @@ the test run — that kills the whole process group.
 
 Compose needs `KAITHEM_VERSION` and image names like
 `localhost:5000/cooperskeep/kaithem-dev:<version>`. The runner
-mirrors the Makefile exports automatically (version from
-`pyproject.toml`, `IMAGE_PREFIX=localhost:5000/`). Set
+sets them automatically (version from
+`pyproject.toml`, `IMAGE_PREFIX=localhost:5000/`; see the
+`[env]` table in `bridge.toml`). Set
 `IMAGE_PREFIX=` (empty) explicitly if your images live on
 Docker Hub instead. `UV_LINK_MODE=copy` is also defaulted —
 the dev container's bind-mounted venv/cache cross filesystems,

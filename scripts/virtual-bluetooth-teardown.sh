@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Tear down the virtual Bluetooth controllers created by
-# virtual-bluetooth-setup.sh.  Run as root (the Makefile target uses sudo).
+# virtual-bluetooth-setup.sh.  Run as root (invoke via
+# `ckbridge actions/bluetooth/tear-down-virtual-bluetooth`).
 #
 # Order matters.  BlueZ must forget the paired devices while the virtual
 # adapters still exist, and the adapter settings are deleted only once the

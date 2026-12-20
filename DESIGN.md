@@ -200,16 +200,16 @@ This a tiny python script living in the kaithem-scripts repo that installs with 
 
 Local registry: `docker start d -p 5000:5000 --restart no --name local-registry registry:2`
 
-Create the builder: `make dev-create-producton-buildx-context`
+Create the builder: `ckbridge actions/build/docker/create-buildx-builder`
 
-Run the build command: `make dev-build-docker-production`
+Run the build command: `ckbridge actions/build/docker/build-production-docker-images`
 
-Run the unit tests: `make dev-run-all-tests`
+Run the unit tests: `ckbridge tests/pytest` (or `cooperskeep-bridge run-all` for the full suite)
 
 That command runs the tests against whatever is currently in the local filesystem,
 but does it inside the docker.
 
-`dev-run-playwright-against-production-app` Runs against `localhost:5000/cooperskeep/kaithem-dev:XXXX`,
+`ckbridge tests/playwright-prod` Runs against `localhost:5000/cooperskeep/kaithem-dev:XXXX`,
 which is the built production image lacking the dev tools.  This matters because we have to make
 sure we don't depend on a dev tool.
 

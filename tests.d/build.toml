@@ -1,25 +1,32 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Makefile targets ported as test-runner actions, included from
-# the root tests.toml:
-#   include = ["tests.d/makefile.toml"]
+# Build, docker, diagnostics, run/publish/clean actions, included
+# from the root bridge.toml:
+#   include = ["tests.d/build.toml"]
 #
-# Deliberately NOT ported (stay in the Makefile, where they
-# belong): dev-install-system-dependencies / dev-install-dev-tools
-# (system-wide installs) and update (git pull). Publishing and
-# cache-cleaning WERE ported (see Publish/Clean below): confirm-env
-# asks via its own GUI, so piped (non-interactive) sessions work
-# exactly as in a terminal, and launching a Clean action is the
-# deliberate confirmation for the destructive ones.
+# Run any of these non-interactively with its ckbridge equivalent,
+# e.g. `ckbridge actions/build/docker/create-buildx-builder`;
+# the inspector shows the exact path for every action.
+#
+# Deliberately NOT bridge actions (system-wide installs that do
+# not belong in a per-repo runner): installing Kaithem's system
+# dependencies and installing dev tools (licccheck, pygount,
+# scalene). Do those by hand on the host. Everything else from
+# the old build files IS ported here, including update (git pull)
+# and the 16x9 button import. Publishing and cache-cleaning are
+# ported too: confirm-env asks via its own GUI, so piped
+# (non-interactive) sessions work exactly as in a terminal, and
+# launching a Clean action is the deliberate confirmation for
+# the destructive ones.
 #
 # ${KAITHEM_VERSION} / ${DOCKER_BUILD_DIR} below come from the
-# [env] table in the root tests.toml.
+# [env] table in the root bridge.toml.
 
 # ---------------------------------------------------------------- build
 
 [[actions]]
 name = "Build docs"
 category = "Build"
-description = "Sphinx markdown docs and API copy (make dev-build-docs)"
+description = "Sphinx markdown docs and API copy (ckbridge actions/build/build-docs)"
 cmd = """
 uv run sphinx-build -M markdown doc_source doc_build_md
 rm -rf kaithem/src/docs/api
@@ -30,38 +37,50 @@ rm -rf doc_build_md
 [[actions]]
 name = "Build builtin kegs"
 category = "Build"
-description = "Build the builtin kegs (make dev-build-builtin-kegs)"
+description = "Build the builtin kegs (ckbridge actions/build/build-builtin-kegs)"
 cmd = "bash scripts/build-builtin-kegs.sh"
 
 [[actions]]
 name = "Build Vite"
 category = "Build"
-description = "Frontend bundle, npm run build (make dev-build-vite)"
+description = "Frontend bundle, npm run build (ckbridge actions/build/build-vite)"
 cmd = "npm run build"
 
 [[actions]]
 name = "Watch Vite"
 category = "Build"
-description = "Rebuild the frontend on change (make dev-watch-vite)"
+description = "Rebuild the frontend on change (ckbridge actions/build/watch-vite)"
 cmd = "npx vite build --watch"
 interactive = true
 
 [[actions]]
 name = "Build project"
 category = "Build"
-description = "Full release build: docs + kegs + Vite in parallel, then the frozen wheel (make dev-build)"
+description = "Full release build: docs + kegs + Vite in parallel, then the frozen wheel (ckbridge actions/build/build-project)"
 preconditions = ["Build docs", "Build builtin kegs", "Build Vite"]
 cmd = """
 rm -f .venv/lib/python3.12/site-packages/pandas/pyproject.toml
 bash scripts/uv_pinned_build.sh
 """
 
+[[actions]]
+name = "Update working tree"
+category = "Build"
+description = "git pull the latest code (ckbridge actions/build/update-working-tree)"
+cmd = "git pull"
+
+[[actions]]
+name = "Import 16x9 buttons"
+category = "Build"
+description = "Import the 16x9 buttons (ckbridge actions/build/import-16x9-buttons)"
+cmd = "bash scripts/import_16x9_buttons.sh"
+
 # ---------------------------------------------------------------- docker build
 
 [[actions]]
 name = "Build Playwright image"
 category = "Build/Docker"
-description = "docker compose build playwright (make dev-build-docker-playwright)"
+description = "docker compose build playwright (ckbridge actions/build/docker/build-playwright-image)"
 cmd = """
 cd ./docker/
 docker compose build playwright
@@ -70,13 +89,13 @@ docker compose build playwright
 [[actions]]
 name = "Create buildx builder"
 category = "Build/Docker"
-description = "Create the multiarch buildx builder (make dev-create-producton-buildx-context; fails if it already exists, as in the Makefile)"
+description = "Create the multiarch buildx builder (ckbridge actions/build/docker/create-buildx-builder; fails if it already exists)"
 cmd = "docker buildx create --name kaithem-multiarch-builder --driver docker-container"
 
 [[actions]]
 name = "Build production docker images"
 category = "Build/Docker"
-description = "Multiarch bake + push to the local registry + pull (make dev-build-docker-production)"
+description = "Multiarch bake + push to the local registry + pull (ckbridge actions/build/docker/build-production-docker-images)"
 depends = "registry"
 cmd = """
 echo "Building docker cross platform images for Kaithem ${KAITHEM_VERSION}"
@@ -95,7 +114,7 @@ docker pull localhost:5000/cooperskeep/kaithem-dev:${KAITHEM_VERSION}
 [[actions]]
 name = "Build embedded-lab docker image"
 category = "Build/Docker"
-description = "Embedded-lab multiarch bake + push to the local registry + pull (make dev-build-embedded-lab-docker)"
+description = "Embedded-lab multiarch bake + push to the local registry + pull (ckbridge actions/build/docker/build-embedded-lab-docker-image)"
 depends = "registry"
 cmd = """
 echo "Building docker cross platform images for Kaithem ${KAITHEM_VERSION}"
@@ -112,31 +131,31 @@ docker pull localhost:5000/cooperskeep/kaithem-embedded-lab:${KAITHEM_VERSION}
 [[actions]]
 name = "Check route security"
 category = "Diagnostics"
-description = "Check route handlers for unsafe paths / missing auth (make dev-check-route-security)"
+description = "Check route handlers for unsafe paths / missing auth (ckbridge actions/diagnostics/check-route-security)"
 cmd = "uv run python3 scripts/check_route_security.py"
 
 [[actions]]
 name = "Count lines"
 category = "Diagnostics"
-description = "Line count summary via pygount (make dev-count-lines)"
+description = "Line count summary via pygount (ckbridge actions/diagnostics/count-lines)"
 cmd = "uv tool run pygount --merge-embedded-languages --format=summary --names-to-skip=\"*.min.js,bip39.txt\" --folders-to-skip=\"thirdparty,__pycache__,tests\" kaithem/ scripts/"
 
 [[actions]]
 name = "Count test lines"
 category = "Diagnostics"
-description = "Line count summary, counting the tests (make dev-count-test-lines)"
+description = "Line count summary, counting the tests (ckbridge actions/diagnostics/count-test-lines)"
 cmd = "uv tool run pygount --merge-embedded-languages --format=summary playwright/ kaithem/src/tests"
 
 [[actions]]
 name = "Files by line count"
 category = "Diagnostics"
-description = "Files sorted by line count (make dev-file-lines)"
+description = "Files sorted by line count (ckbridge actions/diagnostics/files-by-line-count)"
 cmd = "uv tool run pygount --merge-embedded-languages --names-to-skip=\"*.min.js,bip39.txt\" --folders-to-skip=\"thirdparty,__pycache__,tests\" kaithem/ scripts/ | sort -nr -"
 
 [[actions]]
 name = "Print compose config"
 category = "Diagnostics"
-description = "Resolved docker compose config (make dev-docker-print-compose)"
+description = "Resolved docker compose config (ckbridge actions/diagnostics/print-compose-config)"
 cmd = """
 cd ./docker
 docker compose config
@@ -145,7 +164,7 @@ docker compose config
 [[actions]]
 name = "Print bake config"
 category = "Diagnostics"
-description = "Resolved buildx bake targets (make dev-docker-print-bake)"
+description = "Resolved buildx bake targets (ckbridge actions/diagnostics/print-bake-config)"
 cmd = """
 cd ./docker
 docker buildx bake --print -f docker-compose.yaml -f docker-bake.hcl
@@ -156,13 +175,13 @@ docker buildx bake --print -f docker-compose.yaml -f docker-bake.hcl
 [[actions]]
 name = "Set up virtual Bluetooth"
 category = "Bluetooth"
-description = "Create two LE-only virtual Bluetooth controllers, sudo (make bluetooth-virtual-setup)"
+description = "Create two LE-only virtual Bluetooth controllers, sudo (ckbridge actions/bluetooth/set-up-virtual-bluetooth)"
 cmd = { cmd = "bash scripts/virtual-bluetooth-setup.sh", sudo = "root" }
 
 [[actions]]
 name = "Tear down virtual Bluetooth"
 category = "Bluetooth"
-description = "Remove virtual controllers and their settings, sudo (make bluetooth-virtual-teardown)"
+description = "Remove virtual controllers and their settings, sudo (ckbridge actions/bluetooth/tear-down-virtual-bluetooth)"
 cmd = { cmd = "bash scripts/virtual-bluetooth-teardown.sh", sudo = "root" }
 
 # ---------------------------------------------------------------- run
@@ -170,21 +189,21 @@ cmd = { cmd = "bash scripts/virtual-bluetooth-teardown.sh", sudo = "root" }
 [[actions]]
 name = "Run Kaithem sandbox"
 category = "Run"
-description = "Run kaithem with a throwaway user data folder (make dev-run)"
+description = "Run kaithem with a throwaway user data folder (ckbridge actions/run/run-kaithem-sandbox)"
 cmd = "uv run python3 testing_server.py"
 interactive = true
 
 [[actions]]
 name = "Playwright UI"
 category = "Run"
-description = "Open the Playwright test UI on the host (make dev-playwright-ui)"
+description = "Open the Playwright test UI on the host (ckbridge actions/run/playwright-ui)"
 cmd = "npx playwright test --ui"
 interactive = true
 
 [[actions]]
 name = "Record Playwright"
 category = "Run"
-description = "Playwright codegen against localhost:8002 in its container (make dev-record-playwright; needs a server already up)"
+description = "Playwright codegen against localhost:8002 in its container (ckbridge actions/run/record-playwright; needs a server already up)"
 cmd = """
 bash scripts/render-compose-override.sh
 docker compose -f docker/docker-compose.yaml run --rm --remove-orphans playwright npx playwright codegen http://localhost:8002
@@ -194,7 +213,7 @@ interactive = true
 [[actions]]
 name = "Kiosk in docker"
 category = "Run"
-description = "Launch the kiosk browser in a container (make dev-docker-kiosk)"
+description = "Launch the kiosk browser in a container (ckbridge actions/run/kiosk-in-docker)"
 cmd = """
 bash scripts/render-compose-override.sh
 cd ./docker
@@ -205,25 +224,25 @@ interactive = true
 [[actions]]
 name = "Profile with scalene"
 category = "Run"
-description = "Scalene profile of dev_run.py (make dev-scalene-profile; needs scalene installed)"
+description = "Scalene profile of dev_run.py (ckbridge actions/run/profile-with-scalene; needs scalene installed)"
 cmd = "scalene --profile-all --use-virtual-time --cpu-sampling-rate=0.001 dev_run.py"
 interactive = true
 
 # ---------------------------------------------------------------- publish
 # Credentials stay in confirm-env's encrypted store; these actions
-# just unlock via its GUI prompt, exactly like the Makefile targets.
+# just unlock via its GUI prompt.
 
 [[actions]]
 name = "Publish to PyPi"
 category = "Publish"
-description = "Full release build (precondition), then twine upload via confirm-env (make dev-publish-to-pypi)"
+description = "Full release build (precondition), then twine upload via confirm-env (ckbridge actions/publish/publish-to-pypi)"
 preconditions = ["Build project"]
 cmd = "confirm-env --provider kaithem-twine-upload --title \"Kaithem -> PyPi\" twine upload dist/*"
 
 [[actions]]
 name = "Publish docker image to Docker Hub"
 category = "Publish"
-description = "Upload the baked OCI tar to Docker Hub via confirm-env + skopeo (make dev-docker-upload-main-project; needs Build production docker images first)"
+description = "Upload the baked OCI tar to Docker Hub via confirm-env + skopeo (ckbridge actions/publish/publish-docker-image-to-docker-hub; needs Build production docker images first)"
 cmd = """
 echo "Uploading image to Docker Hub for Kaithem ${KAITHEM_VERSION}"
 confirm-env --provider kaithem-dockerhub-upload --title "Kaithem -> Docker Hub" bash -c 'echo $DOCKER_PASSWORD | skopeo login -u $DOCKER_USERNAME --password-stdin docker.io'
@@ -238,7 +257,7 @@ skopeo logout docker.io
 [[actions]]
 name = "Reset multiarch builder completely"
 category = "Clean"
-description = "Prune ALL buildx cache on the default builder (--force: no prompt in a pipe session), remove and recreate the multiarch builder (make dev-clear-docker-production-cache). Does NOT remove the local bake cache — see Delete local bake cache"
+description = "Prune ALL buildx cache on the default builder (--force: no prompt in a pipe session), remove and recreate the multiarch builder (ckbridge actions/clean/reset-multiarch-builder-completely). Does NOT remove the local bake cache — see Delete local bake cache"
 cmd = """
 BUILDX_BUILDER= docker buildx prune --all --force
 docker buildx rm kaithem-multiarch-builder || true
@@ -260,7 +279,7 @@ du -sh .buildx-cache docker/.buildx-cache 2>/dev/null || echo "(bake caches dele
 [[actions]]
 name = "Remove compose containers and volumes"
 category = "Clean"
-description = "docker compose rm -f -v in docker/: removes the compose containers AND their volumes (make dev-docker-clean-storage)"
+description = "docker compose rm -f -v in docker/: removes the compose containers AND their volumes (ckbridge actions/clean/remove-compose-containers-and-volumes)"
 cmd = """
 cd ./docker
 docker compose rm -f -v

@@ -1863,6 +1863,9 @@ class BridgeApp(App[None]):
                     lines.append(f"{key:<13}{command_text(fixture[key])}{mark}")
             lines += [
                 "",
+                f"ckbridge     fixtures/{name}",
+                f"             ckbridge --stop fixtures/{name}",
+                "",
                 "d  re-scan fixture with detect=",
                 "r  start / restart this fixture",
                 "s  stop this fixture (confirm)",
@@ -1897,6 +1900,7 @@ class BridgeApp(App[None]):
                     if s.action_id == first and s.ended_at is None
                 ]
                 lines.append(f"live         {len(live)} session(s)")
+                lines.append(f"ckbridge     {Config.cli_action_path(action)}")
             lines += [
                 "",
                 "r  launch a new session",
@@ -1952,6 +1956,7 @@ class BridgeApp(App[None]):
                 lines.append(
                     f"command      {self.engine.config.expand(template, grp)}"
                 )
+            lines.append(f"ckbridge     tests/{name}")
         lines += ["", "r  rerun this test / group", "s  stop the test run"]
         return "\n".join(lines)
 

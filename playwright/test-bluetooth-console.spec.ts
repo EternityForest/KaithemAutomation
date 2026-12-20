@@ -1,6 +1,7 @@
 // End-to-end test for the Bluetooth console plugin.
 //
-// `make dev-run-bluetooth-test` creates two virtual controllers (see
+// `ckbridge actions/bluetooth/set-up-virtual-bluetooth` creates
+// two virtual controllers (see
 // scripts/virtual-bluetooth-setup.sh) and writes their addresses to
 // /tmp/kaithem-bt/env.json.  The test only ever touches those virtual
 // controllers: the real hci0 is never scanned, powered, or paired.

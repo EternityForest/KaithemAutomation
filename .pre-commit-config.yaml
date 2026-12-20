@@ -153,16 +153,6 @@ repos:
 
   -   repo: local
       hooks:
-      -   id: dontcommentmakefileline
-          name: It looks like you commented a makefile line for testing
-          entry: "#\t"
-          language: pygrep
-          files: Makefile
-
-
-
-  -   repo: local
-      hooks:
       -   id: scripts/prepare-commit-msg.sh
           name: Prepare commit message
           entry: ./scripts/prepare-commit-message.sh

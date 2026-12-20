@@ -468,10 +468,10 @@ test('test', async ({ page }) => {
     page.getByRole('cell', { name: 'testchannel2_out:' }).first()
   ).toBeVisible();
 
-  // Deleted stuff
+  // Deleted stuff (stereo: both _out ports must be gone, not just one)
   await expect(
     page.getByRole('cell', { name: 'testchannel3_out:' })
-  ).toBeHidden({ timeout: 20_000 });
+  ).toHaveCount(0, { timeout: 20_000 });
 
   await page.getByRole('link', { name: '󱒕 Modules' }).click();
 

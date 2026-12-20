@@ -6,6 +6,7 @@ API.
 Formerly the API included many utility features, but these are mostly now in
 separate libraries, or available through tag point APIs.
 
-See dev-build-docs in the Makefile for how to generate these.
+See the Build docs action (``ckbridge actions/build/build-docs``)
+for how to generate these.
 
 """

@@ -102,9 +102,7 @@ WS_CLOSE_LSP_START_FAILED = 4505
 WS_CLOSE_INSUFFICIENT_MEMORY = 4513
 
 
-async def _ws_reject(
-    code: int, reason: str, detail: str = ""
-) -> None:
+async def _ws_reject(code: int, reason: str, detail: str = "") -> None:
     """Log and close a websocket with a specific, client-visible reason.
 
     The socket must already be accepted: closing before accept is what
@@ -134,15 +132,15 @@ def _ws_check_admin() -> int | None:
     """
     ws = quart.websocket
     scope = getattr(ws, "scope", None)
-    user = pages.getAcessingUser(asgi=scope) if scope else pages.getAcessingUser()
+    user = (
+        pages.getAcessingUser(asgi=scope) if scope else pages.getAcessingUser()
+    )
     if user == "__no_request__":
         # No request context at all: fail closed rather than trusting
         # the caller as server-internal code.
         user = "__guest__"
     try:
-        has_admin = pages.canUserDoThis(
-            "system_admin", user=user, asgi=scope
-        )
+        has_admin = pages.canUserDoThis("system_admin", user=user, asgi=scope)
         if has_admin:
             return None
     except PermissionError:
@@ -666,7 +664,8 @@ async def text_editor_ws():
     # a real close code instead of an opaque handshake 403.
     await ws.accept()
 
-    if (reject_code := _ws_check_admin()) is not None:
+    reject_code = _ws_check_admin()
+    if reject_code is not None:
         reason = (
             "not_logged_in"
             if reject_code == WS_CLOSE_NOT_LOGGED_IN
@@ -746,7 +745,8 @@ async def text_editor_lsp_ws():
     # a real close code instead of an opaque handshake 403.
     await ws.accept()
 
-    if (reject_code := _ws_check_admin()) is not None:
+    reject_code = _ws_check_admin()
+    if reject_code is not None:
         reason = (
             "not_logged_in"
             if reject_code == WS_CLOSE_NOT_LOGGED_IN
@@ -902,7 +902,8 @@ async def text_editor_self_debug_ws():
     # real close code instead of an opaque handshake 403.
     await ws.accept()
 
-    if (reject_code := _ws_check_admin()) is not None:
+    reject_code = _ws_check_admin()
+    if reject_code is not None:
         reason = (
             "not_logged_in"
             if reject_code == WS_CLOSE_NOT_LOGGED_IN

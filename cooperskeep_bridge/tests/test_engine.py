@@ -2625,8 +2625,8 @@ depends = "hung"
         await engine.shutdown()
 
 
-def test_ported_makefile_actions_and_env(monkeypatch) -> None:
-    """Root bridge.toml: [env] ported vars + included Makefile actions."""
+def test_root_config_env_and_included_actions(monkeypatch) -> None:
+    """Root bridge.toml: [env] exports + included build actions."""
     root = Path(__file__).resolve().parents[2]
     for key in ("ROOT_DIR", "DOCKER_BUILD_DIR", "KAITHEM_VERSION"):
         monkeypatch.delenv(key, raising=False)
@@ -2643,6 +2643,8 @@ def test_ported_makefile_actions_and_env(monkeypatch) -> None:
         "Set up virtual Bluetooth",
         "Run Kaithem sandbox",
         "Kiosk in docker",
+        "Update working tree",
+        "Import 16x9 buttons",
     ):
         assert expected in by_name, expected
     production = by_name["Build production docker images"]

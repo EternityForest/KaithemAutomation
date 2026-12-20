@@ -1,5 +1,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Command-line interface: ``cooperskeep-bridge`` opens the TUI."""
+"""Command-line interface (``ckbridge``).
+
+With no arguments the bridge opens its TUI.  A node path runs one
+node non-interactively, streaming its output to stdout::
+
+    ckbridge tests/pytest
+    ckbridge actions/docker/create-buildx-builder
+    ckbridge fixtures/foo          # brought up inline, left running
+    ckbridge --stop fixtures/foo   # teardown= via a fresh engine
+
+The legacy subcommands (``tui``, ``list``, ``run``, ``run-all``,
+``teardown``, ``fixtures``) keep working unchanged.
+"""
 
 import argparse
 import asyncio
@@ -35,6 +47,11 @@ def _print_listener(kind: str, node_id: str, line: str | bytes) -> None:
     if kind == "line":
         text = line if isinstance(line, str) else line.decode(errors="replace")
         print(f"[{node_id}] {text}", flush=True)
+    elif kind == "pty" and isinstance(line, bytes):
+        # Interactive session attached from a terminal: raw PTY
+        # bytes go straight to our stdout (the PTY echoes input).
+        sys.stdout.buffer.write(line)
+        sys.stdout.buffer.flush()
 
 
 def _load_config(path: str | None) -> Config:
@@ -84,6 +101,7 @@ def _cmd_list(engine: Engine) -> int:
                 print(f"  {where}  [{mode}]  $ {command_text(command)}{mark}")
             else:
                 print(f"  {where}  [{mode}]  (composite, no own cmd)")
+            print(f"      ckbridge {Config.cli_action_path(action)}")
             for key in ("preconditions", "includes"):
                 refs = action.get(key, [])
                 if refs:
@@ -147,17 +165,187 @@ async def _run_with_engine(
     return EXIT_OK if ok else EXIT_FAIL
 
 
+def _parse_node_path(path: str) -> tuple[str, str] | None:
+    """Split ``tests/...`` / ``actions/...`` / ``fixtures/...``.
+
+    Returns ``(kind, rest)`` or None for anything else.  ``test``
+    is accepted as an alias of ``tests``.
+    """
+    cleaned = path.strip().strip("/")
+    if "/" not in cleaned:
+        return None
+    head, rest = cleaned.split("/", 1)
+    if head in ("tests", "test"):
+        return ("tests", rest)
+    if head in ("actions", "fixtures"):
+        return (head, rest)
+    return None
+
+
+def _is_tty() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+async def _forward_stdin(engine: Engine, session_id: str) -> None:
+    """Pump our stdin lines into an attached PTY session."""
+    loop = asyncio.get_running_loop()
+    while True:
+        try:
+            line = await loop.run_in_executor(None, sys.stdin.readline)
+        except (OSError, ValueError):
+            return
+        if not line:
+            return
+        if not engine.write_session(session_id, line):
+            return
+
+
+async def _run_node_action(engine: Engine, args: argparse.Namespace) -> int:
+    config = engine.config
+    if args.stop:
+        print(
+            "--stop only applies to fixtures (sessions/runs live in "
+            "the process that started them)",
+            file=sys.stderr,
+        )
+        return EXIT_CONFIG
+    try:
+        action = Config.resolve_cli_action(config.actions, args.node)
+    except ConfigError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return EXIT_CONFIG
+    if action.get("interactive") and not _is_tty():
+        print(
+            f"action {Config.cli_action_path(action)} is interactive; "
+            "run it from the TUI (cooperskeep-bridge) or a terminal",
+            file=sys.stderr,
+        )
+        return EXIT_CONFIG
+    try:
+        session = await engine.launch_action(
+            Config.action_id(action), ensure_fixtures=True
+        )
+    except RunError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return EXIT_CONFIG
+    forward: asyncio.Task[None] | None = None
+    if session.interactive and _is_tty():
+        forward = asyncio.create_task(
+            _forward_stdin(engine, session.session_id)
+        )
+    try:
+        while session.ended_at is None:
+            await asyncio.sleep(0.05)
+    finally:
+        if forward is not None:
+            forward.cancel()
+    await engine.shutdown()
+    code = session.exit_code
+    if code is None or code != 0:
+        return EXIT_FAIL
+    return EXIT_OK
+
+
+async def _run_node_fixture(engine: Engine, args: argparse.Namespace) -> int:
+    name = args.node.split("/", 1)[1].strip("/")
+    config = engine.config
+    if name not in config.fixtures:
+        print(f"unknown fixture: {name}", file=sys.stderr)
+        return EXIT_CONFIG
+    fixture = config.fixtures[name]
+    is_background = "background" in fixture
+    if args.stop:
+        ok = await engine.stop_fixture(name)
+        await engine.shutdown()
+        if ok:
+            print(f"[fixture:{name}] stopped")
+            return EXIT_OK
+        print(
+            f"[fixture:{name}] teardown did not verify stopped", file=sys.stderr
+        )
+        return EXIT_FAIL
+    try:
+        # start_fixture streams the bring-up (and deps) via the
+        # listener: inline run= output lands on stdout directly.
+        await engine.start_fixture(name)
+    except RunError as error:
+        print(f"error: {error}", file=sys.stderr)
+        await engine.shutdown()
+        return EXIT_FAIL
+    if is_background:
+        # Detach: drop engine ownership so exit does not kill the
+        # daemonized/server process we just brought up. A later
+        # `ckbridge --stop fixtures/<name>` runs teardown= (or
+        # kills via detect=) from a fresh engine.
+        engine._bg.pop(name, None)  # noqa: SLF001 - same package
+        watcher = engine._bg_watchers.pop(name, None)
+        if watcher is not None:
+            watcher.cancel()
+        print(
+            f"[fixture:{name}] left running; stop with "
+            f"`ckbridge --stop fixtures/{name}`"
+        )
+        return EXIT_OK
+    await engine.shutdown()
+    return EXIT_OK
+
+
+async def _run_node_tests(engine: Engine, args: argparse.Namespace) -> int:
+    group = args.node.split("/", 1)[1].strip("/")
+    if group not in engine.config.groups:
+        print(f"unknown test group: {group}", file=sys.stderr)
+        return EXIT_CONFIG
+    if args.stop:
+        print(
+            "--stop only applies to fixtures (test runs live in the "
+            "process that started them)",
+            file=sys.stderr,
+        )
+        return EXIT_CONFIG
+    # Same semantics as `run <group>`: fixtures torn down at the
+    # end unless --leave-fixtures.
+    args.command = "run"
+    args.groups = [group]
+    args.files = []
+    return await _run_with_engine(engine, args)
+
+
 async def _amain(args: argparse.Namespace) -> int:
     try:
         config = _load_config(args.config)
     except (ConfigError, FileNotFoundError, OSError) as error:
         print(f"config error: {error}", file=sys.stderr)
         return EXIT_CONFIG
+    node_kind: str | None = None
+    if args.node:
+        parsed = _parse_node_path(args.node)
+        if parsed is None:
+            print(
+                f"unrecognized node path {args.node!r}; expected "
+                "tests/<group>, actions/<...>, fixtures/<name> "
+                "(subcommands: tui, list, run, run-all, teardown, "
+                "fixtures, or no args for the TUI)",
+                file=sys.stderr,
+            )
+            return EXIT_CONFIG
+        node_kind = parsed[0]
+    elif args.stop:
+        print(
+            "--stop needs a node path, e.g. ckbridge --stop fixtures/<name>",
+            file=sys.stderr,
+        )
+        return EXIT_CONFIG
     engine = Engine(
         config,
         sudo_provider=_prompt_password,
         listener=_print_listener if args.command != "tui" else None,
     )
+    if node_kind == "tests":
+        return await _run_node_tests(engine, args)
+    if node_kind == "actions":
+        return await _run_node_action(engine, args)
+    if node_kind == "fixtures":
+        return await _run_node_fixture(engine, args)
     if args.command == "list":
         return _cmd_list(engine)
     if args.command == "tui":
@@ -215,12 +403,62 @@ async def _amain(args: argparse.Namespace) -> int:
         loop.remove_signal_handler(signal.SIGINT)
 
 
+SUBCOMMANDS = ("tui", "list", "run", "run-all", "teardown", "fixtures")
+_NODE_VALUE_FLAGS = {"--config"}
+
+
+def _node_args(argv: list[str]) -> argparse.Namespace | None:
+    """Parse a node-path invocation, or return None for legacy forms.
+
+    A node path is the first positional that is not a legacy
+    subcommand.  Scanning must skip values of flags that take them
+    (``--config PATH``), or the config path would be mistaken for
+    the node.
+    """
+    node: str | None = None
+    skip_next = False
+    for arg in argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg in _NODE_VALUE_FLAGS:
+            skip_next = True
+            continue
+        if arg.startswith("-"):
+            continue
+        node = arg
+        break
+    if node is None or node in SUBCOMMANDS:
+        return None
+    parser = argparse.ArgumentParser(prog="ckbridge")
+    parser.add_argument("--stop", action="store_true")
+    parser.add_argument("--config", default=None, help="path to bridge.toml")
+    parser.add_argument(
+        "--leave-fixtures",
+        action="store_true",
+        help="node tests only: keep fixtures up afterwards",
+    )
+    parser.add_argument("--fail-fast", action="store_true")
+    parser.add_argument("node")
+    return parser.parse_args(argv)
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    node_args = _node_args(argv)
+    if node_args is not None:
+        node_args.command = "node"
+        return asyncio.run(_amain(node_args))
     parser = argparse.ArgumentParser(
-        prog="cooperskeep-bridge",
+        prog="ckbridge",
         description="TOML-driven bridge runner (TUI by default).",
     )
     parser.add_argument("--config", help="path to bridge.toml")
+    parser.add_argument(
+        "--stop",
+        action="store_true",
+        help="tear down a fixture node (needs a node path)",
+    )
     sub = parser.add_subparsers(dest="command")
 
     sub.add_parser("tui", help="open the Textual dashboard (default)")
@@ -251,6 +489,7 @@ def main(argv: list[str] | None = None) -> int:
         args.command = "tui"
         args.leave_fixtures = True
         args.fail_fast = False
+        args.node = None
     return asyncio.run(_amain(args))
 
 

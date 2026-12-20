@@ -1,5 +1,16 @@
 # Quick start
 
+Every node also runs non-interactively with its `ckbridge`
+path (shown in the inspector when a node is selected):
+
+    ckbridge tests/pytest
+    ckbridge actions/build/docker/create-buildx-builder
+    ckbridge fixtures/appserver   # brought up inline, left running
+    ckbridge --stop fixtures/appserver
+
+Exit codes: 0 passed, 1 failed, 2 config/usage, 130 stopped
+(Ctrl-C).
+
 1. **Look at the Dashboard** (top of the sidebar). It shows the
    combined output of everything, plus pass/fail/blocked counts.
 2. **Press the *Run all tests* button** (Dashboard) to run the

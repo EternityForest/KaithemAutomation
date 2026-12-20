@@ -36,8 +36,24 @@ to `unknown`.
 
 Fixtures are **not** torn down after a run (you may need to
 inspect a failed server). Tear them down with the Dashboard's
-*Teardown all fixtures* button, or from the CLI (which tears
-down at the end unless `--leave-fixtures`).
+*Teardown all fixtures* button, the CLI (`ckbridge teardown`,
+or `ckbridge --stop fixtures/<name>` for one fixture), or the
+CLI run commands (which tear down at the end unless
+`--leave-fixtures`).
+
+### Running fixtures from the CLI
+
+`ckbridge fixtures/<name>` brings a fixture up inline (bring-up
+output streams to stdout). A `background=` fixture is left
+running when the command exits — it is detached, not killed —
+and `ckbridge --stop fixtures/<name>` runs its `teardown=`
+from a fresh engine and verifies via `detect=`. Inline `run=`
+fixtures simply run to completion. Test groups and pipe
+actions run to completion and the CLI exits with their status;
+interactive (PTY) actions need a terminal (the TUI, or
+`ckbridge` attached to one) — `--stop` only applies to
+fixtures, since sessions and runs are owned by the process
+that started them.
 
 While a fixture is `starting` (or `stopping`, after a stop signal
 was sent but before the process actually exits), the inspector

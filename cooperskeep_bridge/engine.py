@@ -1055,11 +1055,11 @@ class Engine:
         self._sudo_password = None
 
     # -- environment ------------------------------------------------------
-    # The old Makefile exported these before every compose command;
+    # These env vars are exported before every compose command;
     # the compose file *requires* KAITHEM_VERSION/UID/GROUP/USER and
     # resolves images as ${IMAGE_PREFIX:-}cooperskeep/... . Without
-    # the Make exports, compose cannot even interpolate ("docker
-    # can't find the image"). Mirror Make here: explicit values
+    # them, compose cannot even interpolate ("docker
+    # can't find the image"). Mirror that here: explicit values
     # (even empty IMAGE_PREFIX) always win; only fill what's unset.
 
     _kaithem_version_cache: str | None = None
@@ -1904,8 +1904,8 @@ class Engine:
         """Make one fixture fresh (or reuse it if allowed+running).
 
         With ready_wait= set, the probe runs in parallel with the
-        run/start work (old Makefile `wget --retry-connrefused`
-        semantics): the fixture is ready when *both* the work has
+        run/start work (``wget --retry-connrefused`` semantics):
+        the fixture is ready when *both* the work has
         succeeded *and* the probe passes, whichever finishes last;
         a work failure fails fast, a probe timeout fails after
         detect_timeout.

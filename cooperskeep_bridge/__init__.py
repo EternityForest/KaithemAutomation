@@ -8,6 +8,7 @@ into podman flags.  The asyncio/Textual runner in this package
 drives tests on the host (raw podman); Kaithem's container-apps
 plugin drives the same parsed nodes through ``podman_util``.
 
-Entry point: ``cooperskeep_bridge.cli:main`` (see
-``scripts/cooperskeep-bridge``).
+Entry point: ``cooperskeep_bridge.cli:main`` — installed as both
+``ckbridge`` and ``cooperskeep-bridge`` (see ``pyproject.toml``;
+``scripts/cooperskeep-bridge`` remains as a no-install wrapper).
 """

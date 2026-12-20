@@ -567,7 +567,7 @@ class Config:
         evaluated so far, so ``$(...)`` and earlier [env] names
         interpolate. The evaluated values overwrite inherited
         os.environ entries (the config is the trusted source of
-        truth, like Makefile ``:=`` assignments).
+        truth, like ``:=`` assignments in the old build files).
         """
         if spec is None:
             return {}
@@ -878,6 +878,57 @@ class Config:
         category = action.get("category", "").strip(" /")
         parts = [p.strip() for p in category.split("/") if p.strip()]
         return [*parts, action["name"]]
+
+    @staticmethod
+    def slugify(text: str) -> str:
+        """Slug one path segment: ``[a-z0-9]`` words joined by ``-``."""
+        words = re.findall(r"[a-z0-9]+", text.lower())
+        return "-".join(words)
+
+    @classmethod
+    def cli_action_path(cls, action: ActionDef) -> str:
+        """Canonical ``ckbridge`` path for an action (full category)."""
+        slug = "/".join(cls.slugify(p) for p in cls.action_parts(action))
+        return f"actions/{slug}" if slug else "actions"
+
+    @classmethod
+    def resolve_cli_action(
+        cls, actions: list[ActionDef], ref: str
+    ) -> ActionDef:
+        """Resolve a ``ckbridge actions/<...>`` path to an action.
+
+        Accepts the canonical full-category slug path, a shortened
+        form (any unique suffix of the canonical path, e.g.
+        ``docker/create-buildx-builder``), or a bare slug/name.
+        Raises ConfigError on unknown or ambiguous refs.
+        """
+        path = ref.removeprefix("actions/").strip("/")
+        if not path:
+            raise ConfigError("actions/ path needs an action name")
+        folded = "/".join(
+            cls.slugify(seg) for seg in path.split("/") if seg.strip()
+        )
+        slug_of = {
+            id(a): "/".join(cls.slugify(p) for p in cls.action_parts(a))
+            for a in actions
+        }
+        exact = [a for a in actions if slug_of[id(a)] == folded]
+        if len(exact) == 1:
+            return exact[0]
+        suffix = [
+            a
+            for a in actions
+            if slug_of[id(a)] == folded or slug_of[id(a)].endswith("/" + folded)
+        ]
+        if len(suffix) == 1:
+            return suffix[0]
+        if len(suffix) > 1:
+            matches = ", ".join(cls.cli_action_path(a) for a in suffix)
+            raise ConfigError(
+                f"ambiguous actions/ path {ref!r} (matches: {matches}); "
+                "use the full canonical path"
+            )
+        raise ConfigError(f"unknown actions/ path: {ref!r}")
 
     def _load_pages(self, value: object) -> list[PageDef]:
         if not isinstance(value, list):

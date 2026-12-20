@@ -4,9 +4,12 @@
 # through `sudo -S`; the password is prompted once, kept in RAM only,
 # and never written to disk or shown in a log.
 #
-# Port of the old Makefile dev-run-all-tests /
-# dev-run-playwright-against-production-app / dev-run-bluetooth-test
-# recipes. Container behavior is unchanged: Playwright runs in its
+# Test groups (run-all, production-app, bluetooth) live here;
+# build/run actions live in tests.d/build.toml. Run any node
+# non-interactively with `ckbridge tests/<group>`,
+# `ckbridge actions/<...>`, `ckbridge fixtures/<name>`;
+# `ckbridge --stop fixtures/<name>` tears a fixture down.
+# Container behavior is unchanged: Playwright runs in its
 # compose service, pytest and the test server run via `exec` inside
 # the dev/app containers (host networking, so :8002 is shared).
 # Groups reference named [runners] templates; the runner wraps the
@@ -16,14 +19,14 @@ run_all = ["playwright", "pytest", "coverage-html", "playwright-clean"]
 
 # Extra fragments deep-merged under this file (globs relative to
 # this file, sorted; this file wins on scalar conflicts). The
-# Makefile-ported build/run actions live in tests.d/ so the root
+# build/run actions live in tests.d/ so the root
 # file stays focused on fixtures and test groups.
-include = ["tests.d/makefile.toml"]
+include = ["tests.d/build.toml"]
 
 # Global environment: each value is a shell command evaluated with
 # bash -c at load (cwd = repo root, earlier entries visible to
 # later ones); its stdout is put in os.environ for every command
-# the runner spawns. Ports of the Makefile's exported variables.
+# the runner spawns. The [env] exports below.
 # (KAITHEM_UID/GROUP/USER, IMAGE_PREFIX=localhost:5000/ and the
 # uv link mode are engine defaults in engine._base_env and only
 # fill gaps, so shell exports still win for those.)
@@ -61,7 +64,7 @@ docker rm local-registry >/dev/null 2>&1 || true
 """
 
 [fixtures.devcontainer]
-# Compose override (group_add GIDs) + cache dirs the old Makefile made
+# Compose override (group_add GIDs) + cache dirs created
 # before every run. Idempotent; safe to re-run fresh each time.
 run = """
 bash scripts/render-compose-override.sh
@@ -104,20 +107,20 @@ teardown = { cmd = "bash scripts/virtual-bluetooth-teardown.sh", sudo = "root" }
 
 [fixtures.appserver]
 # Dev test server inside kaithem-dev, under coverage (process title
-# kmakefiletest so teardown by name works exactly as in the Makefile).
+# cktest so teardown by name works).
 # Output streams straight into this fixture's log pane.
 depends = "devcontainer"
 background = """
 set -e
 docker compose -f docker/docker-compose.yaml exec -T kaithem-dev uv run coverage erase || true
-docker compose -f docker/docker-compose.yaml exec -T kaithem-dev sh -c 'killall -9 kmakefiletest 2>/dev/null; true' || true
-docker compose -f docker/docker-compose.yaml exec -T kaithem-dev pw-jack uv run coverage run testing_server.py --process-title kmakefiletest
+docker compose -f docker/docker-compose.yaml exec -T kaithem-dev sh -c 'killall -9 cktest 2>/dev/null; true' || true
+docker compose -f docker/docker-compose.yaml exec -T kaithem-dev pw-jack uv run coverage run testing_server.py --process-title cktest
 """
 detect = "curl -fsS http://localhost:8002 >/dev/null 2>&1"
-# Old Makefile wget poll, in parallel with the server coming up:
+# wget poll, in parallel with the server coming up:
 ready_wait = "curl --retry-connrefused --retry 100 --retry-delay 1 -fsS http://localhost:8002 >/dev/null 2>&1"
 detect_timeout = 180
-teardown = "docker compose -f docker/docker-compose.yaml exec -T kaithem-dev sh -c 'killall kmakefiletest 2>/dev/null; sleep 1; killall -w kmakefiletest 2>/dev/null; true' || true"
+teardown = "docker compose -f docker/docker-compose.yaml exec -T kaithem-dev sh -c 'killall cktest 2>/dev/null; sleep 1; killall -w cktest 2>/dev/null; true' || true"
 
 [fixtures.appserver-host]
 # Host test server used by the Bluetooth Playwright test (the old
@@ -133,31 +136,31 @@ detect_timeout = 120
 teardown = "killall km-bt-test-server 2>/dev/null || true"
 
 [fixtures.appserver-clean]
-# Clean-venv host server (no dev deps), as in the old Makefile rerun.
+# Clean-venv host server (no dev deps).
 background = """
 set -e
-killall -9 kmakefiletest 2>/dev/null || true
-UV_PROJECT_ENVIRONMENT=.test_venvs/.venv_clean_no_dev pw-jack uv run --python=/usr/bin/python3 --no-dev testing_server.py --process-title kmakefiletest
+killall -9 cktest 2>/dev/null || true
+UV_PROJECT_ENVIRONMENT=.test_venvs/.venv_clean_no_dev pw-jack uv run --python=/usr/bin/python3 --no-dev testing_server.py --process-title cktest
 """
 detect = "curl -fsS http://localhost:8002 >/dev/null 2>&1"
-# Old Makefile wget poll, in parallel with the server coming up:
+# wget poll, in parallel with the server coming up:
 ready_wait = "curl --retry-connrefused --retry 100 --retry-delay 1 -fsS http://localhost:8002 >/dev/null 2>&1"
 detect_timeout = 180
-teardown = "killall kmakefiletest 2>/dev/null || true"
+teardown = "killall cktest 2>/dev/null || true"
 
 [fixtures.appserver-prod]
 # Production image server inside the kaithem (app) container.
 depends = "prodcontainer"
 background = """
 set -e
-docker compose -f docker/docker-compose.yaml exec -T kaithem sh -c 'killall -9 kmakefiletest 2>/dev/null; true' || true
-docker compose -f docker/docker-compose.yaml exec -T kaithem pw-jack kaithem --process-title kmakefiletest --set-admin-password=test-admin-password
+docker compose -f docker/docker-compose.yaml exec -T kaithem sh -c 'killall -9 cktest 2>/dev/null; true' || true
+docker compose -f docker/docker-compose.yaml exec -T kaithem pw-jack kaithem --process-title cktest --set-admin-password=test-admin-password
 """
 detect = "curl -fsS http://localhost:8002 >/dev/null 2>&1"
-# Old Makefile wget poll, in parallel with the server coming up:
+# wget poll, in parallel with the server coming up:
 ready_wait = "curl --retry-connrefused --retry 100 --retry-delay 1 -fsS http://localhost:8002 >/dev/null 2>&1"
 detect_timeout = 180
-teardown = "docker compose -f docker/docker-compose.yaml exec -T kaithem sh -c 'killall kmakefiletest 2>/dev/null; sleep 1; killall -w kmakefiletest 2>/dev/null; true' || true"
+teardown = "docker compose -f docker/docker-compose.yaml exec -T kaithem sh -c 'killall cktest 2>/dev/null; sleep 1; killall -w cktest 2>/dev/null; true' || true"
 
 # ---------------------------------------------------------------- runners
 
@@ -173,8 +176,8 @@ cmd = "docker compose -f docker/docker-compose.yaml exec -T kaithem-dev %c"
 runner = "playwright"
 pattern = "playwright/test-*.spec.ts"
 run_one = "test %f --reporter=./playwright/status-reporter.ts,line --workers 1"
-# ${PLAYWRIGHT_RUN_ONLY} is expanded by bash (Makefile exported it, or
-# set it in your shell before `make dev-run-all-tests`).
+# ${PLAYWRIGHT_RUN_ONLY} is expanded by bash (exported by the
+# runner env, or set it in your shell before `ckbridge tests/playwright`).
 run_many = "test ${PLAYWRIGHT_RUN_ONLY} --reporter=./playwright/status-reporter.ts,html,line --workers 1 --max-failures 5"
 reportlog_file = "/dev/shm/kaithem-reports/playwright-%sessionid.jsonl"
 cleanup = "rm -f /dev/shm/kaithem-reports/playwright-%sessionid.jsonl"
@@ -292,10 +295,10 @@ cmd = "docker compose -f docker/docker-compose.yaml ps -a"
 [[actions]]
 name = "Stop test server"
 category = "Diagnostics"
-description = "Kill any kmakefiletest server process (host and containers)"
+description = "Kill any cktest server process (host and containers)"
 cmd = """
-killall kmakefiletest 2>/dev/null || true
-docker compose -f docker/docker-compose.yaml exec -T kaithem-dev sh -c 'killall kmakefiletest 2>/dev/null; true' || true
+killall cktest 2>/dev/null || true
+docker compose -f docker/docker-compose.yaml exec -T kaithem-dev sh -c 'killall cktest 2>/dev/null; true' || true
 """
 
 [[actions]]

@@ -17,7 +17,9 @@
 # covered at the OS level, so this script deliberately never brings up BR/EDR
 # and refuses to continue if a controller still reports BR/EDR support.
 #
-# Run as root (the Makefile target uses sudo).  The runtime directory and
+# Run as root (invoke via
+# `ckbridge actions/bluetooth/set-up-virtual-bluetooth`, which
+# runs it with sudo).  The runtime directory and
 # env.json are handed back to the invoking user so Playwright can read them.
 #
 # The controller addresses are assigned by btvirt and reported in env.json.

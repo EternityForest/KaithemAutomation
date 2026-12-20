@@ -377,7 +377,9 @@ async def get_page(kind: str, module: str, resource: str):
     except KeyError as exc:
         return _error(str(exc), 404)
     try:
-        with open(path, encoding="utf-8") as handle:
+        with (
+            open(path, encoding="utf-8") as handle
+        ):  # pragma: allow-unsafe-traversal -- resolve_page_file() exact-matches a declared [[pages]] entry; request only selects among them
             content = handle.read()
     except OSError as exc:
         return _error(str(exc), 500)

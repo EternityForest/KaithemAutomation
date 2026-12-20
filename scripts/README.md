@@ -1,7 +1,13 @@
 # Helper scripts
 
-These are mostly meant to run from the makefile in the root and assume the project root as cwd.
-Go to the root and do "make help" for more info.
+These are mostly meant to run from the project root (assume the
+project root as cwd) or via `ckbridge`:
+
+    ckbridge actions/diagnostics/check-route-security
+    ckbridge list                       # every fixture/group/action + paths
+
+There is no makefile anymore; `ckbridge` (see `bridge.toml` and
+`cooperskeep_bridge/`) is the one entry point.
 
 ## Route security checks
 
@@ -38,10 +44,10 @@ built-in sources). On handlers prefer the real decorators
 `web.admin_only_page(permission)` (raises → login redirect) and
 `web.admin_only_api(permission)` (returns JSON 401/403).
 
-Run it directly or via make:
+Run it directly or via ckbridge:
 
     scripts/check_route_security.py [--check traversal|auth|both] [--config config.json] [paths...]
-    make dev-check-route-security
+    ckbridge actions/diagnostics/check-route-security
 
 Exit status is 1 when findings are present.
 

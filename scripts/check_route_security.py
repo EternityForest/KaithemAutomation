@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """CLI wrapper for the reusable route_taint analyser.
 
-Kept for backwards compatibility (``make dev-check-route-security``,
-existing CI).  New code should import ``route_taint.Analyzer`` from
+Kept for backwards compatibility
+(``ckbridge actions/diagnostics/check-route-security``, existing
+CI).  New code should import ``route_taint.Analyzer`` from
 ``scripts/`` or copy the ``route_taint`` package into the target
 project — it is stdlib-only and imports nothing from Kaithem.
 

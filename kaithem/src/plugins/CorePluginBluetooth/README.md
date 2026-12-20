@@ -145,7 +145,8 @@ controller's `/var/lib/bluetooth/<address>` directory, and setup and teardown
 delete the marked settings of adapters that are gone, so cleanup never depends
 on knowing an address in advance and does not require pinning one.
 
-Playwright runs in a container when invoked through the Makefile, and a
+Playwright runs in a container when invoked through `ckbridge`,
+and a
 container has its own `/tmp`.  The `playwright` service therefore mounts
 `${KAITHEM_BT_RUNTIME_DIR:-/tmp/kaithem-bt}` at `/tmp/kaithem-bt`, the path the
 test reads; without that mount the test reports the runtime file as missing
