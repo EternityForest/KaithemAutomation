@@ -317,7 +317,9 @@ async def _amain(args: argparse.Namespace) -> int:
         print(f"config error: {error}", file=sys.stderr)
         return EXIT_CONFIG
     node_kind: str | None = None
-    if args.node:
+    # The legacy parser has no .node; the stop flag lives on both.
+    stop_requested = getattr(args, "stop", False)
+    if getattr(args, "node", None):
         parsed = _parse_node_path(args.node)
         if parsed is None:
             print(
@@ -329,7 +331,7 @@ async def _amain(args: argparse.Namespace) -> int:
             )
             return EXIT_CONFIG
         node_kind = parsed[0]
-    elif args.stop:
+    elif stop_requested:
         print(
             "--stop needs a node path, e.g. ckbridge --stop fixtures/<name>",
             file=sys.stderr,
@@ -489,7 +491,6 @@ def main(argv: list[str] | None = None) -> int:
         args.command = "tui"
         args.leave_fixtures = True
         args.fail_fast = False
-        args.node = None
     return asyncio.run(_amain(args))
 
 
