@@ -27,6 +27,16 @@ this module handles image pulling, failure alerts, and container cleanup.
   under a warning alert; if migration fails the storage dir is wiped and
   rebuilt (images then reinstall from the cache).  All podman operations
   block/queue until this setup check finishes.
+- If a quick podman command fails with podman's stale pause-process
+  error (``invalid internal status ... resetting the pause process ...
+  no such process``, left behind by a container/host restart with an
+  unchanged fingerprint), ``podman system migrate`` runs once,
+  serialized across threads, and the original command is retried once.
+- If a quick podman command fails with ``database configuration
+  mismatch`` (storage created under a different absolute path, e.g.
+  host vs dev-container mount prefix), storage is wiped once,
+  serialized across threads (images reinstall from the OCI cache), and
+  the original command is retried once.
 - Only rootless podman is supported (running as a normal user).  Spawning
   podman as root, or against a root-owned storage/conf dir, raises instead
   of silently corrupting the rootless storage.
@@ -571,13 +581,169 @@ def _podman_run(
     )
 
 
+# --- Stale pause-process / storage-mismatch self-heal ------------------------
+#
+# Two storage-state failures make *every* podman command fail before
+# doing any work, with no version change for the fingerprint gate below
+# to catch:
+#
+# 1. Stale pause process.  Podman's pause-process bookkeeping lives in
+#    storage but is validated against a live PID.  A container/host
+#    restart (e.g. the dev container being recreated) can leave storage
+#    pointing at a pause process that no longer exists::
+#
+#        invalid internal status, try resetting the pause process with
+#        "podman system migrate": could not find any running process:
+#        no such process
+#
+#    ``podman system migrate`` resets it, preserving storage.  Same PID
+#    namespace → ``migrate`` works.
+#
+# 2. Database configuration mismatch.  The storage DB records absolute
+#    paths (static dir, runroot, ...) from whoever created it.  If the
+#    same storage tree is later used under a different mount prefix
+#    (host ``~/.../.kaithem-podman-storage`` vs dev container
+#    ``/workspace/...``), podman refuses::
+#
+#        database static dir "" does not match our static dir
+#        ".../libpod": database configuration mismatch
+#
+#    Neither ``migrate`` nor any other command can fix this — migrate
+#    hits the same mismatch.  The only recovery is wiping storage
+#    (``_wipe_storage``), exactly as the fingerprint gate does after a
+#    failed migration: images reinstall from the portable OCI cache in
+#    the vardir (untouched by the wipe) or the network.
+#
+# So a quick command failing with either signature heals once and
+# retries once: migrate for (1), wipe for (2).  A generation counter
+# (bumped by each successful heal, checked under the heal lock)
+# coalesces concurrent failures into a single heal: threads whose
+# failure predates the latest heal just retry.  A thread-local depth
+# budget caps healing at one heal+retry per top-level call, so a heal
+# that "succeeds" without fixing the error cannot loop, and the heal's
+# own podman calls (flagged thread-locally) never heal.  The streaming
+# ``_podman_run`` paths are not healed here; the next quick command
+# heals storage first.
+
+_heal_lock = threading.Lock()
+_heal_tls = threading.local()
+_heal_generation = 0
+_STALE_PAUSE_SIGNATURES = (
+    "resetting the pause process",
+    "invalid internal status",
+)
+_STORAGE_MISMATCH_SIGNATURE = "database configuration mismatch"
+
+
+def _is_stale_pause_error(error_text: str) -> bool:
+    text = error_text.lower()
+    return all(signature in text for signature in _STALE_PAUSE_SIGNATURES)
+
+
+def _is_storage_mismatch_error(error_text: str) -> bool:
+    return _STORAGE_MISMATCH_SIGNATURE in error_text.lower()
+
+
+def _heal_stale_pause_process(
+    error_text: str, generation_at_failure: int
+) -> bool:
+    """Run ``podman system migrate`` to reset stale pause-process state.
+
+    Returns True if storage was healed (by this call, or by a concurrent
+    thread's heal that already bumped the generation past
+    ``generation_at_failure``) and the caller should retry; False if the
+    migrate itself failed and the caller should raise its original error.
+    """
+    global _heal_generation
+    with _heal_lock:
+        if generation_at_failure != _heal_generation:
+            return True
+        _heal_tls.active = True
+        try:
+            logger.warning(
+                "Podman pause-process state is stale (%s); "
+                "running podman system migrate to reset it",
+                error_text.strip()[:200],
+            )
+            _podman_quick_run("system", "migrate")
+        except Exception:
+            logger.debug(
+                "Pause-process reset via podman system migrate failed",
+                exc_info=True,
+            )
+            return False
+        finally:
+            _heal_tls.active = False
+        _heal_generation += 1
+        return True
+
+
+def _heal_storage_mismatch(error_text: str, generation_at_failure: int) -> bool:
+    """Wipe storage whose recorded paths belong to another mount prefix.
+
+    Same contract as :func:`_heal_stale_pause_process`.  The wipe is
+    announced: images reinstall from cache/network afterwards.
+    """
+    global _heal_generation
+    with _heal_lock:
+        if generation_at_failure != _heal_generation:
+            return True
+        _heal_tls.active = True
+        try:
+            logger.warning(
+                "Podman storage was created under a different path (%s); "
+                "wiping it — images will be reinstalled from cache",
+                error_text.strip()[:200],
+            )
+            _wipe_storage()
+        except Exception:
+            logger.debug(
+                "Storage wipe after configuration mismatch failed",
+                exc_info=True,
+            )
+            return False
+        finally:
+            _heal_tls.active = False
+        _heal_generation += 1
+        _alert(
+            "podman_storage_mismatch",
+            "warning",
+            "Podman storage belonged to a different path and was wiped; "
+            "images will be reinstalled from the local cache.",
+        )
+        return True
+
+
 def _podman_quick_run(*args: str) -> str:
     p = _podman_run(*args)
     o, e = p.communicate()
-    if not p.returncode == 0:
-        raise RuntimeError(e[-1024:].decode("utf-8", errors="ignore"))
+    if p.returncode == 0:
+        return o.decode()
 
-    return o.decode()
+    error_text = e[-1024:].decode("utf-8", errors="ignore")
+    # ``system migrate``/``system reset`` themselves (fingerprint gate,
+    # heal, or wipe) must never trigger a heal: their failure is handled
+    # by the caller.  The depth budget allows one heal+retry per
+    # top-level call.
+    is_system_maintenance = args[:1] == ("system",)
+    heal_depth = getattr(_heal_tls, "retry_depth", 0)
+    healed = False
+    if (
+        not is_system_maintenance
+        and heal_depth == 0
+        and not getattr(_heal_tls, "active", False)
+    ):
+        if _is_storage_mismatch_error(error_text):
+            healed = _heal_storage_mismatch(error_text, _heal_generation)
+        elif _is_stale_pause_error(error_text):
+            healed = _heal_stale_pause_process(error_text, _heal_generation)
+    if healed:
+        _heal_tls.retry_depth = heal_depth + 1
+        try:
+            return _podman_quick_run(*args)
+        finally:
+            _heal_tls.retry_depth = heal_depth
+    raise RuntimeError(error_text)
 
 
 def _alert(name: str, priority: str, description: str) -> None:

@@ -661,6 +661,362 @@ def test_setup_check_fails_open_without_podman_version(sandbox, monkeypatch):
     assert podman_util._read_fingerprint() == _OLD_FINGERPRINT
 
 
+# -- Stale pause-process self-heal -------------------------------------------
+
+_PAUSE_ERROR = (
+    b'level=error msg="invalid internal status, try resetting the pause '
+    b'process with \\"/usr/bin/podman system migrate\\": could not find '
+    b'any running process: no such process"'
+)
+
+
+class _FakeProcess:
+    def __init__(self, returncode, stdout=b"", stderr=b""):
+        self.returncode = returncode
+        self._stdout = stdout
+        self._stderr = stderr
+
+    def communicate(self):
+        return self._stdout, self._stderr
+
+
+def _fake_run_factory(handler, calls):
+    # ``handler(args)`` -> (returncode, stdout, stderr); records every call.
+    def fake_run(*args, **kwargs):
+        calls.append(args)
+        returncode, stdout, stderr = handler(args)
+        return _FakeProcess(returncode, stdout, stderr)
+
+    return fake_run
+
+
+def test_stale_pause_error_migrates_and_retries_once(sandbox, monkeypatch):
+    _root, _scheduled = sandbox
+    calls: list[tuple] = []
+    state = {"pause_broken": True}
+
+    def handler(args):
+        if args[:2] == ("system", "migrate"):
+            state["pause_broken"] = False
+            return 0, b"", b""
+        if state["pause_broken"]:
+            return 1, b"", _PAUSE_ERROR
+        return 0, b"pulled", b""
+
+    monkeypatch.setattr(
+        podman_util, "_podman_run", _fake_run_factory(handler, calls)
+    )
+
+    result = podman_util._podman_quick_run("pull", "docker.io/oven/bun:1-slim")
+
+    assert result == "pulled"
+    assert calls == [
+        ("pull", "docker.io/oven/bun:1-slim"),
+        ("system", "migrate"),
+        ("pull", "docker.io/oven/bun:1-slim"),
+    ]
+
+
+def test_stale_pause_error_raises_without_loop_when_migrate_fails(
+    sandbox, monkeypatch
+):
+    _root, _scheduled = sandbox
+    calls: list[tuple] = []
+
+    def handler(args):
+        # Everything fails with the pause error, including migrate itself.
+        return 1, b"", _PAUSE_ERROR
+
+    monkeypatch.setattr(
+        podman_util, "_podman_run", _fake_run_factory(handler, calls)
+    )
+
+    with pytest.raises(RuntimeError, match="pause process"):
+        podman_util._podman_quick_run("pull", "docker.io/oven/bun:1-slim")
+
+    # No retry of the original command, and migrate ran exactly once
+    # (its own pause failure did not recursively trigger another heal).
+    assert calls == [
+        ("pull", "docker.io/oven/bun:1-slim"),
+        ("system", "migrate"),
+    ]
+
+
+def test_stale_pause_error_no_second_heal_when_migrate_does_not_fix(
+    sandbox, monkeypatch
+):
+    _root, _scheduled = sandbox
+    calls: list[tuple] = []
+
+    def handler(args):
+        if args[:2] == ("system", "migrate"):
+            # Migrate "succeeds" but the error persists (hypothetical).
+            return 0, b"", b""
+        return 1, b"", _PAUSE_ERROR
+
+    monkeypatch.setattr(
+        podman_util, "_podman_run", _fake_run_factory(handler, calls)
+    )
+
+    with pytest.raises(RuntimeError, match="pause process"):
+        podman_util._podman_quick_run("pull", "docker.io/oven/bun:1-slim")
+
+    # Exactly one migrate and one retry — never a second heal cycle.
+    assert calls == [
+        ("pull", "docker.io/oven/bun:1-slim"),
+        ("system", "migrate"),
+        ("pull", "docker.io/oven/bun:1-slim"),
+    ]
+
+
+def test_non_pause_error_never_migrates(sandbox, monkeypatch):
+    _root, _scheduled = sandbox
+    calls: list[tuple] = []
+
+    def handler(args):
+        return 1, b"", b"Error: short-name mode is not supported"
+
+    monkeypatch.setattr(
+        podman_util, "_podman_run", _fake_run_factory(handler, calls)
+    )
+
+    with pytest.raises(RuntimeError, match="short-name"):
+        podman_util._podman_quick_run("pull", "bun")
+
+    assert calls == [("pull", "bun")]
+
+
+def test_system_migrate_failure_never_triggers_heal(sandbox, monkeypatch):
+    _root, _scheduled = sandbox
+    calls: list[tuple] = []
+
+    def handler(args):
+        return 1, b"", _PAUSE_ERROR
+
+    monkeypatch.setattr(
+        podman_util, "_podman_run", _fake_run_factory(handler, calls)
+    )
+
+    with pytest.raises(RuntimeError, match="pause process"):
+        podman_util._podman_quick_run("system", "migrate")
+
+    assert calls == [("system", "migrate")]
+
+
+def test_concurrent_pause_failures_coalesce_to_one_migrate(
+    sandbox, monkeypatch
+):
+    _root, _scheduled = sandbox
+    calls: list[tuple] = []
+    calls_lock = threading.Lock()
+    migrate_started = threading.Event()
+    release_migrate = threading.Event()
+    state = {"pause_broken": True}
+
+    def handler(args):
+        if args[:2] == ("system", "migrate"):
+            migrate_started.set()
+            released = release_migrate.wait(timeout=10)
+            state["pause_broken"] = False
+            return (0, b"", b"") if released else (1, b"", b"migrate stuck")
+        if state["pause_broken"]:
+            return 1, b"", _PAUSE_ERROR
+        return 0, b"ok", b""
+
+    def fake_run(*args, **kwargs):
+        with calls_lock:
+            calls.append(args)
+        returncode, stdout, stderr = handler(args)
+        return _FakeProcess(returncode, stdout, stderr)
+
+    monkeypatch.setattr(podman_util, "_podman_run", fake_run)
+
+    results: dict[tuple, object] = {}
+
+    def worker(label):
+        try:
+            results[label] = podman_util._podman_quick_run("pull", label)
+        except Exception as exc:  # noqa: BLE001 - recorded for assertion
+            results[label] = exc
+
+    threads = [
+        threading.Thread(target=worker, args=(f"img:{i}",), daemon=True)
+        for i in range(3)
+    ]
+    for thread in threads:
+        thread.start()
+    try:
+        assert migrate_started.wait(timeout=5)
+        # Give the other workers time to fail and queue on the heal lock.
+        time.sleep(0.5)
+    finally:
+        release_migrate.set()
+    for thread in threads:
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+
+    assert results == {f"img:{i}": "ok" for i in range(3)}
+    assert calls.count(("system", "migrate")) == 1
+
+
+# -- Storage configuration mismatch heal -------------------------------------
+
+_MISMATCH_ERROR = (
+    b'Error: database static dir "" does not match our static dir '
+    b'"/home/daniel/.kaithem-podman-storage/libpod": '
+    b"database configuration mismatch"
+)
+
+
+def _use_wipe_spy(monkeypatch, calls):
+    # ``_wipe_storage`` is the heal; record it in the same call log.
+    monkeypatch.setattr(
+        podman_util, "_wipe_storage", lambda: calls.append(("wipe",))
+    )
+
+
+def test_storage_mismatch_wipes_and_retries_once(sandbox, monkeypatch):
+    _root, _scheduled = sandbox
+    calls: list[tuple] = []
+    _use_wipe_spy(monkeypatch, calls)
+    state = {"mismatched": True}
+
+    def handler(args):
+        if state["mismatched"]:
+            return 1, b"", _MISMATCH_ERROR
+        return 0, b"pulled", b""
+
+    def fake_wipe():
+        calls.append(("wipe",))
+        state["mismatched"] = False
+
+    monkeypatch.setattr(podman_util, "_wipe_storage", fake_wipe)
+    monkeypatch.setattr(
+        podman_util, "_podman_run", _fake_run_factory(handler, calls)
+    )
+
+    result = podman_util._podman_quick_run("pull", "docker.io/oven/bun:1-slim")
+
+    assert result == "pulled"
+    # Wipe (not migrate — migrate would hit the same mismatch), then retry.
+    assert calls == [
+        ("pull", "docker.io/oven/bun:1-slim"),
+        ("wipe",),
+        ("pull", "docker.io/oven/bun:1-slim"),
+    ]
+
+
+def test_storage_mismatch_raises_without_retry_when_wipe_fails(
+    sandbox, monkeypatch
+):
+    _root, _scheduled = sandbox
+    calls: list[tuple] = []
+
+    def failing_wipe():
+        calls.append(("wipe",))
+        raise RuntimeError("could not wipe storage")
+
+    monkeypatch.setattr(podman_util, "_wipe_storage", failing_wipe)
+
+    def handler(args):
+        return 1, b"", _MISMATCH_ERROR
+
+    monkeypatch.setattr(
+        podman_util, "_podman_run", _fake_run_factory(handler, calls)
+    )
+
+    with pytest.raises(RuntimeError, match="configuration mismatch"):
+        podman_util._podman_quick_run("pull", "docker.io/oven/bun:1-slim")
+
+    # Original error surfaces; no retry after a failed wipe.
+    assert calls == [("pull", "docker.io/oven/bun:1-slim"), ("wipe",)]
+
+
+def test_storage_mismatch_no_second_wipe_when_retry_still_mismatches(
+    sandbox, monkeypatch
+):
+    _root, _scheduled = sandbox
+    calls: list[tuple] = []
+    _use_wipe_spy(monkeypatch, calls)
+
+    def handler(args):
+        return 1, b"", _MISMATCH_ERROR
+
+    monkeypatch.setattr(
+        podman_util, "_podman_run", _fake_run_factory(handler, calls)
+    )
+
+    with pytest.raises(RuntimeError, match="configuration mismatch"):
+        podman_util._podman_quick_run("pull", "docker.io/oven/bun:1-slim")
+
+    # Exactly one wipe and one retry — never a second heal cycle.
+    assert calls == [
+        ("pull", "docker.io/oven/bun:1-slim"),
+        ("wipe",),
+        ("pull", "docker.io/oven/bun:1-slim"),
+    ]
+
+
+def test_concurrent_mismatches_coalesce_to_one_wipe(sandbox, monkeypatch):
+    _root, _scheduled = sandbox
+    calls: list[tuple] = []
+    calls_lock = threading.Lock()
+    wipe_started = threading.Event()
+    release_wipe = threading.Event()
+    state = {"mismatched": True}
+
+    def handler(args):
+        if state["mismatched"]:
+            return 1, b"", _MISMATCH_ERROR
+        return 0, b"ok", b""
+
+    def fake_wipe():
+        with calls_lock:
+            calls.append(("wipe",))
+        wipe_started.set()
+        released = release_wipe.wait(timeout=10)
+        state["mismatched"] = False
+        if not released:
+            raise RuntimeError("wipe stuck")
+
+    monkeypatch.setattr(podman_util, "_wipe_storage", fake_wipe)
+
+    def fake_run(*args, **kwargs):
+        with calls_lock:
+            calls.append(args)
+        returncode, stdout, stderr = handler(args)
+        return _FakeProcess(returncode, stdout, stderr)
+
+    monkeypatch.setattr(podman_util, "_podman_run", fake_run)
+
+    results: dict[str, object] = {}
+
+    def worker(label):
+        try:
+            results[label] = podman_util._podman_quick_run("pull", label)
+        except Exception as exc:  # noqa: BLE001 - recorded for assertion
+            results[label] = exc
+
+    threads = [
+        threading.Thread(target=worker, args=(f"img:{i}",), daemon=True)
+        for i in range(3)
+    ]
+    for thread in threads:
+        thread.start()
+    try:
+        assert wipe_started.wait(timeout=5)
+        # Give the other workers time to fail and queue on the heal lock.
+        time.sleep(0.5)
+    finally:
+        release_wipe.set()
+    for thread in threads:
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+
+    assert results == {f"img:{i}": "ok" for i in range(3)}
+    assert calls.count(("wipe",)) == 1
+
+
 # -- Gate -------------------------------------------------------------------
 
 
