@@ -67,6 +67,19 @@ class Collected:
     functions: dict[str, FunctionInfo] = field(default_factory=dict)
     locks: dict[str, LockId] = field(default_factory=dict)
     lock_sites: dict[str, Site] = field(default_factory=dict)
+    # ``threading.local()`` / ``threading.Event()`` variables, keyed
+    # with the same scoping as locks.  Their attributes / set state
+    # are the thread-local reentry guards the walker models as facts.
+    tls_vars: dict[str, Site] = field(default_factory=dict)
+    event_vars: dict[str, Site] = field(default_factory=dict)
+    # Import records ``(from_path, module, local_name, orig_name)``
+    # and resolved aliases ``(from_path, local_name) -> scoped key``
+    # for lock/TLS/Event variables imported from another scanned
+    # module (third-party / cross-module mediation).
+    import_records: list[tuple[Path, str, str, str]] = field(
+        default_factory=list
+    )
+    var_aliases: dict[tuple[Path, str], str] = field(default_factory=dict)
     # Thread pools: variable -> target function names (simple names)
     thread_targets: dict[str, set[str]] = field(default_factory=dict)
     entry_decorators: set[str] = field(default_factory=set)
@@ -159,6 +172,80 @@ def resolve_lock(
     return locks.get(key)
 
 
+def resolve_var(
+    registry: dict[str, Site], key: str | None, info: FunctionInfo | None
+) -> str | None:
+    """Resolve a TLS/Event receiver key to its registered scoped key."""
+    if key is None:
+        return None
+    if info is not None:
+        studly = key.startswith("self.") or (
+            "." not in key and "[]" not in key
+        )
+        if studly:
+            qname_parts = info.qname.split(":", 1)[-1].rsplit(".", 1)[0]
+            candidates = []
+            if key.startswith("self."):
+                candidates.append(f"{info.path}:{qname_parts}::{key}")
+            candidates.append(f"{info.path}::{key}")
+            for scoped in candidates:
+                if scoped in registry:
+                    return scoped
+    return key if key in registry else None
+
+
+def resolve_import_aliases(collected: Collected) -> None:
+    """Populate ``var_aliases`` from import records.
+
+    ``from app import y_lock`` in file F resolves to the scoped key
+    registered for ``y_lock`` in the scanned file whose module name
+    (basename without suffix, or dotted tail) matches ``app``.
+    Ambiguous basenames (several scanned files with the same stem)
+    resolve to the first sorted candidate — name-based analysis
+    cannot do better without full import resolution.
+    """
+    # Scoped keys are ``<path>::<name>`` (module globals) — index by
+    # file stem and by bare name for TLS/Event/lock registries.
+    by_stem_and_name: dict[tuple[str, str], str] = {}
+    stem_paths: dict[str, list[Path]] = {}
+    all_keys = (
+        list(collected.locks)
+        + list(collected.tls_vars)
+        + list(collected.event_vars)
+    )
+    for key in all_keys:
+        if "::" not in key:
+            continue
+        head, _, tail = key.rpartition("::")
+        # head is ``<path>`` or ``<path>:<Class>``
+        file_part = head.rsplit(":", 1)[0] if ":" in head else head
+        stem = Path(file_part).stem
+        stem_paths.setdefault(stem, []).append(Path(file_part))
+        by_stem_and_name.setdefault((stem, tail), key)
+    for path, module, local, orig in collected.import_records:
+        if not module:
+            continue
+        stem = module.rsplit(".", 1)[-1]
+        # Direct global: ``<stemfile>::<orig>``
+        candidates = [
+            p for p in stem_paths.get(stem, [])
+        ]
+        resolved: str | None = None
+        for candidate in sorted(candidates, key=str):
+            key = by_stem_and_name.get((stem, orig))
+            # Verify the key actually belongs to the candidate file.
+            if key is not None and key.startswith(f"{candidate}::"):
+                resolved = key
+                break
+            if key is not None and f"{candidate}:" in key:
+                resolved = key
+                break
+        if resolved is None:
+            resolved = by_stem_and_name.get((stem, orig))
+        if resolved is not None:
+            collected.var_aliases[(path, local)] = resolved
+
+
 def _annotation_lock_kind(node: ast.AST, config: Config) -> LockPattern | None:
     dotted = dotted_name(node)
     if not dotted:
@@ -197,12 +284,27 @@ class _IndexVisitor(ast.NodeVisitor):
         self, call: ast.Call, targets: list[ast.AST]
     ) -> None:
         callee = dotted_name(call.func)
+        site = _site(self.path, call)
+        tail = callee.rsplit(".", 1)[-1]
+        # threading.local() registries and threading.Event() done
+        # flags: guard facts for the walker (name-based, like locks).
+        if tail in {"local", "Event"}:
+            registry = (
+                self.collected.tls_vars
+                if tail == "local"
+                else self.collected.event_vars
+            )
+            for target in targets:
+                for name_node in _target_names(target):
+                    key = self._owning_key(_receiver_key(name_node))
+                    if key is not None:
+                        registry.setdefault(key, site)
+            return
         pattern = self.config.match_lock(
             callee, _literal_keywords(call), len(call.args)
         )
         if pattern is None:
             return
-        site = _site(self.path, call)
         for target in targets:
             for name_node in _target_names(target):
                 key = self._owning_key(_receiver_key(name_node))
@@ -287,6 +389,18 @@ class _IndexVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     @override
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        module = node.module or ""
+        for alias in node.names:
+            if alias.name == "*":
+                continue
+            local = alias.asname or alias.name
+            self.collected.import_records.append(
+                (self.path, module, local, alias.name)
+            )
+        self.generic_visit(node)
+
+    @override
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         self._register_annotation([node.target], node.annotation)
         if isinstance(node.value, ast.Call):
@@ -350,7 +464,9 @@ def index_tree(
     return collected
 
 
-def collect_files(roots: list[Path]) -> list[Path]:
+def collect_files(
+    roots: list[Path], config: Config | None = None
+) -> list[Path]:
     files: list[Path] = []
     for root in roots:
         if root.is_dir():
@@ -362,6 +478,10 @@ def collect_files(roots: list[Path]) -> list[Path]:
                     ".venv",
                     "node_modules",
                 }:
+                    continue
+                # Exclude globs apply to directory walks only;
+                # explicitly-passed files are always analysed.
+                if config is not None and config.is_excluded(candidate):
                     continue
                 files.append(candidate)
         elif root.suffix == ".py":

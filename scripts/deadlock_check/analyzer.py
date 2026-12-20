@@ -55,6 +55,14 @@ def _union(sets: set[frozenset[str]]) -> frozenset[str]:
 
 _SEVERITY_ERROR = "error"
 _SEVERITY_WARNING = "warning"
+_SEVERITY_INFO = "info"
+
+# Output ordering: errors first, then warnings, then info.
+_SEVERITY_RANK = {
+    _SEVERITY_ERROR: 0,
+    _SEVERITY_WARNING: 1,
+    _SEVERITY_INFO: 2,
+}
 
 _PRAGMA_RE = re.compile(re.escape(PRAGMA))
 
@@ -108,13 +116,23 @@ class Analyzer:
         self._findings = []
 
         self._check_leaks(collected, functions)
-        entry_sets, order_edges, thread_edges, direct_sync_calls = (
-            self._run_state_graph(collected)
+        self._fill_transitive_ensures(collected)
+        self._fill_lock_hold_classes(collected)
+        (
+            entry_sets,
+            order_edges,
+            thread_edges,
+            direct_sync_calls,
+            live_entry_qnames,
+        ) = self._run_state_graph(collected)
+        self._check_lock_order(
+            collected, order_edges, live_entry_qnames
         )
-        self._check_lock_order(collected, order_edges)
         self._check_async_sync_calls(collected, direct_sync_calls)
-        self._check_blocking(collected, entry_sets, thread_edges)
-        self._check_async_lock_reentry(collected, entry_sets, order_edges)
+        self._check_blocking(collected, entry_lock_sets(entry_sets), thread_edges)
+        self._check_async_lock_reentry(
+            collected, entry_lock_sets(entry_sets), order_edges
+        )
 
         findings = [
             finding
@@ -124,7 +142,13 @@ class Analyzer:
             )
         ]
         findings.sort(
-            key=lambda f: (str(f.site.path), f.site.line, f.site.col, f.code)
+            key=lambda f: (
+                _SEVERITY_RANK.get(f.severity, 3),
+                str(f.site.path),
+                f.site.line,
+                f.site.col,
+                f.code,
+            )
         )
         # De-duplicate identical findings (same code/site/message).
         seen: set[tuple[str, str, int, int, str]] = set()
@@ -143,6 +167,34 @@ class Analyzer:
         return unique
 
     # -- leak check ----------------------------------------------------------
+
+    def _fill_transitive_ensures(self, collected: Collected) -> None:
+        """Propagate Event ensures through unconditional calls.
+
+        A function's ``ensures_facts`` grows with the ensures of
+        callees it calls unconditionally (not nested under a guard
+        and not guarded-absent), until fixpoint.  This lets
+        ``_podman_env -> _wait_ready`` style chains carry the
+        ``_setup_done::set`` fact to arbitrary callers.
+        """
+        functions = list(collected.functions.values())
+        for _ in range(len(functions) + 1):
+            changed = False
+            for info in functions:
+                gained: set[str] = set(info.ensures_facts)
+                for event in info.events:
+                    if event.kind != "call":
+                        continue
+                    if event.requires_absent:
+                        continue
+                    for callee in self._direct_resolve(event.callee_names):
+                        gained.update(callee.ensures_facts)
+                merged = frozenset(gained)
+                if merged != info.ensures_facts:
+                    info.ensures_facts = merged
+                    changed = True
+            if not changed:
+                break
 
     def _check_leaks(
         self, collected: Collected, functions: dict[str, FunctionInfo]
@@ -179,16 +231,30 @@ class Analyzer:
     def _run_state_graph(
         self, collected: Collected
     ) -> tuple[
-        dict[str, set[frozenset[str]]],
+        dict[str, set[tuple[frozenset[str], frozenset[str]]]],
         dict[tuple[str, str], LockOrderWitness],
         list[tuple[str, str]],
         list[tuple[FunctionInfo, FunctionInfo, Event]],
+        set[str],
     ]:
+        """Worklist over ``(locks, facts)`` entry states.
+
+        Every function is seeded with an empty-lockset summary state
+        (used for direct summaries) plus, for live-root functions,
+        a thread-root state.  Lock-order edges and reacquires are
+        only *reported* from live-root states: a seed is infeasible
+        as a program entry whenever the function is only ever called
+        under guards (e.g. a heal that runs only after setup), and
+        reporting from it manufactures order cycles that no real
+        execution can produce.  Guard facts (see walker) prune
+        propagation along infeasible paths.
+        """
         functions = collected.functions
         locks = collected.locks
         config = self.config
 
-        entry_sets: dict[str, set[frozenset[str]]] = {
+        roots = self._live_roots(collected)
+        entry_sets: dict[str, set[tuple[frozenset[str], frozenset[str]]]] = {
             qname: set() for qname in functions
         }
         widened: set[str] = set()
@@ -197,87 +263,159 @@ class Analyzer:
         thread_edges: list[tuple[str, str]] = []
         direct_sync_calls: list[tuple[FunctionInfo, FunctionInfo, Event]] = []
 
-        def seed(info: FunctionInfo, lockset: frozenset[str]) -> bool:
+        StateT = tuple[frozenset[str], frozenset[str]]
+
+        def seed(info: FunctionInfo, state: StateT) -> bool:
             current = entry_sets[info.qname]
-            if lockset in current:
+            if state in current:
                 return False
-            # A non-empty lockset already covered by the union of
-            # known entry locksets adds no new may-information.
-            # The empty lockset is always kept: walking with no locks
-            # held is what summaries (locks acquired from scratch)
-            # are computed from.
-            if current and lockset and lockset <= _union(current):
+            # Entry guards: a caller that knows a guard fact held
+            # never enters the guarded prefix; do not fabricate a
+            # state for it.
+            if state[1] & info.entry_guards:
                 return False
+            # A state covered lockset-wise by the union of known
+            # states with subset facts adds no new may-information.
+            if current and state[0]:
+                for existing_locks, existing_facts in current:
+                    if state[0] <= existing_locks and (
+                        existing_facts <= state[1]
+                    ):
+                        return False
             if len(current) >= config.max_states_per_function:
-                merged = _union(current) | lockset
+                merged_locks = _union(
+                    {locks_ for locks_, _ in current}
+                ) | state[0]
+                merged_facts = frozenset().union(
+                    *(facts for _, facts in current), state[1]
+                )
+                merged = (merged_locks, merged_facts)
                 if current == {merged}:
                     return False
                 widened.add(info.qname)
                 entry_sets[info.qname] = {merged}
                 return True
-            current.add(lockset)
+            current.add(state)
             return True
 
-        # Queue of (function, entry lockset, chain-from-seed)
-        queue: deque[tuple[FunctionInfo, frozenset[str], tuple[str, ...]]] = (
-            deque()
-        )
-        for info in functions.values():
-            base = frozenset(lock.key for lock in info.entry_locks)
-            if seed(info, base):
-                queue.append((info, base, (info.qname,)))
+        # Queue of (function, entry state, chain-from-seed, live)
+        queue: deque[
+            tuple[FunctionInfo, StateT, tuple[str, ...], bool]
+        ] = deque()
+        # (qname, state) pairs already queued live: liveness is not
+        # part of state identity, so a state first seeded as a
+        # summary must still be queued when a live caller reaches
+        # it (otherwise live propagation dies at the first callee).
+        live_queued: set[tuple[str, StateT]] = set()
 
-        processed: set[tuple[str, frozenset[str]]] = set()
+        def seed_live(
+            info: FunctionInfo, state: StateT, chain: tuple[str, ...]
+        ) -> None:
+            if (info.qname, state) in live_queued:
+                return
+            key = (info.qname, state)
+            if seed(info, state):
+                live_queued.add(key)
+                queue.append((info, state, chain, True))
+            elif state in entry_sets[info.qname] and not (
+                state[1] & info.entry_guards
+            ):
+                live_queued.add(key)
+                queue.append((info, state, chain, True))
+
+        empty_state: StateT = (frozenset(), frozenset())
+        # Live roots first: their empty state must be walked live
+        # even though the identical summary state is also seeded.
+        for info in functions.values():
+            if info.qname in roots:
+                seed_live(info, empty_state, (info.qname,))
+        processed_live_roots: set[str] = {
+            item[0].qname for item in queue
+        }
+        for info in functions.values():
+            base_locks = frozenset(lock.key for lock in info.entry_locks)
+            base_state: StateT = (base_locks, frozenset())
+            if seed(info, base_state):
+                queue.append((info, base_state, (info.qname,), False))
+            elif info.qname in processed_live_roots:
+                # Summary state coincides with the live root state
+                # already queued; also walk it as a summary so
+                # summaries stay complete.
+                queue.append((info, base_state, (info.qname,), False))
+
+        processed: set[tuple[str, StateT, bool]] = set()
+        live_entry_qnames: set[str] = set()
 
         while queue:
-            info, entry_lockset, chain = queue.popleft()
-            state_key = (info.qname, entry_lockset)
+            info, entry_state, chain, live = queue.popleft()
+            state_key = (info.qname, entry_state, live)
             if state_key in processed:
                 continue
-            if entry_lockset not in entry_sets[info.qname] and (
-                any(
-                    not entry_lockset <= existing
-                    for existing in entry_sets[info.qname]
-                )
-            ):
-                # Superseded by a wider union (or not yet seeded):
-                # reprocess once with each live entry set.
-                if info.qname in widened:
-                    for candidate in entry_sets[info.qname]:
-                        if (info.qname, candidate) not in processed:
-                            queue.append((info, candidate, chain))
-                    continue
             processed.add(state_key)
+            if live:
+                live_entry_qnames.add(info.qname)
             self._walk_function_state(
                 info=info,
-                entry_lockset=entry_lockset,
+                entry_state=entry_state,
                 chain=chain,
+                live=live,
                 collected=collected,
                 locks=locks,
                 seed=seed,
+                seed_live=seed_live,
                 queue=queue,
                 order_edges=order_edges,
                 thread_edges=thread_edges,
                 direct_sync_calls=direct_sync_calls,
             )
 
-        return entry_sets, order_edges, thread_edges, direct_sync_calls
+        return (
+            entry_sets,
+            order_edges,
+            thread_edges,
+            direct_sync_calls,
+            live_entry_qnames,
+        )
+
+    def _live_roots(self, collected: Collected) -> set[str]:
+        """Functions that can be thread roots: never called, entry
+        decorated, or thread targets."""
+        called: set[str] = set()
+        thread_targets: set[str] = set()
+        for info in collected.functions.values():
+            for event in info.events:
+                if event.kind == "call":
+                    for callee in self._direct_resolve(event.callee_names):
+                        called.add(callee.qname)
+                elif event.kind == "thread_start":
+                    for callee in self._direct_resolve(event.callee_names):
+                        thread_targets.add(callee.qname)
+        return {
+            info.qname
+            for info in collected.functions.values()
+            if info.qname not in called
+            or info.entry_locks
+            or info.qname in thread_targets
+        }
 
     def _walk_function_state(
         self,
         *,
         info: FunctionInfo,
-        entry_lockset: frozenset[str],
+        entry_state: tuple[frozenset[str], frozenset[str]],
         chain: tuple[str, ...],
+        live: bool,
         collected: Collected,
         locks: dict[str, LockId],
         seed,
+        seed_live,
         queue,
         order_edges: dict[tuple[str, str], LockOrderWitness],
         thread_edges: list[tuple[str, str]],
         direct_sync_calls: list[tuple[FunctionInfo, FunctionInfo, Event]],
     ) -> None:
-        held: set[str] = set(entry_lockset)
+        held: set[str] = set(entry_state[0])
+        facts: set[str] = set(entry_state[1])
         # Locks acquired inside this function (as opposed to inherited
         # from a caller).  Local-hazard checks (await/blocking under
         # lock) only report locally-held locks: inherited locksets
@@ -287,7 +425,12 @@ class Analyzer:
         # function cases (helper/mutual-recursion deadlocks).
         local_held: set[str] = set()
         for event in info.events:
-            if event.kind == "acquire" and event.lock is not None:
+            if event.kind == "fact" and event.fact:
+                if event.fact_value:
+                    facts.add(event.fact)
+                else:
+                    facts.discard(event.fact)
+            elif event.kind == "acquire" and event.lock is not None:
                 held_key = event.lock.key
                 acquired_known = locks.get(held_key, event.lock)
                 # Semaphore permits have no owner and no lock order:
@@ -305,12 +448,15 @@ class Analyzer:
                         if held_known.kind == model.KIND_SEMAPHORE:
                             continue
                         edge = (held_lock, held_key)
-                        if edge not in order_edges:
+                        existing_witness = order_edges.get(edge)
+                        if existing_witness is None or (
+                            live and not existing_witness.live
+                        ):
                             order_edges[edge] = LockOrderWitness(
-                                site=event.site, chain=chain
+                                site=event.site, chain=chain, live=live
                             )
                 # Re-acquire of a non-reentrant lock already held.
-                if held_key in held and not is_semaphore:
+                if live and held_key in held and not is_semaphore:
                     known = acquired_known
                     if not known.reentrant:
                         self._emit_reacquire(info, event, known, chain)
@@ -344,22 +490,49 @@ class Analyzer:
                         chain=chain,
                     )
             elif event.kind == "call":
+                # Guarded dispatch: when a fact that must be absent
+                # is known held here, this call cannot execute on
+                # this path (heal setup-thread bypass etc.).
+                if event.requires_absent & facts:
+                    continue
                 callees = self._resolve(event.callee_names)
                 for callee in callees:
                     if info.is_async and not callee.is_async:
                         direct_sync_calls.append((info, callee, event))
-                    if seed(callee, frozenset(held)):
+                    # Entry guards of the callee also consult the
+                    # call-site live-facts snapshot (walker-side
+                    # conditions that the in-function walk does not
+                    # re-derive here, e.g. ``if ev.is_set():`` bodies).
+                    skip_facts = facts | set(event.live_facts)
+                    if _entry_guards_blocked(callee, skip_facts):
+                        continue
+                    if (
+                        event.requires_absent & callee.entry_guards
+                    ) and callee.entry_guards <= set(event.requires_absent) | facts:
+                        continue
+                    callee_state = (
+                        frozenset(held),
+                        frozenset(facts),
+                    )
+                    new_chain = (*chain, callee.qname)
+                    if live:
+                        seed_live(callee, callee_state, new_chain)
+                    elif seed(callee, callee_state):
                         queue.append(
-                            (callee, frozenset(held), (*chain, callee.qname))
+                            (callee, callee_state, new_chain, False)
                         )
+                    # Ensures: facts the callee guarantees afterwards
+                    # (direct + transitive Event sets) hold for the
+                    # remainder of this walk.
+                    facts.update(callee.ensures_facts)
             elif event.kind == "thread_start":
                 callees = self._resolve(event.callee_names)
                 for callee in callees:
                     thread_edges.append((info.qname, callee.qname))
-                    if seed(callee, frozenset()):
-                        queue.append(
-                            (callee, frozenset(), (info.qname, callee.qname))
-                        )
+                    empty_state = (frozenset(), frozenset())
+                    seed_live(
+                        callee, empty_state, (info.qname, callee.qname)
+                    )
             elif event.kind in {"bridge", "join", "wait"}:
                 if local_held:
                     self._emit_blocking(event, info, local_held, chain)
@@ -462,9 +635,11 @@ class Analyzer:
         self,
         collected: Collected,
         order_edges: dict[tuple[str, str], LockOrderWitness],
+        live_entry_qnames: set[str] | None = None,
     ) -> None:
         if not order_edges:
             return
+        live_entry_qnames = live_entry_qnames or set()
         nodes = sorted(
             {edge[0] for edge in order_edges}
             | {edge[1] for edge in order_edges}
@@ -501,6 +676,32 @@ class Analyzer:
                 if src in members and dst in members
             )
             if not is_cycle:
+                continue
+            # Phantom-cycle suppression: a cycle whose edges were
+            # only witnessed from infeasible summary seeds (a
+            # function that is live-reachable, but whose runtime
+            # guards prune the summary path — e.g. podman heal,
+            # which only runs after setup-done) is not reported.
+            # A cycle with a live witness is reported; a cycle with
+            # no live member at all (mutually recursive dead code)
+            # is still reported with the reachability caveat below.
+            cycle_witnesses = [
+                witness
+                for (src, dst), witness in order_edges.items()
+                if src in members and dst in members
+            ]
+            cycle_all_live = all(
+                witness.live for witness in cycle_witnesses
+            )
+            cycle_live_member = any(
+                witness.chain and witness.chain[-1] in live_entry_qnames
+                for witness in cycle_witnesses
+            )
+            if cycle_live_member and not cycle_all_live:
+                # Some member is live-entered, yet part of the cycle
+                # was witnessed only from summary seeds: those edges
+                # come from infeasible entries (runtime guards prune
+                # them live), so the cycle cannot occur as drawn.
                 continue
             start = component[0]
             cycle = graphs.find_cycle_path(nodes, edge_list, start)
@@ -588,20 +789,188 @@ class Analyzer:
             ]
             if not sync_locks:
                 continue
+            # Ambiguous bare-name resolution: only trust the worst
+            # class when every candidate reaching this lock agrees.
+            # Mixed candidates (``await _run(job)`` vs every ``_run``
+            # in the tree) downgrade to info.
+            all_candidates = self._resolve(event.callee_names)
+            worst = "fast"
+            for lock_key in sync_locks:
+                lock_class = callee.lock_hold_class.get(lock_key, "fast")
+                if lock_class == "unsafe":
+                    worst = "unsafe"
+                    break
+                if lock_class == "slow":
+                    worst = "slow"
+            if len(all_candidates) > 1 and worst != "fast":
+                worst = "fast"
+            if worst == "unsafe":
+                code = "ASYNC_CALLS_UNSAFE_SYNC_LOCK"
+                severity = _SEVERITY_ERROR
+                detail = (
+                    "The callee can await, bridge, or block on an async "
+                    "operation while holding a synchronous lock: on the "
+                    "event-loop thread this can deadlock the loop. "
+                    "Hold the lock only around fast state mutation, or "
+                    "move the work to asyncio.to_thread()."
+                )
+            elif worst == "slow":
+                code = "ASYNC_CALLS_SLOW_SYNC_LOCK"
+                severity = _SEVERITY_WARNING
+                detail = (
+                    "The callee does slow/blocking work (subprocess, "
+                    "network, sleep, import, IO, or a nested lock) while "
+                    "holding a synchronous lock: every other task stalls "
+                    "for its duration. Consider asyncio.to_thread() or "
+                    "loop.run_in_executor(), or narrow the critical "
+                    "section."
+                )
+            else:
+                code = "ASYNC_CALLS_SYNC_LOCK"
+                severity = _SEVERITY_INFO
+                detail = (
+                    "A blocking acquire on the event-loop thread stalls "
+                    "every other task while contended (hold time here "
+                    "looks fast). Consider asyncio.to_thread() or "
+                    "loop.run_in_executor() if contention is possible."
+                )
             self._emit(
-                "ASYNC_CALLS_SYNC_LOCK",
-                _SEVERITY_WARNING,
+                code,
+                severity,
                 f"async {caller.name}() calls sync {callee.name}() "
                 f"which acquires synchronous lock(s): "
                 f"{', '.join(sync_locks)}",
                 event.site,
-                detail=(
-                    "A blocking acquire on the event-loop thread stalls "
-                    "every other task. Consider asyncio.to_thread() or "
-                    "loop.run_in_executor() if contention is possible."
-                ),
+                detail=detail,
                 chain=(caller.qname, callee.qname),
             )
+
+    def _fill_lock_hold_classes(self, collected: Collected) -> None:
+        """Classify, per lock, what runs under it (transitive fixpoint).
+
+        Walks each function's events from an empty held set.  While
+        a lock is locally held: an ``await``/bridge/join/wait or a
+        call to an async function marks the held locks ``unsafe``;
+        a ``slowop`` event, a nested acquire of another lock, or a
+        call to a callee classified ``slow``/``unsafe`` under its
+        own locks marks them ``slow`` (unsafe callees that merely
+        acquire-and-release without awaiting stay ``slow`` here —
+        ``unsafe`` requires the async hazard under *this* lock).
+        Classes only ever upgrade (fast → slow → unsafe).
+        """
+        rank = {"fast": 0, "slow": 1, "unsafe": 2}
+        functions = list(collected.functions.values())
+        for info in functions:
+            info.lock_hold_class = {}
+            info.has_slow_op = any(
+                event.kind == "slowop" for event in info.events
+            )
+            info.has_async_hazard = any(
+                event.kind in {"await", "bridge"}
+                for event in info.events
+            )
+        for _ in range(len(functions) + 1):
+            changed = False
+            for info in functions:
+                held: set[str] = set()
+                for event in info.events:
+                    if event.kind == "acquire" and event.lock is not None:
+                        key = event.lock.key
+                        if held:
+                            # Nested acquire under a held lock: slow
+                            # for everything currently held.
+                            for held_key in held:
+                                if self._upgrade_hold_class(
+                                    info, held_key, "slow", rank
+                                ):
+                                    changed = True
+                        held.add(key)
+                        info.lock_hold_class.setdefault(key, "fast")
+                    elif event.kind == "release" and event.lock is not None:
+                        held.discard(event.lock.key)
+                    elif event.kind in {"await", "bridge", "join", "wait"}:
+                        if held:
+                            for held_key in held:
+                                if self._upgrade_hold_class(
+                                    info, held_key, "unsafe", rank
+                                ):
+                                    changed = True
+                    elif event.kind == "slowop":
+                        if held:
+                            for held_key in held:
+                                if self._upgrade_hold_class(
+                                    info, held_key, "slow", rank
+                                ):
+                                    changed = True
+                    elif event.kind == "call":
+                        callees = self._direct_resolve(event.callee_names)
+                        for callee in callees:
+                            if held and callee.is_async:
+                                # Only trust async-ness of a uniquely
+                                # resolved callee: bare-name fan-out
+                                # (``await _run(job)`` matching every
+                                # ``_run`` in the tree) must not upgrade.
+                                if len(callees) == 1:
+                                    for held_key in held:
+                                        if self._upgrade_hold_class(
+                                            info, held_key, "unsafe", rank
+                                        ):
+                                            changed = True
+                            if held and len(callees) == 1:
+                                # Transitive upgrades via calls require
+                                # unique resolution; body-level hazard
+                                # markers propagate from the callee.
+                                if callee.has_async_hazard:
+                                    for held_key in held:
+                                        if self._upgrade_hold_class(
+                                            info, held_key, "unsafe", rank
+                                        ):
+                                            changed = True
+                                if callee.has_slow_op:
+                                    for held_key in held:
+                                        if self._upgrade_hold_class(
+                                            info, held_key, "slow", rank
+                                        ):
+                                            changed = True
+                                for callee_class in (
+                                    callee.lock_hold_class.values()
+                                ):
+                                    if callee_class in ("slow", "unsafe"):
+                                        for held_key in held:
+                                            if self._upgrade_hold_class(
+                                                info,
+                                                held_key,
+                                                "slow",
+                                                rank,
+                                            ):
+                                                changed = True
+                        # Body-marker transitivity (unique resolution):
+                        # a caller of a slow/hazardous callee is itself
+                        # slow/hazardous for *its* callers.
+                        unique_callees = self._direct_resolve(
+                            event.callee_names
+                        )
+                        if len(unique_callees) == 1:
+                            only = unique_callees[0]
+                            if only.has_slow_op and not info.has_slow_op:
+                                info.has_slow_op = True
+                                changed = True
+                            if (
+                                only.has_async_hazard
+                                and not info.has_async_hazard
+                            ):
+                                info.has_async_hazard = True
+                                changed = True
+            if not changed:
+                break
+
+    @staticmethod
+    def _upgrade_hold_class(info, key: str, new_class: str, rank) -> bool:
+        current = info.lock_hold_class.get(key, "fast")
+        if rank[new_class] > rank[current]:
+            info.lock_hold_class[key] = new_class
+            return True
+        return False
 
     # -- join escalation -------------------------------------------------------
 
@@ -671,6 +1040,28 @@ def _short(qname: str) -> str:
 
 def _lock_display(key: str) -> str:
     return model.LockId(key).display
+
+
+def _entry_guards_blocked(info, known_facts: set[str]) -> bool:
+    """True when ``known_facts`` satisfies an entry-guard alternative."""
+    alternatives = getattr(info, "entry_guard_alternatives", ()) or ()
+    if alternatives:
+        return any(
+            alternative and alternative <= known_facts
+            for alternative in alternatives
+        )
+    guards = getattr(info, "entry_guards", frozenset())
+    return bool(guards and guards <= known_facts)
+
+
+def entry_lock_sets(
+    entry_sets: dict[str, set[tuple[frozenset[str], frozenset[str]]]],
+) -> dict[str, set[frozenset[str]]]:
+    """Project ``(locks, facts)`` entry states to locksets."""
+    return {
+        qname: {locks for locks, _ in states}
+        for qname, states in entry_sets.items()
+    }
 
 
 def _has_pragma(source: str, line: int) -> bool:

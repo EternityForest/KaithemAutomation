@@ -64,13 +64,22 @@ class Site:
 class Event:
     """One observable operation inside a function body."""
 
-    kind: str  # acquire | release | call | await | bridge | join | wait | yield
+    kind: str  # acquire | release | call | await | bridge | join | wait | yield | fact
     site: Site
     lock: LockId | None = None
     callee_names: tuple[str, ...] = ()
     callee_label: str = ""
     has_timeout: bool = False
     target_hint: str = ""  # receiver text for join/result/wait
+    # Fact (guard) modelling: ``fact`` events set/clear a fact token;
+    # ``call`` events carry the live fact snapshot at the call site,
+    # the facts required to be absent for the call to execute, and
+    # the Event facts the callee guarantees afterwards (ensures).
+    fact: str = ""
+    fact_value: bool = False
+    live_facts: frozenset[str] = frozenset()
+    requires_absent: frozenset[str] = frozenset()
+    ensures_facts: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -94,6 +103,27 @@ class FunctionInfo:
     entry_locks: tuple[LockId, ...] = ()
     has_yield: bool = False
     is_context_manager: bool = False
+    # Facts that make this function return immediately at entry
+    # (``if <fact>: return`` before any lock acquire): a caller that
+    # knows one of these facts held must not propagate locksets in.
+    # Alternatives: blocked when any one alternative set is fully
+    # known (``A or B`` gives ``{A}``, ``{B}``; ``A and B`` gives
+    # ``{A, B}``).
+    entry_guards: frozenset[str] = frozenset()
+    entry_guard_alternatives: tuple[frozenset[str], ...] = ()
+    # Event facts guaranteed set after every normal return.
+    ensures_facts: frozenset[str] = frozenset()
+    # Transitive hold-time classification of locks acquired from an
+    # empty entry lockset (filled by the analyser): ``unsafe`` when
+    # awaiting/bridging/async-calling under a locally held lock,
+    # ``slow`` when a slow op / nested lock / unsafe callee occurs
+    # under a locally held lock, ``fast`` otherwise (microseconds).
+    lock_hold_class: dict[str, str] = field(default_factory=dict)
+    # Body-level hazard markers (transitive, filled by the analyser):
+    # does slow/blocking work anywhere; does async-hazard work
+    # (await / bridge / call to async function) anywhere.
+    has_slow_op: bool = False
+    has_async_hazard: bool = False
     # exit lockset added minus entry lockset, per exit kind, for leaks
     exit_deltas: list[tuple[str, Site, frozenset[str]]] = field(
         default_factory=list
@@ -108,12 +138,15 @@ class FunctionInfo:
 class LockOrderWitness:
     site: Site
     chain: tuple[str, ...]  # function qnames from entry to acquire site
+    # True when witnessed on a live-root walk (feasible entry);
+    # False for summary-seed walks (may be infeasible entries).
+    live: bool = False
 
 
 @dataclass
 class Finding:
     code: str
-    severity: str  # error | warning
+    severity: str  # error | warning | info
     message: str
     site: Site
     detail: str = ""

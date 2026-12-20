@@ -86,7 +86,10 @@ def main(argv: list[str] | None = None) -> int:
             "findings": [finding.to_dict() for finding in findings],
             "counts": {
                 "error": sum(1 for f in findings if f.severity == "error"),
-                "warning": sum(1 for f in findings if f.severity == "warning"),
+                "warning": sum(
+                    1 for f in findings if f.severity == "warning"
+                ),
+                "info": sum(1 for f in findings if f.severity == "info"),
             },
         }
         print(json.dumps(payload, indent=2))
@@ -99,10 +102,11 @@ def main(argv: list[str] | None = None) -> int:
             print(finding.render(source_lines))
         errors = sum(1 for f in findings if f.severity == "error")
         warnings = sum(1 for f in findings if f.severity == "warning")
+        infos = sum(1 for f in findings if f.severity == "info")
         if findings:
             print(
-                f"\n{errors} error(s), {warnings} warning(s) "
-                f"in {len(sources)} file(s)"
+                f"\n{errors} error(s), {warnings} warning(s), "
+                f"{infos} info(s) in {len(sources)} file(s)"
             )
 
     has_error = any(f.severity == "error" for f in findings)

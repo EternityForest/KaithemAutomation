@@ -101,7 +101,7 @@ cmd = """
 echo "Building docker cross platform images for Kaithem ${KAITHEM_VERSION}"
 cd ./docker
 mkdir -p ${DOCKER_BUILD_DIR}
-BUILDX_BUILDER=kaithem-multiarch-builder docker buildx bake -f docker-compose.yaml -f docker-bake.hcl --progress=plain
+BUILDX_BUILDER=kaithem-multiarch-builder docker buildx bake --allow=fs.read=$(realpath ../..) -f docker-compose.yaml -f docker-bake.hcl --progress=plain
 echo "Pushing images to local registry on port 5000"
 skopeo copy --multi-arch all oci-archive:${DOCKER_BUILD_DIR}/kaithem-${KAITHEM_VERSION}.tar docker://localhost:5000/cooperskeep/kaithem:${KAITHEM_VERSION} --dest-tls-verify=false --dest-compress-format zstd
 skopeo copy --multi-arch all oci-archive:${DOCKER_BUILD_DIR}/kaithem-kiosk-${KAITHEM_VERSION}.tar docker://localhost:5000/cooperskeep/kaithem-kiosk:${KAITHEM_VERSION} --dest-tls-verify=false --dest-compress-format zstd
@@ -120,7 +120,7 @@ cmd = """
 echo "Building docker cross platform images for Kaithem ${KAITHEM_VERSION}"
 cd ./docker
 mkdir -p ${DOCKER_BUILD_DIR}
-BUILDX_BUILDER=kaithem-multiarch-builder docker buildx bake -f docker-compose.yaml -f docker-bake.hcl --progress=plain embedded-lab-rust
+BUILDX_BUILDER=kaithem-multiarch-builder docker buildx bake --allow=fs.read=$(realpath ../..) -f docker-compose.yaml -f docker-bake.hcl --progress=plain embedded-lab-rust
 echo "Pushing images to local registry on port 5000"
 skopeo copy --multi-arch all oci-archive:${DOCKER_BUILD_DIR}/kaithem-embedded-lab-${KAITHEM_VERSION}.tar docker://localhost:5000/cooperskeep/kaithem-embedded-lab:${KAITHEM_VERSION} --dest-tls-verify=false --dest-compress-format zstd
 docker pull localhost:5000/cooperskeep/kaithem-embedded-lab:${KAITHEM_VERSION}

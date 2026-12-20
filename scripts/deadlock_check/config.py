@@ -22,11 +22,19 @@ A config mapping (JSON file, or the ``[tool.deadlock_check]`` table in
   (default ``["result"]``).
 * ``join_methods`` — method names treated as thread joins
   (default ``["join"]``).
+* ``slow_op_patterns`` — ``fnmatch`` globs on dotted callee names
+  treated as slow/blocking operations when held under a lock
+  (subprocess, network, sleep, imports, ...).  Replaces the built-in
+  list when given; use ``extra_slow_op_patterns`` to extend it.
 * ``max_states_per_function`` — widening cap for entry locksets.
+* ``exclude`` — glob patterns (``fnmatch`` on the path as given and
+  on the filename) skipped during directory walks.  Files passed
+  explicitly on the command line / as roots are still analysed.
 """
 
 from __future__ import annotations
 
+import fnmatch
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -48,6 +56,9 @@ _CONFIG_KEYS = frozenset(
         "bridge_methods",
         "join_methods",
         "max_states_per_function",
+        "exclude",
+        "slow_op_patterns",
+        "extra_slow_op_patterns",
     }
 )
 
@@ -174,6 +185,46 @@ def builtin_patterns() -> tuple[LockPattern, ...]:
     )
 
 
+def builtin_slow_op_patterns() -> tuple[str, ...]:
+    """Dotted-name globs for slow/blocking operations.
+
+    Matched (``fnmatch``) against the full dotted callee name and
+    its final component, so ``subprocess.run`` also catches
+    ``mod.subprocess.run`` style receivers.  Covers subprocess /
+    shell, network clients, sleep, socket IO, and blocking bridge
+    helpers.  Imports are handled separately by the walker (an
+    ``import`` statement emits a ``slowop`` event directly).
+    """
+    return (
+        "subprocess.*",
+        "*.Popen",
+        "Popen",
+        "os.system",
+        "os.popen",
+        "commands.*",
+        "requests.*",
+        "niquests.*",
+        "httpx.*",
+        "urllib.request.*",
+        "urllib.error.*",
+        "http.client.*",
+        "socket.*",
+        "*.socket",
+        "*.connect",
+        "*.send",
+        "*.sendall",
+        "*.recv",
+        "time.sleep",
+        "sleep",
+        "threading.Thread.start",
+        "*.run_until_complete",
+        "run_until_complete",
+        "*.result",
+        "asyncio.run",
+        "run_coroutine_threadsafe",
+    )
+
+
 @dataclass(frozen=True)
 class Config:
     lock_patterns: tuple[LockPattern, ...] = field(
@@ -182,6 +233,39 @@ class Config:
     bridge_methods: frozenset[str] = frozenset({"result"})
     join_methods: frozenset[str] = frozenset({"join"})
     max_states_per_function: int = 64
+    exclude: tuple[str, ...] = ()
+    slow_op_patterns: tuple[str, ...] = field(
+        default_factory=lambda: builtin_slow_op_patterns()
+    )
+
+    def is_slow_op(self, dotted: str) -> bool:
+        """True when ``dotted`` matches a slow/blocking op pattern.
+
+        Patterns are tried against the full dotted name and its
+        final component (``*.Popen`` style receivers included).
+        """
+        if not dotted:
+            return False
+        tail = dotted.rsplit(".", 1)[-1]
+        return any(
+            fnmatch.fnmatch(dotted, pattern)
+            or fnmatch.fnmatch(tail, pattern)
+            for pattern in self.slow_op_patterns
+        )
+
+    def is_excluded(self, path: Path) -> bool:
+        """True when ``path`` matches an exclude glob.
+
+        Matched with ``fnmatch`` against the path as given and
+        against the bare filename, so ``test_*.py`` matches at any
+        depth and ``**/tests/**`` matches test directories.
+        """
+        text = str(path)
+        return any(
+            fnmatch.fnmatch(text, pattern)
+            or fnmatch.fnmatch(path.name, pattern)
+            for pattern in self.exclude
+        )
 
     def match_lock(
         self, dotted: str, keywords: dict[str, object], positional: int
@@ -196,11 +280,11 @@ class Config:
 
 def _str_tuple(raw: JsonValue, key: str) -> tuple[str, ...]:
     if not isinstance(raw, list):
-        raise TypeError(f"config {key!r} must be a list of strings")
+        raise ValueError(f"config {key!r} must be a list of strings")
     result: list[str] = []
     for item in raw:
         if not isinstance(item, str):
-            raise TypeError(f"config {key!r} must be a list of strings")
+            raise ValueError(f"config {key!r} must be a list of strings")
         result.append(item)
     return tuple(result)
 
@@ -224,24 +308,14 @@ def config_from_mapping(raw: JsonObject) -> Config:
             _pattern_from_mapping(p)
             for p in _str_list_of_objects(raw["extra_lock_patterns"])
         )
-    config = Config(lock_patterns=patterns)
+    kwargs: dict[str, object] = {"lock_patterns": patterns}
     if "bridge_methods" in raw:
-        config = Config(
-            lock_patterns=config.lock_patterns,
-            bridge_methods=frozenset(
-                _str_tuple(raw["bridge_methods"], "bridge_methods")
-            ),
-            join_methods=config.join_methods,
-            max_states_per_function=config.max_states_per_function,
+        kwargs["bridge_methods"] = frozenset(
+            _str_tuple(raw["bridge_methods"], "bridge_methods")
         )
     if "join_methods" in raw:
-        config = Config(
-            lock_patterns=config.lock_patterns,
-            bridge_methods=config.bridge_methods,
-            join_methods=frozenset(
-                _str_tuple(raw["join_methods"], "join_methods")
-            ),
-            max_states_per_function=config.max_states_per_function,
+        kwargs["join_methods"] = frozenset(
+            _str_tuple(raw["join_methods"], "join_methods")
         )
     if "max_states_per_function" in raw:
         cap = raw["max_states_per_function"]
@@ -249,13 +323,21 @@ def config_from_mapping(raw: JsonObject) -> Config:
             raise ValueError(
                 f"max_states_per_function must be a positive int, got {cap!r}"
             )
-        config = Config(
-            lock_patterns=config.lock_patterns,
-            bridge_methods=config.bridge_methods,
-            join_methods=config.join_methods,
-            max_states_per_function=cap,
+        kwargs["max_states_per_function"] = cap
+    if "exclude" in raw:
+        kwargs["exclude"] = _str_tuple(raw["exclude"], "exclude")
+    if "slow_op_patterns" in raw:
+        kwargs["slow_op_patterns"] = _str_tuple(
+            raw["slow_op_patterns"], "slow_op_patterns"
         )
-    return config
+    if "extra_slow_op_patterns" in raw:
+        base = kwargs.get(
+            "slow_op_patterns", builtin_slow_op_patterns()
+        )
+        kwargs["slow_op_patterns"] = tuple(base) + _str_tuple(
+            raw["extra_slow_op_patterns"], "extra_slow_op_patterns"
+        )
+    return Config(**kwargs)  # type: ignore[arg-type]
 
 
 def _str_list_of_objects(raw: JsonValue) -> list[JsonValue]:

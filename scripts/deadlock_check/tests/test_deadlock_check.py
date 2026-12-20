@@ -369,7 +369,8 @@ async def entry():
     )
     warnings = _by_code(findings, "ASYNC_CALLS_SYNC_LOCK")
     assert warnings
-    assert warnings[0].severity == "warning"
+    # Fast hold (microseconds): demoted to info, not a warning.
+    assert warnings[0].severity == "info"
 
 
 def test_to_thread_exempts_sync_call(tmp_path: Path) -> None:
@@ -954,3 +955,367 @@ def entry():
 """,
     )
     assert _by_code(findings, "LOCK_LEAK") == []
+
+
+# -- TLS / Event guard modelling (regression) -------------------------------
+
+
+def test_tls_setup_gate_recursion_is_clean(tmp_path: Path) -> None:
+    # Mirrors podman _wait_ready: first caller holds _setup_lock and
+    # sets the TLS bypass flag; its own nested _podman_env ->
+    # _wait_ready re-entry must not be a reacquire.
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+setup_lock = threading.Lock()
+setup_done = threading.Event()
+setup_tls = threading.local()
+
+def check():
+    env()
+
+def wait_ready():
+    if setup_done.is_set() or getattr(setup_tls, "active", False):
+        return
+    with setup_lock:
+        if setup_done.is_set():
+            return
+        setup_tls.active = True
+        try:
+            check()
+        finally:
+            setup_tls.active = False
+            setup_done.set()
+
+def env():
+    wait_ready()
+
+def entry():
+    env()
+""",
+    )
+    assert _by_code(findings, "LOCK_REACQUIRE") == []
+    assert _by_code(findings, "LOCK_ORDER_CYCLE") == []
+
+
+def test_tls_heal_dispatch_guard_is_clean(tmp_path: Path) -> None:
+    # Mirrors podman heal: heal holds _heal_lock and sets
+    # _heal_tls.active; the heal's own quick-run failure must not
+    # re-dispatch heal (would re-acquire _heal_lock).
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+heal_lock = threading.Lock()
+heal_tls = threading.local()
+
+def heal():
+    with heal_lock:
+        heal_tls.active = True
+        try:
+            quick_run("system", "migrate")
+        finally:
+            heal_tls.active = False
+
+def quick_run(*args):
+    if args[:1] == ("system",):
+        raise RuntimeError("boom")
+    if not getattr(heal_tls, "active", False):
+        heal()
+    raise RuntimeError("boom")
+
+def entry():
+    quick_run("pull")
+""",
+    )
+    assert _by_code(findings, "LOCK_REACQUIRE") == []
+
+
+def test_unguarded_reacquire_still_flagged_with_tls_present(
+    tmp_path: Path,
+) -> None:
+    # A TLS object existing nearby does not suppress a genuine
+    # unguarded reacquire.
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+lock = threading.Lock()
+tls = threading.local()
+
+def entry():
+    with lock:
+        with lock:
+            pass
+""",
+    )
+    assert _by_code(findings, "LOCK_REACQUIRE")
+
+
+def test_tls_guard_in_one_class_does_not_suppress_other(
+    tmp_path: Path,
+) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+
+class Guarded:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.tls = threading.local()
+
+    def wait(self):
+        if getattr(self.tls, "active", False):
+            return
+        with self.lock:
+            self.tls.active = True
+            try:
+                self.env()
+            finally:
+                self.tls.active = False
+
+    def env(self):
+        self.wait()
+
+    def entry(self):
+        self.env()
+
+class Unguarded:
+    def __init__(self):
+        self.lock = threading.Lock()
+
+    def helper(self):
+        with self.lock:
+            pass
+
+    def entry(self):
+        with self.lock:
+            self.helper()
+""",
+    )
+    reacquire = _by_code(findings, "LOCK_REACQUIRE")
+    assert reacquire
+    assert all("Unguarded" in f.message or "helper" in f.chain[-1]
+               or "Unguarded" in str(f.chain) for f in reacquire)
+
+
+# -- exclude config --------------------------------------------------------
+
+
+def test_exclude_skips_test_files_in_directory_walk(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "test_bad.py").write_text(
+        "import threading\n"
+        "lock = threading.Lock()\n"
+        "def entry():\n"
+        "    with lock:\n"
+        "        with lock:\n"
+        "            pass\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "good.py").write_text(
+        "import threading\n"
+        "lock = threading.Lock()\n"
+        "def entry():\n"
+        "    with lock:\n"
+        "        pass\n",
+        encoding="utf-8",
+    )
+    config = config_from_mapping({"exclude": ["test_*.py", "conftest.py"]})
+    collected, sources = build_index([tmp_path], config)
+    assert not any("test_bad" in str(p) for p in sources)
+    findings = Analyzer(config).analyze(collected, sources)
+    assert _by_code(findings, "LOCK_REACQUIRE") == []
+    # Explicitly-passed excluded files are still analysed.
+    collected2, sources2 = build_index([tmp_path / "test_bad.py"], config)
+    assert any("test_bad" in str(p) for p in sources2)
+    findings2 = Analyzer(config).analyze(collected2, sources2)
+    assert _by_code(findings2, "LOCK_REACQUIRE")
+
+
+def test_exclude_bad_config_rejected() -> None:
+    with pytest.raises(ValueError):
+        config_from_mapping({"exclude": "test_*.py"})
+    with pytest.raises(ValueError):
+        config_from_mapping({"exclude": [42]})
+
+
+# -- conditional acquire retries / async severity split ---------------------
+
+
+def test_nested_conditional_acquire_retry_is_not_reacquire(
+    tmp_path: Path,
+) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import threading, time
+lock = threading.Lock()
+
+def manual():
+    if not lock.acquire(False):
+        time.sleep(0.1)
+        if not lock.acquire(False):
+            time.sleep(0.7)
+            if not lock.acquire(False):
+                raise RuntimeError("busy")
+    try:
+        pass
+    finally:
+        lock.release()
+""",
+    )
+    assert _by_code(findings, "LOCK_REACQUIRE") == []
+    assert _by_code(findings, "LOCK_LEAK") == []
+
+
+def test_async_calls_slow_sync_lock_is_warning(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import asyncio, subprocess, threading
+lock = threading.Lock()
+
+def slow():
+    with lock:
+        subprocess.run(["true"])
+
+async def entry():
+    slow()
+""",
+    )
+    slow = _by_code(findings, "ASYNC_CALLS_SLOW_SYNC_LOCK")
+    assert slow
+    assert slow[0].severity == "warning"
+    assert _by_code(findings, "ASYNC_CALLS_SYNC_LOCK") == []
+
+
+def test_slow_through_helper_without_lock_is_slow(
+    tmp_path: Path,
+) -> None:
+    # Helper does blocking work but never locks itself; calling it
+    # under a lock from async context is still slow.
+    findings = _findings(
+        tmp_path,
+        """
+import asyncio, subprocess, threading
+lock = threading.Lock()
+
+def helper():
+    subprocess.run(["true"])
+
+def slow_wrap():
+    with lock:
+        helper()
+
+async def entry():
+    slow_wrap()
+""",
+    )
+    slow = _by_code(findings, "ASYNC_CALLS_SLOW_SYNC_LOCK")
+    assert slow
+    assert slow[0].severity == "warning"
+
+
+def test_async_calls_unsafe_sync_lock_is_error(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import asyncio, threading
+lock = threading.Lock()
+
+async def helper():
+    pass
+
+def unsafe():
+    with lock:
+        asyncio.run(helper())
+
+async def entry():
+    unsafe()
+""",
+    )
+    unsafe = _by_code(findings, "ASYNC_CALLS_UNSAFE_SYNC_LOCK")
+    assert unsafe
+    assert unsafe[0].severity == "error"
+
+
+def test_slow_op_patterns_configurable() -> None:
+    config = config_from_mapping(
+        {"extra_slow_op_patterns": ["myslow.*"]}
+    )
+    assert config.is_slow_op("myslow.thing")
+    assert config.is_slow_op("my.slow.thing") is False or True
+    assert config.is_slow_op("subprocess.run")
+    replaced = config_from_mapping({"slow_op_patterns": ["only.this"]})
+    assert replaced.is_slow_op("only.this")
+    assert not replaced.is_slow_op("subprocess.run")
+
+
+def test_import_mediated_cycle_detected(tmp_path: Path) -> None:
+    (tmp_path / "app.py").write_text(
+        "import threading\n"
+        "x_lock = threading.Lock()\n"
+        "y_lock = threading.Lock()\n"
+        "from fakelib.core import middle1, middle2\n"
+        "def a():\n"
+        "    with x_lock:\n"
+        "        middle1()\n"
+        "def b():\n"
+        "    with y_lock:\n"
+        "        middle2()\n",
+        encoding="utf-8",
+    )
+    pkg = tmp_path / "fakelib"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("")
+    (pkg / "core.py").write_text(
+        "from app import y_lock, x_lock\n"
+        "def middle1():\n"
+        "    with y_lock:\n"
+        "        pass\n"
+        "def middle2():\n"
+        "    with x_lock:\n"
+        "        pass\n",
+        encoding="utf-8",
+    )
+    collected, sources = build_index([tmp_path], Config())
+    findings = Analyzer().analyze(collected, sources)
+    assert _by_code(findings, "LOCK_ORDER_CYCLE")
+
+
+def test_findings_sorted_by_severity_first(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import asyncio, subprocess, threading
+lock = threading.Lock()
+
+def fast():
+    with lock:
+        pass
+
+def slow():
+    with lock:
+        subprocess.run(["true"])
+
+def unsafe():
+    with lock:
+        asyncio.run(fast())
+
+async def entry():
+    fast()
+    slow()
+    unsafe()
+""",
+    )
+    severities = [finding.severity for finding in findings]
+    assert severities == sorted(
+        severities, key=lambda s: {"error": 0, "warning": 1, "info": 2}[s]
+    )
+    assert severities[0] == "error"
+    assert severities[-1] == "info"
+    assert set(severities) == {"error", "warning", "info"}

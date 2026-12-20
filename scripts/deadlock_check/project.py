@@ -8,7 +8,13 @@ from pathlib import Path
 
 from . import walker
 from .config import Config
-from .index import Collected, collect_files, dotted_name, index_tree
+from .index import (
+    Collected,
+    collect_files,
+    dotted_name,
+    index_tree,
+    resolve_import_aliases,
+)
 from .model import FunctionInfo
 
 
@@ -19,7 +25,7 @@ def build_index(
     collected = Collected()
     trees: dict[Path, ast.Module] = {}
     sources: dict[Path, str] = {}
-    files = collect_files(roots)
+    files = collect_files(roots, config)
     for path in files:
         try:
             source = path.read_text(encoding="utf-8", errors="replace")
@@ -32,6 +38,7 @@ def build_index(
 
     # Resolve entry-point decorator locks now that all constructors
     # are known (decorator receiver may be a lock created elsewhere).
+    resolve_import_aliases(collected)
     for info in collected.functions.values():
         refined: list = []
         for lock in info.entry_locks:
