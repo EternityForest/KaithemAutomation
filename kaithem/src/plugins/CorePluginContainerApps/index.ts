@@ -26,7 +26,9 @@ import {
   getApp,
   getEnvOptions,
   getInstance,
+  getPage,
   getTemplates,
+  pageFileUrl,
   runAppAction,
   runInstanceAction,
   websocketUrl,
@@ -40,16 +42,34 @@ import type {
   CreateMode,
   EnvConfigEntry,
   EnvOption,
+  FixtureSnapshot,
   InstanceAction,
   InstanceSnapshot,
+  MainSnapshot,
   SurfaceKind,
 } from './container-apps-api.ts';
+import { unsafeHTML } from 'lit/directives/unsafe-html.js';
 import './console.ts';
 
 const MAX_LOG_CHARS = 200_000;
 
-/** The script name reserved for the project's own long running command. */
-const APP_COMMAND = 'app';
+/** Minimal shape of the global showdown library (thirdparty script). */
+interface ShowdownConverter {
+  makeHtml(text: string): string;
+}
+interface ShowdownLib {
+  Converter: new (options?: Record<string, unknown>) => ShowdownConverter;
+  setFlavor?: (flavor: string) => void;
+}
+
+/** One console row in the unified nodes view. */
+interface ConsoleEntry {
+  nodeId: string;
+  slug: string;
+  label: string;
+  kind: string;
+  snapshot: CommandSnapshot | FixtureSnapshot | MainSnapshot;
+}
 
 /** Formats whose choices are fetched from the server for a picker. */
 const DYNAMIC_ENV_FORMATS = new Set([
@@ -68,6 +88,7 @@ interface ConfirmRequest {
   action: AppAction | InstanceAction;
   title: string;
   message: string;
+  body?: Record<string, unknown>;
 }
 
 export class ContainerAppAdmin extends LitElement {
@@ -89,6 +110,11 @@ export class ContainerAppAdmin extends LitElement {
   private envOverrides: Record<string, boolean> = {};
   /** Cached dynamic choices, keyed by format. */
   private envOptions: Record<string, EnvOption[]> = {};
+  /** Currently shown markdown page (shortcut name) and its HTML. */
+  private selectedPage: string | null = null;
+  private pageHtml = '';
+  private pageDir = '';
+  private pageError = '';
 
   override createRenderRoot(): HTMLElement {
     return this;
@@ -209,15 +235,31 @@ export class ContainerAppAdmin extends LitElement {
     }
   }
 
-  private appendOutput(script: string, data: string): void {
-    const command = this.findCommand(script);
-    if (command === undefined) {
+  private appendOutput(nodeId: string, data: string): void {
+    const node = this.findNode(nodeId);
+    if (node === undefined) {
       return;
     }
-    command.log += data;
-    if (command.log.length > MAX_LOG_CHARS) {
-      command.log = command.log.slice(-MAX_LOG_CHARS);
+    node.log += data;
+    if (node.log.length > MAX_LOG_CHARS) {
+      node.log = node.log.slice(-MAX_LOG_CHARS);
     }
+  }
+
+  /** Find a node snapshot by node id (`action:x`) or bare name. */
+  private findNode(
+    id: string
+  ): CommandSnapshot | FixtureSnapshot | MainSnapshot | undefined {
+    const snapshot = this.snapshot;
+    if (snapshot === null) {
+      return undefined;
+    }
+    const bare = id.includes(':') ? id.split(':').slice(1).join(':') : id;
+    return (
+      snapshot.mains.find((m) => m.node_id === id) ??
+      snapshot.fixtures.find((f) => f.node_id === id || f.name === bare) ??
+      snapshot.commands.find((c) => c.node_id === id || c.name === bare)
+    );
   }
 
   private handleMessage(raw: unknown): void {
@@ -234,27 +276,28 @@ export class ContainerAppAdmin extends LitElement {
       this.applySnapshot(message.snapshot as unknown as ContainerAppSnapshot);
       return;
     }
+    const nodeId = String(message.node ?? message.script ?? '');
     if (
       message.event === 'output' &&
-      typeof message.script === 'string' &&
+      nodeId !== '' &&
       typeof message.data === 'string'
     ) {
-      this.appendOutput(message.script, message.data);
+      this.appendOutput(nodeId, message.data);
       this.requestUpdate();
       return;
     }
-    if (message.event === 'command' && typeof message.script === 'string') {
-      const command = this.findCommand(message.script);
-      if (command !== undefined) {
+    if (message.event === 'command' && nodeId !== '') {
+      const node = this.findNode(nodeId);
+      if (node !== undefined) {
         const status = String(message.status);
-        if (status === 'running' && message.script !== APP_COMMAND) {
-          // The runtime clears a script's buffer on every new run.
-          command.log = '';
+        if (status === 'running' && node.kind !== 'main') {
+          // The runtime clears a node's buffer on every new run.
+          node.log = '';
         }
-        command.status = status;
-        command.exit_code =
+        node.status = status;
+        node.exit_code =
           typeof message.exit_code === 'number' ? message.exit_code : null;
-        command.dap_id =
+        node.dap_id =
           typeof message.dap_id === 'string' ? message.dap_id : null;
       }
       this.requestUpdate();
@@ -262,16 +305,27 @@ export class ContainerAppAdmin extends LitElement {
     }
     if (message.event === 'status' && this.snapshot) {
       this.snapshot.status = String(message.status);
-      const app = this.findCommand(APP_COMMAND);
-      if (app !== undefined) {
-        app.status = String(message.status);
-      }
       this.requestUpdate();
     }
   }
 
   private findCommand(name: string): CommandSnapshot | undefined {
     return this.snapshot?.commands.find((command) => command.name === name);
+  }
+
+  /** Send keyboard input to a running node's stdin (two-way). */
+  private sendInput(nodeId: string, data: string): void {
+    if (this.socket !== null && this.socket.readyState === WebSocket.OPEN) {
+      this.socket.send(JSON.stringify({ type: 'input', node: nodeId, data }));
+    }
+  }
+
+  private sendResize(nodeId: string, cols: number, rows: number): void {
+    if (this.socket !== null && this.socket.readyState === WebSocket.OPEN) {
+      this.socket.send(
+        JSON.stringify({ type: 'resize', node: nodeId, cols, rows })
+      );
+    }
   }
 
   // ------------------------------------------------------------------
@@ -383,7 +437,7 @@ export class ContainerAppAdmin extends LitElement {
   }
 
   private scriptCommands(): CommandSnapshot[] {
-    return this.commands().filter((command) => command.name !== APP_COMMAND);
+    return this.commands();
   }
 
   private commandStatusOf(name: string): string {
@@ -475,7 +529,7 @@ export class ContainerAppAdmin extends LitElement {
       return;
     }
     this.confirmRequest = null;
-    void this.perform(request.action);
+    void this.perform(request.action, request.body);
   }
 
   private cancelConfirm(): void {
@@ -519,8 +573,9 @@ export class ContainerAppAdmin extends LitElement {
               ${this.notice}
             </p>`
           : nothing}
-        ${this.renderStatus()} ${this.renderActions()} ${this.renderEnvConfig()}
-        ${this.renderDetails()} ${this.renderConsoles()}
+        ${this.renderStatus()} ${this.renderActions()}
+        ${this.renderNodeControls()} ${this.renderEnvConfig()}
+        ${this.renderDetails()} ${this.renderConsoles()} ${this.renderPages()}
       </main>
       ${this.renderConfirmDialog()}
     `;
@@ -561,6 +616,141 @@ export class ContainerAppAdmin extends LitElement {
     return this.kind === 'instance'
       ? this.renderInstanceActions()
       : this.renderAppActions();
+  }
+
+  /** Start/stop/force-stop controls for every fixture and main. */
+  private renderNodeControls(): TemplateResult {
+    const snapshot = this.snapshot;
+    if (snapshot === null) {
+      return html``;
+    }
+    const disabled = this.busy !== '';
+    const isRunning = (status: string): boolean =>
+      status === 'running' || status === 'starting' || status === 'loading';
+    const fixtures = snapshot.fixtures.length > 0
+      ? html`
+          <div class="ca-node-group" data-testid="ca-fixtures">
+            <h3>Fixtures</h3>
+            ${snapshot.fixtures.map((fixture) => {
+              const running = isRunning(fixture.status);
+              return html`
+                <span class="ca-node-row" data-testid="ca-fixture-${fixture.name}">
+                  <strong>${fixture.label ?? fixture.name}</strong>
+                  <span class="ca-badge ca-badge-${fixture.status}"
+                    >${fixture.status}</span
+                  >
+                  ${fixture.container_name
+                    ? html`<code>${fixture.container_name}</code>`
+                    : nothing}
+                  <button
+                    class="btn"
+                    data-testid="ca-fixture-${fixture.name}-start"
+                    ?disabled="${disabled || running}"
+                    @click="${() =>
+                      void this.perform('start-fixture', {
+                        name: fixture.name,
+                      })}"
+                  >
+                    Start
+                  </button>
+                  <button
+                    class="btn"
+                    data-testid="ca-fixture-${fixture.name}-stop"
+                    ?disabled="${disabled || !running}"
+                    @click="${() =>
+                      void this.perform('stop-fixture', {
+                        name: fixture.name,
+                      })}"
+                  >
+                    Stop
+                  </button>
+                  <button
+                    class="btn danger"
+                    data-testid="ca-fixture-${fixture.name}-force-stop"
+                    ?disabled="${disabled || !running}"
+                    @click="${() =>
+                      this.requestConfirm({
+                        action: 'force-stop-fixture',
+                        title: `Force stop fixture ${fixture.name}`,
+                        message:
+                          'Force-stop removes the fixture\u2019s container ' +
+                          'immediately. Anything sharing that container ' +
+                          'stops too.',
+                        body: { name: fixture.name },
+                      })}"
+                  >
+                    Force stop
+                  </button>
+                </span>
+              `;
+            })}
+          </div>
+        `
+      : nothing;
+    const mains = snapshot.mains.length > 0
+      ? html`
+          <div class="ca-node-group" data-testid="ca-mains">
+            <h3>Main entries</h3>
+            ${snapshot.mains.map((main) => {
+              const running = isRunning(main.status);
+              const label =
+                main.type === 'webserver'
+                  ? `webserver ${main.fixture ?? ''} :${main.port ?? ''}`
+                  : main.type === 'staticfiles'
+                    ? `staticfiles ${main.for ?? ''}`
+                    : `daemon ${main.fixture ?? ''}`;
+              return html`
+                <span class="ca-node-row" data-testid="ca-main-${main.index}">
+                  <strong>${label}</strong>
+                  <span class="ca-badge ca-badge-${main.status}"
+                    >${main.status}</span
+                  >
+                  <button
+                    class="btn"
+                    data-testid="ca-main-${main.index}-start"
+                    ?disabled="${disabled || running}"
+                    @click="${() =>
+                      void this.perform('start-main', { index: main.index })}"
+                  >
+                    Start
+                  </button>
+                  <button
+                    class="btn"
+                    data-testid="ca-main-${main.index}-stop"
+                    ?disabled="${disabled || !running}"
+                    @click="${() =>
+                      void this.perform('stop-main', { index: main.index })}"
+                  >
+                    Stop
+                  </button>
+                  <button
+                    class="btn danger"
+                    data-testid="ca-main-${main.index}-force-stop"
+                    ?disabled="${disabled || !running}"
+                    @click="${() =>
+                      this.requestConfirm({
+                        action: 'force-stop-main',
+                        title: 'Force stop main entry',
+                        message:
+                          'Force-stop removes the backing container ' +
+                          'immediately.',
+                        body: { index: main.index },
+                      })}"
+                  >
+                    Force stop
+                  </button>
+                </span>
+              `;
+            })}
+          </div>
+        `
+      : nothing;
+    if (fixtures === nothing && mains === nothing) {
+      return html``;
+    }
+    return html`
+      <section class="ca-actions ca-node-controls">${fixtures} ${mains}</section>
+    `;
   }
 
   private renderScriptButtons(): TemplateResult {
@@ -942,15 +1132,52 @@ export class ContainerAppAdmin extends LitElement {
     `;
   }
 
+  private consoleEntries(): ConsoleEntry[] {
+    const snapshot = this.snapshot;
+    if (snapshot === null) {
+      return [];
+    }
+    const slug = (value: string): string =>
+      value.replaceAll(/[^A-Za-z0-9_-]+/g, '-');
+    const entries: ConsoleEntry[] = [];
+    for (const main of snapshot.mains) {
+      entries.push({
+        nodeId: main.node_id,
+        slug: slug(main.node_id),
+        label: `Main ${main.index}: ${main.type}`,
+        kind: 'main',
+        snapshot: main,
+      });
+    }
+    for (const fixture of snapshot.fixtures) {
+      entries.push({
+        nodeId: fixture.node_id ?? `fixture:${fixture.name}`,
+        slug: fixture.name,
+        label: fixture.label ?? fixture.name,
+        kind: 'fixture',
+        snapshot: fixture,
+      });
+    }
+    for (const command of snapshot.commands) {
+      entries.push({
+        nodeId: command.node_id ?? `action:${command.name}`,
+        slug: command.name,
+        label: command.label ?? command.name,
+        kind: 'action',
+        snapshot: command,
+      });
+    }
+    return entries.filter(
+      (entry) =>
+        entry.snapshot.log.length > 0 || entry.snapshot.status !== 'stopped'
+    );
+  }
+
   private renderConsoles(): TemplateResult {
     if (this.snapshot === null) {
       return html``;
     }
-    const consoles = this.commands().filter((command) => {
-      return (
-        command.log.length > 0 || this.commandStatusOf(command.name) !== 'stopped'
-      );
-    });
+    const consoles = this.consoleEntries();
     if (consoles.length === 0) {
       return html`
         <section class="ca-consoles" data-testid="ca-consoles">
@@ -960,29 +1187,37 @@ export class ContainerAppAdmin extends LitElement {
     }
     return html`
       <section class="ca-consoles" data-testid="ca-consoles">
-        ${consoles.map((command) => this.renderConsole(command))}
+        ${consoles.map((entry) => this.renderConsole(entry))}
       </section>
     `;
   }
 
-  private renderConsole(command: CommandSnapshot): TemplateResult {
-    const name = command.name;
-    const label = name === APP_COMMAND ? 'App' : name;
-    const running = this.commandRunning(name);
+  private renderConsole(entry: ConsoleEntry): TemplateResult {
+    const command = entry.snapshot;
+    const name = entry.slug;
+    const running =
+      command.status === 'running' ||
+      command.status === 'starting' ||
+      command.status === 'loading' ||
+      command.status === 'dev';
     const exitCode = command.exit_code;
-    const debug = this.debugUrl(command);
+    const debug =
+      command.kind === 'action'
+        ? this.debugUrl(command as CommandSnapshot)
+        : null;
     return html`
       <article
         class="ca-console"
         data-testid="ca-console-${name}"
-        data-script="${name}"
+        data-node="${entry.nodeId}"
       >
         <header class="ca-console-header">
-          <h2>${label}</h2>
+          <h2>${entry.label}</h2>
+          <span class="ca-tag">${entry.kind}</span>
           <span
-            class="ca-badge ca-badge-${this.commandStatusOf(name)}"
+            class="ca-badge ca-badge-${command.status}"
             data-testid="ca-console-${name}-status"
-            >${this.commandStatusOf(name)}</span
+            >${command.status}</span
           >
           ${exitCode !== null && !running
             ? html`<span class="ca-exit"
@@ -991,6 +1226,9 @@ export class ContainerAppAdmin extends LitElement {
             : nothing}
           ${command.background
             ? html`<span class="ca-tag">background</span>`
+            : nothing}
+          ${command.container_name
+            ? html`<code>${command.container_name}</code>`
             : nothing}
           ${debug === null
             ? nothing
@@ -1006,25 +1244,195 @@ export class ContainerAppAdmin extends LitElement {
             class="btn danger"
             data-testid="ca-console-${name}-stop"
             ?disabled="${this.busy !== '' || !running}"
-            @click="${() => void this.stopCommand(name)}"
+            @click="${() => void this.stopEntry(entry)}"
           >
             Stop
+          </button>
+          <button
+            class="btn danger"
+            data-testid="ca-console-${name}-force-stop"
+            ?disabled="${this.busy !== '' || !running}"
+            @click="${() =>
+              this.requestConfirm({
+                action:
+                  entry.kind === 'fixture'
+                    ? 'force-stop-fixture'
+                    : entry.kind === 'main'
+                      ? 'force-stop-main'
+                      : 'force-stop-action',
+                title: `Force stop ${entry.label}`,
+                message:
+                  'Force-stop the container immediately. Anything ' +
+                  'sharing it stops too.',
+                body:
+                  entry.kind === 'main'
+                    ? { index: (command as MainSnapshot).index }
+                    : { name: command.name },
+              })}"
+          >
+            Force stop
           </button>
         </header>
         <ca-console
           class="ca-console-log"
           data-testid="ca-console-${name}-log"
           .text="${command.log}"
+          .onInput="${(data: string) => this.sendInput(entry.nodeId, data)}"
+          .onResize="${(cols: number, rows: number) =>
+            this.sendResize(entry.nodeId, cols, rows)}"
         ></ca-console>
       </article>
     `;
   }
 
-  private stopCommand(name: string): Promise<void> {
-    if (name === APP_COMMAND) {
-      return this.perform(this.kind === 'app' ? 'stop-dev' : 'stop-app');
+  private stopEntry(entry: ConsoleEntry): Promise<void> {
+    if (entry.kind === 'fixture') {
+      return this.perform('stop-fixture', { name: entry.snapshot.name });
     }
-    return this.perform('stop-script', { name });
+    if (entry.kind === 'main') {
+      return this.perform('stop-main', {
+        index: (entry.snapshot as MainSnapshot).index,
+      });
+    }
+    return this.perform('stop-action', { name: entry.snapshot.name });
+  }
+
+  private stopCommand(name: string): Promise<void> {
+    return this.perform('stop-action', { name });
+  }
+
+  // -- Markdown pages -------------------------------------------------------
+
+  private async openPage(page: string): Promise<void> {
+    this.selectedPage = page;
+    this.pageError = '';
+    this.requestUpdate();
+    try {
+      const result = await getPage(
+        this.kind,
+        this.module,
+        this.resource,
+        page
+      );
+      this.pageDir = result.dir;
+      this.pageHtml = this.markdownToHtml(result.content, result.dir);
+    } catch (error) {
+      this.pageError = this.describe(error);
+      this.pageHtml = '';
+    }
+    this.requestUpdate();
+  }
+
+  private markdownToHtml(content: string, dir: string): string {
+    const lib = (
+      globalThis as unknown as { showdown?: ShowdownLib }
+    ).showdown;
+    let htmlText: string;
+    if (lib === undefined) {
+      htmlText = `<pre>${content.replaceAll('&', '&amp;').replaceAll('<', '&lt;')}</pre>`;
+    } else {
+      lib.setFlavor?.('github');
+      htmlText = new lib.Converter().makeHtml(content);
+    }
+    // Relative links/images resolve against the page file's folder.
+    return htmlText.replaceAll(
+      /(href|src)="([^"]+)"/g,
+      (whole, attr: string, target: string) => {
+        if (
+          /^(https?:|data:|mailto:|#|\/)/.test(target) ||
+          target.endsWith('.md')
+        ) {
+          return whole;
+        }
+        const joined = dir === '' ? target : `${dir}/${target}`;
+        const normalized = joined
+          .split('/')
+          .reduce<string[]>((parts, part) => {
+            if (part === '..') {
+              parts.pop();
+            } else if (part !== '.' && part !== '') {
+              parts.push(part);
+            }
+            return parts;
+          }, [])
+          .join('/');
+        return `${attr}="${pageFileUrl(this.kind, this.module, this.resource, normalized)}"`;
+      }
+    );
+  }
+
+  private onPageClick(event: Event): void {
+    const anchor = (event.target as HTMLElement).closest('a');
+    if (anchor === null) {
+      return;
+    }
+    const href = anchor.getAttribute('href') ?? '';
+    if (!href.endsWith('.md')) {
+      return;
+    }
+    // A markdown link: find the declared page for that file.
+    const joined = this.pageDir === '' ? href : `${this.pageDir}/${href}`;
+    const normalized = joined
+      .split('/')
+      .reduce<string[]>((parts, part) => {
+        if (part === '..') {
+          parts.pop();
+        } else if (part !== '.' && part !== '') {
+          parts.push(part);
+        }
+        return parts;
+      }, [])
+      .join('/');
+    const page = this.snapshot?.pages.find(
+      (entry) =>
+        entry.path.endsWith(`/${normalized}`) ||
+        entry.path === normalized
+    );
+    if (page !== undefined) {
+      event.preventDefault();
+      void this.openPage(page.page);
+    }
+  }
+
+  private renderPages(): TemplateResult {
+    const pages = this.snapshot?.pages ?? [];
+    if (pages.length === 0) {
+      return html``;
+    }
+    return html`
+      <section class="ca-pages" data-testid="ca-pages">
+        <h2>Pages</h2>
+        <div class="ca-actions">
+          ${pages.map(
+            (page) => html`
+              <button
+                class="btn ca-page-link"
+                data-testid="ca-page-${page.page.replaceAll(/[^A-Za-z0-9_-]+/g, '-')}"
+                @click="${() => void this.openPage(page.page)}"
+              >
+                ${page.page}
+              </button>
+            `
+          )}
+        </div>
+        ${this.pageError
+          ? html`<p class="error" data-testid="ca-page-error">
+              ${this.pageError}
+            </p>`
+          : nothing}
+        ${this.selectedPage !== null && this.pageHtml !== ''
+          ? html`
+              <div
+                class="ca-page-content"
+                data-testid="ca-page-content"
+                @click="${(event: Event) => this.onPageClick(event)}"
+              >
+                ${unsafeHTML(this.pageHtml)}
+              </div>
+            `
+          : nothing}
+      </section>
+    `;
   }
 
   private renderConfirmDialog(): TemplateResult {

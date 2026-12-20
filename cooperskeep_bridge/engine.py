@@ -25,6 +25,7 @@ import os
 import pty
 import pwd
 import re
+import shlex
 import signal
 import struct
 import termios
@@ -36,7 +37,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, cast
 
 from .config import (
     ActionDef,
@@ -46,6 +47,7 @@ from .config import (
     command_sudo,
     command_text,
 )
+from .container import ContainerError, ProcessedContainer, process_container
 
 DEFAULT_TIMEOUT = 3600.0
 DEFAULT_DETECT_TIMEOUT = 120.0
@@ -139,6 +141,7 @@ class ActionSession:
     ended_at: float | None = None
     exit_code: int | None = None
     interactive: bool = True
+    container_name: str | None = None  # shared container (PTY sessions)
     _pending_password: str | None = None  # fed to sudo -S, then dropped
     raw_output: bytearray = field(default_factory=bytearray)
     cols: int = 100
@@ -503,6 +506,12 @@ class Engine:
         self._bg: dict[str, asyncio.subprocess.Process] = {}
         self._bg_watchers: dict[str, asyncio.Task[None]] = {}
         self._bg_fresh: set[str] = set()
+        # Shared container instances by container name, with a
+        # refcount of the nodes currently using each one.  Fixture
+        # name -> container name for the fixtures that acquired one.
+        self._container_instances: dict[str, ProcessedContainer] = {}
+        self._container_refs: dict[str, int] = {}
+        self._fixture_containers: dict[str, str] = {}
         # Node ids with a stop request in flight: their owner
         # loop settles them STOPPED (not FAILED) when the process
         # actually exits.
@@ -1113,6 +1122,187 @@ class Engine:
             self._sudo_password = password
         return password
 
+    # -- containers (raw podman, shared instances) ------------------------
+    # A node (fixture/group/action) with container= runs every one
+    # of its commands in one shared container instance: a keepalive
+    # (sleep infinity) created once from the processed spec, with
+    # commands `podman exec`'d in.  Shutdown is always generated
+    # (stop, or remove when ephemeral); there is no teardown=.
+
+    def _processed_for(self, spec: dict, node_name: str) -> ProcessedContainer:
+        """Processing without acquiring (probes, name derivation)."""
+        try:
+            return process_container(
+                spec,
+                project_name=self.config.project_name,
+                node_name=node_name,
+                host_env=dict(os.environ),
+                base_dir=str(self.config.root),
+                passthrough_env=True,
+            )
+        except ContainerError as error:
+            raise RunError(str(error)) from error
+
+    @staticmethod
+    def _container_exec_text(
+        processed: ProcessedContainer,
+        command: str,
+        env: dict[str, str] | None,
+        interactive: bool = False,
+    ) -> str:
+        """Shell text running *command* inside the shared container."""
+        argv = ["podman", "exec", "-i"]
+        if interactive:
+            argv.append("-t")
+        for key, value in (env or {}).items():
+            argv += ["-e", f"{key}={value}"]
+        argv += [processed.name, "/bin/bash", "-c", command]
+        return "exec " + shlex.join(argv)
+
+    async def _podman(
+        self, *args: str, timeout: float = 120.0
+    ) -> tuple[int, str, str]:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "podman",
+                *args,
+                cwd=str(self.config.root),
+                env=dict(os.environ),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except FileNotFoundError as error:
+            raise RunError(
+                "podman not found on PATH (container= needs podman)"
+            ) from error
+        try:
+            out, err = await asyncio.wait_for(
+                proc.communicate(), timeout=timeout
+            )
+        except TimeoutError:
+            proc.kill()
+            await proc.wait()
+            raise RunError(f"podman {' '.join(args[:2])} timed out") from None
+        return (
+            proc.returncode or 0,
+            out.decode(errors="replace"),
+            err.decode(errors="replace"),
+        )
+
+    async def _container_status(self, name: str) -> str:
+        try:
+            code, out, _err = await self._podman(
+                "container",
+                "inspect",
+                "--format",
+                "{{.State.Status}}",
+                name,
+                timeout=30,
+            )
+        except RunError:
+            return "missing"
+        if code != 0:
+            return "missing"
+        return out.strip() or "missing"
+
+    async def _create_container(
+        self, processed: ProcessedContainer, node_id: str | None
+    ) -> None:
+        argv = [
+            "run",
+            "-d",
+            "--replace",
+            *processed.cli_flags(),
+            "--entrypoint",
+            "sleep",
+            processed.image,
+            "infinity",
+        ]
+        code, _out, err = await self._podman(*argv)
+        if code != 0:
+            raise RunError(
+                f"failed to create container {processed.name}: "
+                f"{err.strip()[-500:]}"
+            )
+        if node_id is not None:
+            self._emit(
+                "line",
+                node_id,
+                f"[container {processed.name} ({processed.image}) started]",
+            )
+
+    async def _ensure_container(
+        self,
+        spec: dict,
+        node_name: str,
+        node_id: str | None = None,
+    ) -> ProcessedContainer:
+        """Acquire the shared instance for *spec* (refcounted)."""
+        processed = self._processed_for(spec, node_name)
+        existing = self._container_instances.get(processed.name)
+        if existing is not None:
+            if existing.spec_key() != processed.spec_key():
+                raise RunError(
+                    f"container name {processed.name} is already in "
+                    "use with a different spec"
+                )
+            self._container_refs[processed.name] = (
+                self._container_refs.get(processed.name, 0) + 1
+            )
+            status = await self._container_status(processed.name)
+            if status == "missing":
+                await self._create_container(processed, node_id)
+            elif status != "running":
+                code, _out, err = await self._podman(
+                    "start", processed.name, timeout=60
+                )
+                if code != 0:
+                    raise RunError(
+                        f"failed to start container "
+                        f"{processed.name}: {err.strip()[-500:]}"
+                    )
+            return existing
+        await self._create_container(processed, node_id)
+        self._container_instances[processed.name] = processed
+        self._container_refs[processed.name] = 1
+        return processed
+
+    async def _release_container(self, name: str) -> None:
+        """Drop one reference; generated stop at refcount zero."""
+        refs = self._container_refs.get(name, 0) - 1
+        if refs > 0:
+            self._container_refs[name] = refs
+            return
+        self._container_refs.pop(name, None)
+        processed = self._container_instances.pop(name, None)
+        if processed is None:
+            return
+        if processed.ephemeral:
+            await self._podman("rm", "-f", name, timeout=60)
+        else:
+            await self._podman("stop", name, timeout=60)
+
+    async def _force_remove_container(self, name: str) -> None:
+        self._container_refs.pop(name, None)
+        self._container_instances.pop(name, None)
+        try:
+            await self._podman("rm", "-f", name, timeout=60)
+        except RunError:
+            pass
+
+    async def _stop_all_containers(self) -> None:
+        for name in list(self._container_instances):
+            processed = self._container_instances[name]
+            try:
+                if processed.ephemeral:
+                    await self._podman("rm", "-f", name, timeout=60)
+                else:
+                    await self._podman("stop", name, timeout=60)
+            except RunError:
+                pass
+        self._container_instances.clear()
+        self._container_refs.clear()
+
     async def _spawn(
         self,
         command: str,
@@ -1120,6 +1310,7 @@ class Engine:
         env: dict[str, str] | None,
         sudo: bool,
         announce: bool = True,
+        container: ProcessedContainer | None = None,
     ) -> asyncio.subprocess.Process:
         merged = self._base_env()
         if env:
@@ -1151,7 +1342,10 @@ class Engine:
                 raise RunError("sudo password not supplied")
             argv = ["sudo", "-S", "-p", "", "--", "/bin/bash", "-c", command]
         else:
-            argv = ["/bin/bash", "-c", command]
+            effective = command
+            if container is not None:
+                effective = self._container_exec_text(container, command, env)
+            argv = ["/bin/bash", "-c", effective]
         proc = await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(self.config.root),
@@ -1238,11 +1432,14 @@ class Engine:
         timeout: float,
         attempts: int = 1,
         track: bool = True,
+        container: ProcessedContainer | None = None,
     ) -> int:
         """Run one foreground command, streaming output. Returns exit."""
         last_code = 1
         for attempt in range(attempts):
-            proc = await self._spawn(command, node_id, env, sudo)
+            proc = await self._spawn(
+                command, node_id, env, sudo, container=container
+            )
             self._child = proc
             self._child_owner = node_id
             if track:
@@ -1382,6 +1579,14 @@ class Engine:
         verb = "force stop requested" if force else "stop requested"
         self._mark_stopping(node, f"{verb} ({sig.name} sent)")
         self._emit("line", node_id, f"[{verb}: {sig.name} to pid {pid}]")
+        if force and node_id.startswith("fixture:"):
+            container_name = self._fixture_containers.get(
+                node_id.split(":", 1)[1]
+            )
+            if container_name:
+                asyncio.ensure_future(
+                    self._force_remove_container(container_name)
+                )
         return self._signal_group(pid, sig)
 
     def _signal_session(
@@ -1448,6 +1653,19 @@ class Engine:
 
     async def _detect_passes(self, name: str) -> bool:
         fixture = self.config.fixtures[name]
+        if fixture.get("container"):
+            # No detect= with a container: readiness is the shared
+            # container running (plus ready_wait=, owned elsewhere).
+            bg = self._bg.get(name)
+            if bg is not None and bg.returncode is None:
+                return True
+            try:
+                processed = self._processed_for(
+                    cast("dict", fixture["container"]), name
+                )
+            except RunError:
+                return False
+            return await self._container_status(processed.name) == "running"
         detect = fixture.get("detect")
         if detect is None:
             return name in self._bg
@@ -1490,6 +1708,22 @@ class Engine:
         know it is down, only that we did not start it.
         """
         fixture = self.config.fixtures[name]
+        if fixture.get("container"):
+            if await self._detect_passes(name):
+                return Status.RUNNING
+            # We may have started the container ourselves and
+            # stopped it (known stopped); a never-seen missing
+            # container might exist outside our knowledge.
+            if name in self._fixture_containers or name in self._bg_fresh:
+                return Status.STOPPED
+            try:
+                processed = self._processed_for(
+                    cast("dict", fixture["container"]), name
+                )
+            except RunError:
+                return Status.UNKNOWN
+            status = await self._container_status(processed.name)
+            return Status.STOPPED if status != "missing" else Status.UNKNOWN
         if "detect" in fixture or self._is_background(name):
             if await self._detect_passes(name):
                 return Status.RUNNING
@@ -1556,10 +1790,11 @@ class Engine:
         node_id = node.node_id
         ok = True
         teardown = fixture.get("teardown")
+        is_container = bool(fixture.get("container"))
         # Teardown is a stop in progress, not a run: STOPPING (with
         # the teardown= command or bg process as the direct proc
         # a force-stop can target) until we settle below.
-        if teardown is not None or name in self._bg:
+        if teardown is not None or name in self._bg or is_container:
             self._mark_stopping(node, "teardown running")
         if teardown is not None:
             self._emit("line", node_id, "[stopping]")
@@ -1592,7 +1827,16 @@ class Engine:
             await self._kill_group(proc)
             await proc.wait()
         self._bg_fresh.discard(name)
-        if self._is_background(name) or "detect" in fixture:
+        if is_container:
+            container_name = self._fixture_containers.pop(name, None)
+            if container_name is not None:
+                await self._release_container(container_name)
+                self._emit(
+                    "line",
+                    node_id,
+                    f"[container {container_name} stopped (generated)]",
+                )
+        if self._is_background(name) or "detect" in fixture or is_container:
             # Verify with detect=: still answering means it did not stop.
             if await self._probe_detect(name) is Status.RUNNING:
                 self._emit("line", node_id, "[still answering after teardown]")
@@ -1619,6 +1863,7 @@ class Engine:
         command: str,
         timeout: float,
         fail_fast: asyncio.Task | None,
+        container: ProcessedContainer | None = None,
     ) -> bool:
         """Poll a ready_wait probe until it passes (old wget poll).
 
@@ -1630,8 +1875,13 @@ class Engine:
         while time.monotonic() < deadline:
             if fail_fast is not None and fail_fast.done():
                 return True  # main work finished; let caller judge
+            shell_text = command
+            if container is not None:
+                shell_text = self._container_exec_text(
+                    container, command, self._fixture_env(name)
+                )
             proc = await asyncio.create_subprocess_shell(
-                command,
+                shell_text,
                 cwd=str(self.config.root),
                 env={**self._base_env(), **self._fixture_env(name)},
                 stdout=asyncio.subprocess.DEVNULL,
@@ -1690,12 +1940,21 @@ class Engine:
             detect_timeout = float(
                 fixture.get("detect_timeout", DEFAULT_DETECT_TIMEOUT)
             )
+            ready_container: ProcessedContainer | None = None
+            if fixture.get("container"):
+                try:
+                    ready_container = self._processed_for(
+                        cast("dict", fixture["container"]), name
+                    )
+                except RunError:
+                    ready_container = None
             ready_task = asyncio.create_task(
                 self._poll_ready(
                     name,
                     command_text(ready_wait_cmd),  # type: ignore[arg-type]
                     detect_timeout,
                     work_task,
+                    container=ready_container,
                 )
             )
             self._emit(
@@ -1750,6 +2009,12 @@ class Engine:
         either kind.
         """
         node_id = node.node_id
+        processed: ProcessedContainer | None = None
+        if fixture.get("container"):
+            processed = await self._ensure_container(
+                cast("dict", fixture["container"]), name, node_id
+            )
+            self._fixture_containers[name] = processed.name
         run = fixture.get("run")
         if run is not None:
             code = await self._run_command(
@@ -1759,6 +2024,7 @@ class Engine:
                 command_sudo(run),
                 float(fixture.get("timeout", DEFAULT_TIMEOUT)),
                 attempts=SUDO_MAX_ATTEMPTS if command_sudo(run) else 1,
+                container=processed,
             )
             if code != 0:
                 # A requested stop is not a failure: settle
@@ -1789,6 +2055,7 @@ class Engine:
                 node_id,
                 self._fixture_env(name),
                 command_sudo(background),
+                container=processed,
             )
             self._bg[name] = proc
             self._note_process(node_id, proc.pid)
@@ -2234,7 +2501,10 @@ class Engine:
         return candidates[0]
 
     async def _run_cleanup_locked(
-        self, group_name: str, sessionid: str
+        self,
+        group_name: str,
+        sessionid: str,
+        container: ProcessedContainer | None = None,
     ) -> None:
         group = self.config.groups[group_name]
         cleanup = group.get("cleanup")
@@ -2249,6 +2519,7 @@ class Engine:
             self._group_env(group_name),
             command_sudo(cleanup),
             float(group.get("timeout", DEFAULT_TIMEOUT)),
+            container=container,
         )
 
     async def _run_tests_locked(
@@ -2264,6 +2535,13 @@ class Engine:
         group_node = self.nodes[f"group:{group_name}"]
         timeout = float(group.get("timeout", DEFAULT_TIMEOUT))
         sessionid = self._new_run_sessionid()
+        processed: ProcessedContainer | None = None
+        if group.get("container"):
+            processed = await self._ensure_container(
+                cast("dict", group["container"]),
+                group_name,
+                group_node.node_id,
+            )
         env = self._group_env(group_name)
         all_files = (
             files if files is not None else self.config.group_files(group)
@@ -2286,7 +2564,13 @@ class Engine:
         ok = True
         try:
             ok = await self._run_group_body(
-                group_name, all_files, files, timeout, env, sessionid
+                group_name,
+                all_files,
+                files,
+                timeout,
+                env,
+                sessionid,
+                container=processed,
             )
         finally:
             if watcher is not None:
@@ -2296,13 +2580,17 @@ class Engine:
                 except (TimeoutError, asyncio.CancelledError):
                     watcher.cancel()
             try:
-                await self._run_cleanup_locked(group_name, sessionid)
+                await self._run_cleanup_locked(
+                    group_name, sessionid, container=processed
+                )
             except Exception as error:  # noqa: BLE001 - settle below regardless
                 self._emit(
                     "line",
                     f"group:{group_name}",
                     f"[cleanup failed] {error}",
                 )
+            if processed is not None:
+                await self._release_container(processed.name)
             # Files the reporter never mentioned (no reportlog_file,
             # or the run died early) keep their queued/begin state;
             # clear leftovers so the tree never sticks on "pending".
@@ -2327,6 +2615,7 @@ class Engine:
         timeout: float,
         env: dict[str, str],
         sessionid: str,
+        container: ProcessedContainer | None = None,
     ) -> bool:
         group = self.config.groups[group_name]
         group_node = self.nodes[f"group:{group_name}"]
@@ -2348,6 +2637,7 @@ class Engine:
                     command_sudo(run_many),
                     timeout,
                     attempts=SUDO_MAX_ATTEMPTS if command_sudo(run_many) else 1,
+                    container=container,
                 )
             except Exception:
                 # e.g. sudo refused: settle instead of stranding
@@ -2382,7 +2672,12 @@ class Engine:
                     )
                     try:
                         code = await self._run_command(
-                            command, tid, env, command_sudo(run_one), timeout
+                            command,
+                            tid,
+                            env,
+                            command_sudo(run_one),
+                            timeout,
+                            container=container,
                         )
                     except Exception:
                         # Settle the file (and below, the group)
@@ -2552,6 +2847,7 @@ class Engine:
         self._bg.clear()
         for session_id in list(self.sessions):
             await self.stop_session(session_id)
+        await self._stop_all_containers()
         self.clear_sudo_password()
         if self._sampler_task is not None:
             self._sampler_task.cancel()
@@ -2730,6 +3026,21 @@ class Engine:
             return 0
         text = command_text(command)
         sudo = command_sudo(command)
+        processed: ProcessedContainer | None = None
+        if action.get("container"):
+            try:
+                processed = await self._ensure_container(
+                    cast("dict", action["container"]),
+                    Config.action_suffix(action),
+                    session.session_id,
+                )
+            except (RunError, OSError) as error:
+                line = f"[error] {error}"
+                if capture_lines is not None:
+                    capture_lines.append(line)
+                else:
+                    self._emit("line", session.session_id, line)
+                return 1
         proc: asyncio.subprocess.Process | None = None
         drain: asyncio.Task[None] | None = None
         try:
@@ -2739,6 +3050,7 @@ class Engine:
                 self._action_env(action),
                 sudo,
                 announce=capture_lines is None,
+                container=processed,
             )
         except (RunError, OSError) as error:
             line = f"[error] {error}"
@@ -2774,6 +3086,11 @@ class Engine:
             if drain is not None and not drain.done():
                 drain.cancel()
             session.procs.discard(proc)
+            if processed is not None:
+                try:
+                    await self._release_container(processed.name)
+                except Exception:  # noqa: BLE001 - shutdown sweeps any leak
+                    pass
         assert code is not None
         return code
 
@@ -2805,7 +3122,23 @@ class Engine:
             self._emit(
                 "line", node_id, f"$ {command}" + ("  [sudo]" if sudo else "")
             )
-            await self._start_pty_session(session, command, env, sudo)
+            pty_container: ProcessedContainer | None = None
+            if action.get("container"):
+                pty_container = await self._ensure_container(
+                    cast("dict", action["container"]),
+                    Config.action_suffix(action),
+                    node_id,
+                )
+                session.container_name = pty_container.name
+            try:
+                await self._start_pty_session(
+                    session, command, env, sudo, container=pty_container
+                )
+            except Exception:
+                if pty_container is not None:
+                    session.container_name = None
+                    await self._release_container(pty_container.name)
+                raise
         else:
             session.task = asyncio.create_task(
                 self._run_pipe_session(session, action)
@@ -2818,6 +3151,7 @@ class Engine:
         command: str,
         env: dict[str, str],
         sudo: bool,
+        container: ProcessedContainer | None = None,
     ) -> None:
         master_fd, slave_fd = pty.openpty()
         merged = self._base_env()
@@ -2833,7 +3167,12 @@ class Engine:
             # Password is written to the PTY master below (stdin).
             session._pending_password = password
         else:
-            argv = ["/bin/bash", "-c", command]
+            effective = command
+            if container is not None:
+                effective = self._container_exec_text(
+                    container, command, env, interactive=True
+                )
+            argv = ["/bin/bash", "-c", effective]
         pid = os.fork()
         if pid == 0:  # child: new session, slave as controlling tty
             try:
@@ -2923,6 +3262,15 @@ class Engine:
     def _finish_session(self, session: ActionSession, code: int) -> None:
         if session.ended_at is not None:
             return
+        if session.container_name is not None:
+            container_name = session.container_name
+            session.container_name = None
+            try:
+                asyncio.get_running_loop().create_task(
+                    self._release_container(container_name)
+                )
+            except RuntimeError:
+                pass
         self._stop_requested.discard(session.session_id)
         session.ended_at = time.monotonic()
         session.exit_code = code

@@ -115,7 +115,7 @@ build-backend = "uv_build"
 wheel-exclude = ["*.dev.excalidraw.svg", "**/.ruff_cache",
 "**/src/rust/**", "plugin.debug.wasm"]
 module-root=""
-module-name=["kaithem", "kaithem_cli", "wasm_kegs"]
+module-name=["kaithem", "kaithem_cli", "wasm_kegs", "cooperskeep_bridge"]
 
 [tool.uv]
 exclude-newer = "3 days"
@@ -128,6 +128,7 @@ required-environments=[
 
 [project.scripts]
 "kaithem" = "kaithem:__main__"
+"cooperskeep-bridge" = "cooperskeep_bridge.cli:main"
 "kaithem-cli" = "kaithem_cli.cli:main"
 "kaithem-keg-sdk" = "wasm_kegs.sdk:main"
 

@@ -1,0 +1,22 @@
+#!/usr/bin/env -S uv run --script
+# SPDX-License-Identifier: GPL-3.0-or-later
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["textual>=8", "pyte>=0.8"]
+# ///
+"""CoopersKeep Bridge entry point: TUI by default, CLI subcommands.
+
+Run via ``uv run scripts/cooperskeep-bridge ...`` or directly
+(``scripts/cooperskeep-bridge``); uv provisions textual from the
+PEP 723 header above.  See bridge.toml and cooperskeep_bridge/.
+"""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from cooperskeep_bridge.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

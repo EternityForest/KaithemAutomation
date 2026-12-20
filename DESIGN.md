@@ -97,19 +97,27 @@ These are always there. They load like plugins, but may access private internal 
 
 ### Container apps
 
-A container app's scripts are lists of command steps that run in series.
-Each step runs with `podman exec` in a reusable "keepalive" container, and steps that use the same image share that container.
+Container apps and the bridge test runner share one TOML dialect
+and one parser (`cooperskeep_bridge`): fixtures, actions, pages,
+runners, mains and container specs. Container apps are the same
+config in a restricted mode: no sudo, no shell-evaluated global
+env, and every command must run in a container.
 
-A container name is `capp-` plus the first 12 hex digits of
-`sha256(owner_id + "\n" + resolved_image)`, where `resolved_image` is
-`podman_util.resolve_image_name(image)`. The owner id is
-`app:<module>:<resource>` for an app's dev runtime and
-`instance:<module>:<resource>` for an instance. Within one app every
-command using the same image lands in one container, while a different
-image gets its own.
+A node's container spec (table, `[container.NAME]` string ref, or
+the implicit `[container.default]`) is processed once into podman
+flags/options by `cooperskeep_bridge.container`. All of a node's
+commands `podman exec` into one shared keepalive instance named
+`<project>-<node>` (project = the instance/app name, always
+overridden programmatically), created through `podman_util`.
+`/app` and `/data` are explicit binds in the spec (`/data` via
+`${KAITHEM_CONTAINER_DATA_DIR}`); `/ipc` is always injected.
+Shutdown is generated from the spec: stop, or remove when
+`ephemeral`. Auto-started entries are `[[main]]` (webserver =
+fixture + port proxy, staticfiles = directory, daemon = fixture).
 
-Containers are only stopped and started, never
-recreated, so the writable layer survives a stop/start cycle but is never shared between different apps or instances.
+The bridge engine drives the same parsed nodes on the host with
+raw podman (user environment as baseline); container apps drive
+them through `podman_util` with only explicit environment.
 
 
 

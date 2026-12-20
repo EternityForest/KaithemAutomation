@@ -7,6 +7,7 @@
 
 * {
   margin: 0;
+  corner-shape: var(--corner-shape);
 }
 
 @font-face {
@@ -132,6 +133,8 @@ dd {
   --border-style: solid;
   --border-radius: 0.6rem;
   --border-width: 1px;
+  --corner-shape: squircle;
+  --box-corner-shape: var(--corner-shape);
 
   --border: var(--border-width) var(--border-style) var(--border-color);
   /*Inputs, buttons, etc*/
@@ -640,6 +643,7 @@ select,
 textarea,
 input {
   border-radius: var(--control-border-radius);
+  
   border-color: var(--control-border-color);
   font-family: var(--control-font);
   border-width: var(--control-border-width);
@@ -705,16 +709,20 @@ textarea {
 fieldset {
   border: var(--control-border-width) solid var(--control-border-color);
   border-radius: var(--border-radius);
+  
+
 }
 
 /*Border radius looks bad if it's smashed right up close to containing box and not the same radius*/
 header > * {
   border-radius: var(--border-radius);
+  
 }
 
 p,
 div {
   border-color: var(--border-color);
+  
 }
 
 /********************Basic Layout******************************/
@@ -784,6 +792,8 @@ header,
 footer {
   width: 100%;
   box-sizing: border-box;
+  corner-shape: inherit;
+  padding-inline-start: max(var(--border-radius),var(--padding));
   margin: 0px;
   flex-grow: 0;
   min-height: var(--control-height);
@@ -1190,6 +1200,7 @@ details :only-child {
   flex-grow: 1;
   flex-basis: min-content;
   box-shadow: var(--window-box-shadow);
+  corner-shape: var(--box-corner-shape);
   break-inside: avoid;
 }
 

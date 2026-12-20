@@ -10,8 +10,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from testrunner.config import Config, ConfigError  # noqa: E402
-from testrunner.engine import Engine, Status  # noqa: E402
+from cooperskeep_bridge.config import Config, ConfigError  # noqa: E402
+from cooperskeep_bridge.engine import Engine, Status  # noqa: E402
 
 FAKE_TOML = """
 [fixtures.base]
@@ -245,11 +245,11 @@ run_one = { cmd = "echo as-root %f", sudo = "root" }
 @pytest.mark.asyncio
 async def test_tui_stranded_running_node_offers_run(tmp_path: Path) -> None:
     """Safety net: RUNNING test/group node + idle engine -> Run buttons."""
-    from testrunner.app import TestRunnerApp
+    from cooperskeep_bridge.app import BridgeApp
 
     config = _write(tmp_path)
     engine = Engine(config)
-    app = TestRunnerApp(engine)
+    app = BridgeApp(engine)
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.pause()
         assert await engine.run_groups(["echo"]) is True
@@ -341,11 +341,11 @@ run = { cmd = "echo as-root", sudo = "root" }
 
 @pytest.mark.asyncio
 async def test_tui_pilot(tmp_path: Path) -> None:
-    from testrunner.app import TestRunnerApp
+    from cooperskeep_bridge.app import BridgeApp
 
     config = _write(tmp_path)
     engine = Engine(config)
-    app = TestRunnerApp(engine)
+    app = BridgeApp(engine)
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.pause()
         assert app.query_one("#tree") is not None
@@ -362,7 +362,7 @@ async def test_tui_pilot(tmp_path: Path) -> None:
         await pilot.pause()
         # No R/t/p single-letter bindings and no Footer any more:
         # those actions are reached via their inspector buttons.
-        keys = {key for key, _action, _desc in TestRunnerApp.BINDINGS}
+        keys = {key for key, _action, _desc in BridgeApp.BINDINGS}
         assert keys.isdisjoint({"R", "t", "p"})
         with pytest.raises(Exception):
             app.query_one("Footer")
@@ -461,11 +461,11 @@ async def test_interactive_sessions_simultaneous(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_tui_actions_and_closed_trees(tmp_path: Path) -> None:
-    from testrunner.app import TestRunnerApp
+    from cooperskeep_bridge.app import BridgeApp
 
     config = _write(tmp_path)
     engine = Engine(config)
-    app = TestRunnerApp(engine)
+    app = BridgeApp(engine)
     async with app.run_test(size=(140, 45)) as pilot:
         await pilot.pause()
         # Subtrees start closed.
@@ -561,7 +561,7 @@ def test_base_env_defaults(tmp_path: Path, monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_pending_instant_and_failed(tmp_path: Path) -> None:
-    from testrunner.engine import Status
+    from cooperskeep_bridge.engine import Status
 
     config = _write(
         tmp_path,
@@ -622,11 +622,11 @@ run_one = "echo %f"
 depends = "slow"
 """,
     )
-    from testrunner.app import TestRunnerApp
-    from testrunner.engine import Status
+    from cooperskeep_bridge.app import BridgeApp
+    from cooperskeep_bridge.engine import Status
 
     engine = Engine(config)
-    app = TestRunnerApp(engine)
+    app = BridgeApp(engine)
     async with app.run_test(size=(140, 40)) as pilot:
         await pilot.pause()
         app._select_node("group:g")
@@ -656,12 +656,13 @@ run_one = "echo %f"
 depends = "slow"
 """,
     )
-    from testrunner.app import PendingModal, TestRunnerApp
-    from testrunner.engine import Status
     from textual.widgets import Button, Static
 
+    from cooperskeep_bridge.app import BridgeApp, PendingModal
+    from cooperskeep_bridge.engine import Status
+
     engine = Engine(config)
-    app = TestRunnerApp(engine)
+    app = BridgeApp(engine)
     async with app.run_test(size=(140, 40)) as pilot:
         await pilot.pause()
         button = app.query_one("#btn-pending", Button)
@@ -728,7 +729,7 @@ run = "python3 big.py"
 
 @pytest.mark.asyncio
 async def test_report_watcher_and_cleanup(tmp_path: Path) -> None:
-    from testrunner.engine import Status
+    from cooperskeep_bridge.engine import Status
 
     (tmp_path / "emit_report.py").write_text(
         "import json, os, time\n"
@@ -785,7 +786,7 @@ cleanup = "touch cleanup-sleep.txt"
 
 
 def test_sessionid_expansion(tmp_path: Path) -> None:
-    from testrunner.config import Config as _Config
+    from cooperskeep_bridge.config import Config as _Config
 
     config = _write(
         tmp_path,
@@ -805,7 +806,7 @@ run_many = "echo %sessionid %s %%"
 
 def test_reportlog_flag_spelling() -> None:
     """pytest-reportlog's option is --report-log, not --reportlog."""
-    text = (Path(__file__).resolve().parents[3] / "tests.toml").read_text()
+    text = (Path(__file__).resolve().parents[2] / "bridge.toml").read_text()
     assert (
         "--report-log /dev/shm/kaithem-reports/pytest-%sessionid.jsonl" in text
     )
@@ -833,7 +834,7 @@ def test_page_link_resolution(tmp_path: Path) -> None:
     (tmp_path / "code" / "notes.md").write_text("# Notes\n")
     (tmp_path / "tests.toml").write_text("")
     config = Config(tmp_path / "tests.toml")
-    from testrunner.config import PageDef
+    from cooperskeep_bridge.config import PageDef
 
     page: PageDef = {"page": "Totally/Different/Shortcut", "path": "guide"}
     # Dir without regard to shortcut: index.md wins.
@@ -841,10 +842,10 @@ def test_page_link_resolution(tmp_path: Path) -> None:
     page2: PageDef = {"page": "Shortcut", "path": "code/notes.md"}
     assert config.resolve_page_file(page2) == tmp_path / "code" / "notes.md"
     # Links resolve from the real file's directory, not the shortcut.
-    from testrunner.app import TestRunnerApp
+    from cooperskeep_bridge.app import BridgeApp
 
     engine = Engine(config)
-    app = TestRunnerApp(engine)
+    app = BridgeApp(engine)
     app._current_page_file = tmp_path / "guide" / "index.md"
     assert (
         app._resolve_markdown_link("../code/notes.md")
@@ -854,7 +855,11 @@ def test_page_link_resolution(tmp_path: Path) -> None:
 
 
 def test_proc_stats_aggregation() -> None:
-    from testrunner.engine import descendant_pids, pid_stats, stats_for_root
+    from cooperskeep_bridge.engine import (
+        descendant_pids,
+        pid_stats,
+        stats_for_root,
+    )
 
     mine = pid_stats(os.getpid())
     assert mine.processes == 1
@@ -891,7 +896,7 @@ run = "python3 writer.py"
 
 
 def test_parse_ss_loopback_split() -> None:
-    from testrunner.engine import parse_ss
+    from cooperskeep_bridge.engine import parse_ss
 
     def conn(
         local: str, peer: str, pid: int | None, sent: int, recv: int
@@ -931,7 +936,7 @@ def test_parse_ss_loopback_split() -> None:
 
 def test_sample_node_accumulates(tmp_path: Path) -> None:
     """First tick counts full counters; later ticks add only deltas."""
-    from testrunner.engine import SocketStat, _Metrics
+    from cooperskeep_bridge.engine import SocketStat, _Metrics
 
     engine = Engine(_write(tmp_path))
     node_id = "group:sample"
@@ -968,7 +973,7 @@ async def test_no_detect_inline_fixture_considered_started(
     tmp_path: Path,
 ) -> None:
     """No detect=: RUNNING once run= completes, across scans."""
-    from testrunner.engine import Status
+    from cooperskeep_bridge.engine import Status
 
     config = _write(
         tmp_path,
@@ -1008,7 +1013,7 @@ async def test_inline_detect_scan_and_reuse(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Inline fixture with detect= (bt-style bluetoothctl probe)."""
-    from testrunner.engine import Status
+    from cooperskeep_bridge.engine import Status
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -1070,7 +1075,7 @@ depends = "fakebt"
 
 
 def test_real_bt_fixture_detect_uses_bluetoothctl() -> None:
-    text = (Path(__file__).resolve().parents[3] / "tests.toml").read_text()
+    text = (Path(__file__).resolve().parents[2] / "bridge.toml").read_text()
     bt_section = text.split("[fixtures.bt]")[1].split("[fixtures.")[0]
     assert "detect =" in bt_section
     assert "bluetoothctl list" in bt_section
@@ -1081,7 +1086,7 @@ def test_real_bt_fixture_detect_uses_bluetoothctl() -> None:
 @pytest.mark.asyncio
 async def test_run_many_test_node_live_stats(tmp_path: Path) -> None:
     """run_many: a RUNNING test file shares the group child's stats."""
-    from testrunner.engine import Status
+    from cooperskeep_bridge.engine import Status
 
     (tmp_path / "busy.py").write_text(
         "import time\nt = time.time()\nwhile time.time() - t < 20:\n    pass\n"
@@ -1158,8 +1163,8 @@ async def test_sampler_proc_metrics_not_gated_by_ss(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """CPU/RAM update on the /proc tick even if ss is slow."""
-    import testrunner.engine as engine_module
-    from testrunner.engine import _Metrics
+    import cooperskeep_bridge.engine as engine_module
+    from cooperskeep_bridge.engine import _Metrics
 
     engine = Engine(_write(tmp_path))
     node_id = "group:echo"
@@ -1201,10 +1206,10 @@ page = "Guide/Notes shortcut"
 path = "help/notes.md"
 """,
     )
-    from testrunner.app import TestRunnerApp
+    from cooperskeep_bridge.app import BridgeApp
 
     engine = Engine(config)
-    app = TestRunnerApp(engine)
+    app = BridgeApp(engine)
     async with app.run_test(size=(140, 40)) as pilot:
         await pilot.pause()
         assert "page:Guide" in app._tree_nodes
@@ -1276,11 +1281,12 @@ async def test_tui_dashboard_live_log_flush(tmp_path: Path) -> None:
     never updated live.
     """
     config = _write(tmp_path)
-    from testrunner.app import TestRunnerApp
     from textual.widgets import Log
 
+    from cooperskeep_bridge.app import BridgeApp
+
     engine = Engine(config)
-    app = TestRunnerApp(engine)
+    app = BridgeApp(engine)
     async with app.run_test(size=(140, 40)) as pilot:
         await pilot.pause()
         assert app._selected == "dashboard"
@@ -1317,11 +1323,12 @@ page = "Guide"
 path = "help.md"
 """,
     )
-    from testrunner.app import TestRunnerApp
     from textual.containers import VerticalScroll
 
+    from cooperskeep_bridge.app import BridgeApp
+
     engine = Engine(config)
-    app = TestRunnerApp(engine)
+    app = BridgeApp(engine)
     async with app.run_test(size=(140, 40)) as pilot:
         await pilot.pause()
         app._select_node("page:Guide")
@@ -1344,11 +1351,12 @@ async def test_tui_console_scrollback(tmp_path: Path) -> None:
     scrolled-off lines were gone and there was nothing to scroll.
     """
     config = _write(tmp_path)
-    from testrunner.app import TestRunnerApp
     from textual.widgets import RichLog
 
+    from cooperskeep_bridge.app import BridgeApp
+
     engine = Engine(config)
-    app = TestRunnerApp(engine)
+    app = BridgeApp(engine)
     async with app.run_test(size=(140, 40)) as pilot:
         await pilot.pause()
         app._select_node("action:Foo/Bar Baz/Cat")
@@ -1430,7 +1438,7 @@ def _pytest_event(
 @pytest.mark.asyncio
 async def test_sticky_failure_teardown_pass(tmp_path: Path) -> None:
     """Regression: teardown=passed must not erase call=failed."""
-    from testrunner.engine import ReportTally, Status
+    from cooperskeep_bridge.engine import ReportTally, Status
 
     config = _write(tmp_path)
     engine = Engine(config)
@@ -1476,7 +1484,7 @@ async def test_sticky_failure_teardown_pass(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_report_watcher_e2e_sticky(tmp_path: Path) -> None:
     """Watcher path: emitted events for a failing pytest file."""
-    from testrunner.engine import Status
+    from cooperskeep_bridge.engine import Status
 
     (tmp_path / "emit2.py").write_text(
         "import os\n"
@@ -1517,7 +1525,7 @@ reportlog_file = "{report}"
 
 @pytest.mark.asyncio
 async def test_single_fixture_start_stop(tmp_path: Path) -> None:
-    from testrunner.engine import Status
+    from cooperskeep_bridge.engine import Status
 
     config = _write(
         tmp_path,
@@ -1563,10 +1571,10 @@ page = "Guide"
 path = "help"
 """,
     )
-    from testrunner.app import TestRunnerApp
+    from cooperskeep_bridge.app import BridgeApp
 
     engine = Engine(config)
-    app = TestRunnerApp(engine)
+    app = BridgeApp(engine)
 
     def labels() -> list[str]:
         from textual.widgets import Button
@@ -1667,11 +1675,12 @@ async def test_button_visibility_while_running(
 run = "sleep 30"
 """,
     )
-    from testrunner.app import TestRunnerApp
     from textual.widgets import Button
 
+    from cooperskeep_bridge.app import BridgeApp
+
     engine = Engine(config)
-    app = TestRunnerApp(engine)
+    app = BridgeApp(engine)
 
     def labels() -> list[str]:
         return [
@@ -1721,7 +1730,7 @@ async def test_ready_wait_parallel_gate(tmp_path: Path) -> None:
     """ready_wait polls in parallel with start; tests wait for both."""
     import time as _time
 
-    from testrunner.engine import Status
+    from cooperskeep_bridge.engine import Status
 
     (tmp_path / "serve.py").write_text(
         "import time\n"
@@ -1758,7 +1767,7 @@ depends = "svc"
 @pytest.mark.asyncio
 async def test_ready_wait_runonly_and_timeout(tmp_path: Path) -> None:
     """Run-only fixture: ready_wait gates after run; timeout fails."""
-    from testrunner.engine import Status
+    from cooperskeep_bridge.engine import Status
 
     config = _write(
         tmp_path,
@@ -1795,9 +1804,10 @@ def test_vt_row_text_styles() -> None:
 
     import pyte
     from rich.style import Style
-    from testrunner.app import TestRunnerApp, _key_to_ansi, _rich_color
     from textual.content import Content
     from textual.events import Key
+
+    from cooperskeep_bridge.app import BridgeApp, _key_to_ansi, _rich_color
 
     screen = pyte.Screen(60, 3)
     stream = pyte.ByteStream(screen)
@@ -1810,7 +1820,7 @@ def test_vt_row_text_styles() -> None:
         b"\x1b[3mital\x1b[0m "
         b"\x1b[48;5;240mbg\x1b[0m end"
     )
-    text = cast(Content, TestRunnerApp._vt_row_text(screen.buffer[0]))  # noqa: SLF001
+    text = cast(Content, BridgeApp._vt_row_text(screen.buffer[0]))  # noqa: SLF001
     plain = str(text)
     # Regression: assemble tuples are (text, style) — the visible
     # text is the program output, never the style specs.
@@ -1839,14 +1849,14 @@ def test_vt_row_text_styles() -> None:
     # with a reversed space when past the last written cell.
     cursor_text = cast(
         Content,
-        TestRunnerApp._vt_row_text(screen.buffer[0], cursor_x=6),  # noqa: SLF001
+        BridgeApp._vt_row_text(screen.buffer[0], cursor_x=6),  # noqa: SLF001
     )
     assert str(cursor_text).rstrip() == plain.rstrip()
     assert str(cursor_text)[6] == "b"
     assert "reverse" in _span_at(cursor_text, 6)
     past_text = cast(
         Content,
-        TestRunnerApp._vt_row_text(screen.buffer[0], cursor_x=45),  # noqa: SLF001
+        BridgeApp._vt_row_text(screen.buffer[0], cursor_x=45),  # noqa: SLF001
     )
     past_plain = str(past_text)
     assert len(past_plain) == 46 and past_plain[45] == " "
@@ -1888,11 +1898,12 @@ cmd = "python3 -u echoer.py"
 interactive = true
 """,
     )
-    from testrunner.app import TestRunnerApp
     from textual.widgets import RichLog
 
+    from cooperskeep_bridge.app import BridgeApp
+
     engine = Engine(config)
-    app = TestRunnerApp(engine)
+    app = BridgeApp(engine)
     async with app.run_test(size=(140, 40)) as pilot:
         await pilot.pause()
         app._select_node("action:Echoer")
@@ -1958,7 +1969,7 @@ interactive = true
 @pytest.mark.asyncio
 async def test_fixture_log_tail_on_early_exit(tmp_path: Path) -> None:
     """Dead-on-start fixture: its log_file tail lands in the node log."""
-    from testrunner.engine import Status
+    from cooperskeep_bridge.engine import Status
 
     (tmp_path / "crash.py").write_text(
         "import sys\n"
@@ -1996,14 +2007,14 @@ def test_playwright_reporter_wiring() -> None:
     (MODULE_NOT_FOUND), and repeated --reporter flags keep only
     the last one — so no file_done events for live status.
     """
-    text = (Path(__file__).resolve().parents[3] / "tests.toml").read_text()
+    text = (Path(__file__).resolve().parents[2] / "bridge.toml").read_text()
     assert "--reporter=./playwright/status-reporter.ts" in text
     assert "--reporter=./status-reporter.ts" not in text
     assert "--reporter=./playwright/status-reporter.ts,html" in text
     assert "--reporter=html" not in text
     # Reporter file must exist at the path the TOML names.
     reporter = (
-        Path(__file__).resolve().parents[3]
+        Path(__file__).resolve().parents[2]
         / "playwright"
         / "status-reporter.ts"
     )
@@ -2013,7 +2024,7 @@ def test_playwright_reporter_wiring() -> None:
 @pytest.mark.asyncio
 async def test_playwright_file_done_live_e2e(tmp_path: Path) -> None:
     """Watcher flips a playwright file node mid-run from file_done."""
-    from testrunner.engine import Status
+    from cooperskeep_bridge.engine import Status
 
     (tmp_path / "playwright").mkdir()
     (tmp_path / "playwright" / "a.spec.ts").write_text("// a")
@@ -2084,7 +2095,7 @@ def test_detect_allowed_on_inline(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_start_stop_rescans_all(tmp_path: Path) -> None:
     """Stopping one fixture re-probes others that depend on it."""
-    from testrunner.engine import Status
+    from cooperskeep_bridge.engine import Status
 
     linked = tmp_path / "linked.flag"
     config = _write(
@@ -2184,9 +2195,9 @@ interactive = true
         return orig(node_id)
 
     monkeypatch.setattr(engine, "node_stats", counting)
-    from testrunner.app import TestRunnerApp
+    from cooperskeep_bridge.app import BridgeApp
 
-    app = TestRunnerApp(engine)
+    app = BridgeApp(engine)
     first = app._cached_stats(sid)  # noqa: SLF001
     assert first is not None
     assert app._cached_stats(sid) is first  # noqa: SLF001
@@ -2221,11 +2232,12 @@ cmd = "python3 -u echoer.py"
 interactive = true
 """,
     )
-    from testrunner.app import ConfirmModal, TestRunnerApp
     from textual.widgets import Button
 
+    from cooperskeep_bridge.app import BridgeApp, ConfirmModal
+
     engine = Engine(config)
-    app = TestRunnerApp(engine)
+    app = BridgeApp(engine)
     async with app.run_test(size=(140, 40)) as pilot:
         await pilot.pause()
         app._select_node("action:Echoer")
@@ -2432,7 +2444,7 @@ async def test_hung_inline_fixture_request_then_force_stop(
     tmp_path: Path,
 ) -> None:
     """STARTING inline fixture: TERM ignored -> STOPPING -> KILL."""
-    from testrunner.engine import Status
+    from cooperskeep_bridge.engine import Status
 
     config = _write(
         tmp_path,
@@ -2469,7 +2481,7 @@ depends = "hung"
 @pytest.mark.asyncio
 async def test_hung_background_fixture_force_stop(tmp_path: Path) -> None:
     """STARTING background fixture (detect never passes): kill -9."""
-    from testrunner.engine import RunError, Status
+    from cooperskeep_bridge.engine import RunError, Status
 
     config = _write(
         tmp_path,
@@ -2507,7 +2519,7 @@ async def test_ready_background_death_detected_by_watcher(
     """A ready bg process killed externally must not stay RUNNING."""
     import signal as _signal
 
-    from testrunner.engine import Status
+    from cooperskeep_bridge.engine import Status
 
     config = _write(
         tmp_path,
@@ -2536,7 +2548,7 @@ async def test_spawn_failure_does_not_strand_starting(
     tmp_path: Path, monkeypatch
 ) -> None:
     """A bring-up raising before spawn settles FAILED, not STARTING."""
-    from testrunner.engine import Status
+    from cooperskeep_bridge.engine import Status
 
     config = _write(
         tmp_path,
@@ -2566,8 +2578,8 @@ async def test_tui_hung_fixture_stop_and_force_buttons(
 
     In STOPPING only Force-stop remains; label shows stopping.
     """
-    from testrunner.app import TestRunnerApp
-    from testrunner.engine import Status
+    from cooperskeep_bridge.app import BridgeApp
+    from cooperskeep_bridge.engine import Status
 
     config = _write(
         tmp_path,
@@ -2581,7 +2593,7 @@ depends = "hung"
 """,
     )
     engine = Engine(config)
-    app = TestRunnerApp(engine)
+    app = BridgeApp(engine)
     try:
         async with app.run_test(size=(140, 40)) as pilot:
             await pilot.pause()
@@ -2614,11 +2626,11 @@ depends = "hung"
 
 
 def test_ported_makefile_actions_and_env(monkeypatch) -> None:
-    """Root tests.toml: [env] ported vars + included Makefile actions."""
-    root = Path(__file__).resolve().parents[3]
+    """Root bridge.toml: [env] ported vars + included Makefile actions."""
+    root = Path(__file__).resolve().parents[2]
     for key in ("ROOT_DIR", "DOCKER_BUILD_DIR", "KAITHEM_VERSION"):
         monkeypatch.delenv(key, raising=False)
-    config = Config(root / "tests.toml")
+    config = Config(root / "bridge.toml")
     assert config.global_env["ROOT_DIR"] == str(root)
     assert config.global_env["DOCKER_BUILD_DIR"] == str(root / "docker-build")
     assert config.global_env["KAITHEM_VERSION"]
@@ -2728,7 +2740,7 @@ async def _wait_session_ended(session, timeout: float = 15.0) -> None:
 @pytest.mark.asyncio
 async def test_includes_sequential_streamed_and_abort(tmp_path: Path) -> None:
     """includes= steps stream into the one session log, in order."""
-    from testrunner.engine import Status
+    from cooperskeep_bridge.engine import Status
 
     config = _write(
         tmp_path,
@@ -2906,7 +2918,7 @@ async def test_stop_and_force_cancel_all_session_steps(
     tmp_path: Path,
 ) -> None:
     """stop_session/force-stop cancel every parallel step task."""
-    from testrunner.engine import Status
+    from cooperskeep_bridge.engine import Status
 
     config = _write(
         tmp_path,
@@ -2975,7 +2987,7 @@ cmd = "echo never-force"
 @pytest.mark.asyncio
 async def test_tui_composite_action_summary(tmp_path: Path) -> None:
     """Inspector handles cmd-less composites and lists their refs."""
-    from testrunner.app import TestRunnerApp
+    from cooperskeep_bridge.app import BridgeApp
 
     config = _write(
         tmp_path,
@@ -2991,7 +3003,7 @@ preconditions = ["Step"]
 """,
     )
     engine = Engine(config)
-    app = TestRunnerApp(engine)
+    app = BridgeApp(engine)
     try:
         async with app.run_test(size=(140, 40)) as pilot:
             await pilot.pause()

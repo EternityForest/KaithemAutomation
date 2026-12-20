@@ -181,7 +181,7 @@ bluetooth-virtual-teardown: # Remove virtual controllers and their settings
 
 .PHONY: dev-run-bluetooth-test
 dev-run-bluetooth-test: # Run only the Bluetooth console Playwright test
-	@scripts/run-tests run playwright-bluetooth
+	@scripts/cooperskeep-bridge run playwright-bluetooth
 
 
 # Visual test dashboard (Textual TUI). Fixtures stay up after a run
@@ -192,18 +192,18 @@ dev-run-tests-ui: export IMAGE_PREFIX=localhost:5000/
 
 .PHONY: dev-run-tests-ui
 dev-run-tests-ui: # Open the test-runner TUI
-	@scripts/run-tests
+	@scripts/cooperskeep-bridge
 
 dev-teardown-test-fixtures: export IMAGE_PREFIX=localhost:5000/
 
 .PHONY: dev-teardown-test-fixtures
 dev-teardown-test-fixtures: # Tear down all test fixtures (servers, BT, containers)
-	@scripts/run-tests teardown
+	@scripts/cooperskeep-bridge teardown
 
 
 .PHONY: dev-run-all-tests
 dev-run-all-tests:
-	@scripts/run-tests run-all
+	@scripts/cooperskeep-bridge run-all
 
 .PHONY: dev-check-route-security
 dev-check-route-security: # Check route handlers for unsafe paths / missing auth
@@ -214,7 +214,7 @@ dev-run-playwright-against-production-app: export IMAGE_PREFIX=localhost:5000/
 
 .PHONY: dev-run-playwright-against-production-app
 dev-run-playwright-against-production-app:
-	@scripts/run-tests run playwright-prod
+	@scripts/cooperskeep-bridge run playwright-prod
 
 .PHONY: dev-create-producton-buildx-context
 dev-create-producton-buildx-context:

@@ -264,3 +264,41 @@ ca-console.ca-console-log .xterm {
   gap: 0.5rem;
   margin-top: 1rem;
 }
+
+.ca-node-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.ca-node-group h3 {
+  margin: 0;
+}
+
+.ca-node-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.ca-badge-starting {
+  background: #e65100;
+  color: #fff;
+}
+
+.ca-pages {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.ca-page-content {
+  border: 1px solid rgba(127, 127, 127, 0.4);
+  border-radius: 0.5rem;
+  padding: 1rem;
+}
+
+.ca-page-content img {
+  max-width: 100%;
+}

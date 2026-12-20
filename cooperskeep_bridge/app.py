@@ -283,13 +283,13 @@ class TerminalLog(RichLog):
         self.focus()
 
     def on_key(self, event: Key) -> None:
-        app = cast("TestRunnerApp", self.app)
+        app = cast("BridgeApp", self.app)
         if app.forward_terminal_key(event):
             event.stop()
             event.prevent_default()
 
     def on_paste(self, event: Paste) -> None:
-        app = cast("TestRunnerApp", self.app)
+        app = cast("BridgeApp", self.app)
         if app.forward_terminal_paste(event.text):
             event.stop()
             event.prevent_default()
@@ -299,7 +299,7 @@ class TerminalLog(RichLog):
         # First wheel-up over a screen-only console expands it to
         # full scrollback (rendering 500 history rows every frame
         # would cost ~100ms); later notches scroll normally.
-        app = cast("TestRunnerApp", self.app)
+        app = cast("BridgeApp", self.app)
         if app.expand_console_history():
             event.stop()
             return
@@ -310,14 +310,14 @@ class TerminalLog(RichLog):
         super()._on_mouse_scroll_down(event)
         # Wheeling back to the live bottom collapses the expanded
         # scrollback render back to the cheap screen-only path.
-        app = cast("TestRunnerApp", self.app)
+        app = cast("BridgeApp", self.app)
         app.collapse_console_history()
 
 
-class TestRunnerApp(App[None]):
+class BridgeApp(App[None]):
     """Dashboard TUI over an Engine instance."""
 
-    TITLE = "run-tests"
+    TITLE = "cooperskeep-bridge"
     CSS = """
     Screen { layout: horizontal; }
     #left-rail { width: 38; }
@@ -2266,7 +2266,7 @@ class TestRunnerApp(App[None]):
 
 async def run_tui(engine: Engine) -> None:
     """Run the TUI on an existing engine (password asked via modal)."""
-    app = TestRunnerApp(engine)
+    app = BridgeApp(engine)
 
     async def _provider() -> str | None:
         return await app._ask_password()
@@ -2286,10 +2286,14 @@ def main(config_path: str | None = None) -> None:
         else Config.find_config()
     )
     engine = _Engine(config)
-    app = TestRunnerApp(engine)
+    app = BridgeApp(engine)
 
     async def _provider() -> str | None:
         return await app._ask_password()
 
     engine.sudo_provider = _provider
     app.run()
+
+
+# Backwards-compatible alias within the package (older tests/docs).
+TestRunnerApp = BridgeApp

@@ -120,6 +120,25 @@ def resolve_name(configured: str | None, resource: str) -> str:
     return _require_slug(slug, "Instance name")
 
 
+def _app_kind(config: ContainerAppConfig | None) -> str | None:
+    """Web main's type, else 'daemon' when mains exist, else None."""
+    if config is None or not config.mains:
+        return None
+    for main in config.mains:
+        if main.get("type") in ("webserver", "staticfiles"):
+            return str(main["type"])
+    return "daemon"
+
+
+def _web_main(config: ContainerAppConfig | None) -> dict[str, Any] | None:
+    if config is None:
+        return None
+    for main in config.mains:
+        if main.get("type") in ("webserver", "staticfiles"):
+            return dict(main)  # type: ignore[arg-type]
+    return None
+
+
 def _project_paths(module: str, resource: str) -> tuple[str, str]:
     """Return ``(root, app_folder)`` for an app resource.
 
@@ -213,7 +232,9 @@ class ContainerAppResource(ResourceTypeRuntimeObject):
         """(Re)read ``container-app.toml`` and rebuild the runtime."""
         self._close_runtime()
         try:
-            config = load_config(self.project_folder)
+            config = load_config(
+                self.project_folder, project_name=self.resource
+            )
         except ConfigError as exc:
             self.config = None
             self.error = str(exc)
@@ -229,6 +250,7 @@ class ContainerAppResource(ResourceTypeRuntimeObject):
             base_path=self.dev_prefix,
             env_base_dir=self.project_root,
             env_values=self.env_values,
+            project_name=self.resource,
         )
         self.api_key = api_keys.add_ephemeral_api_key(self.service_user)
         self.sandbox_runtime.api_key = self.api_key.key
@@ -286,15 +308,47 @@ class ContainerAppResource(ResourceTypeRuntimeObject):
 
     @property
     def app_kind(self) -> str | None:
-        if self.config is None:
-            return None
-        app = self.config["app"]
-        return None if app is None else app["kind"]
+        return _app_kind(self.config)
 
     def get_commands(self) -> list[dict[str, Any]]:
         if self.sandbox_runtime is None:
             return []
         return self.sandbox_runtime.get_commands()
+
+    def get_fixtures(self) -> list[dict[str, Any]]:
+        if self.sandbox_runtime is None:
+            return []
+        return self.sandbox_runtime.get_fixtures()
+
+    def get_mains(self) -> list[dict[str, Any]]:
+        if self.sandbox_runtime is None:
+            return []
+        return self.sandbox_runtime.get_mains()
+
+    def get_pages(self) -> list[dict[str, Any]]:
+        if self.sandbox_runtime is None:
+            return []
+        return self.sandbox_runtime.get_pages()
+
+    def start_fixture(self, name: str) -> None:
+        self._require_runtime().start_fixture(name)
+
+    def stop_fixture(self, name: str, force: bool = False) -> None:
+        self._require_runtime().stop_fixture(name, force=force)
+
+    def start_main(self, index: int) -> None:
+        self._require_runtime().start_main(index)
+
+    def stop_main(self, index: int, force: bool = False) -> None:
+        self._require_runtime().stop_main(index, force=force)
+
+    def stop_action(self, name: str, force: bool = False) -> None:
+        self._require_runtime().stop_action(name, force=force)
+
+    def write_input(self, node_id: str, data: str) -> bool:
+        if self.sandbox_runtime is None:
+            return False
+        return self.sandbox_runtime.write_input(node_id, data)
 
     def is_built(self) -> bool:
         return bool(self.sandbox_runtime and self.sandbox_runtime.is_built())
@@ -317,7 +371,7 @@ class ContainerAppResource(ResourceTypeRuntimeObject):
     def get_env_config(self) -> dict[str, Any]:
         """Describe the app's editable settings for the admin page."""
         return {
-            "entries": list(self.config["env_config"]) if self.config else [],
+            "entries": list(self.config.env_config) if self.config else [],
             "values": self.env_values,
             "inherited": {},
             "base_dir": self.project_root,
@@ -349,10 +403,9 @@ class ContainerAppResource(ResourceTypeRuntimeObject):
         """Run the app in dev mode with an ephemeral data folder."""
         runtime = self._require_runtime()
         if self.app_kind is None:
-            raise RuntimeError("This project has no app")
+            raise RuntimeError("This project has no main entries")
         self._mount()
-        if self.app_kind == "command":
-            runtime.start(dev=True)
+        runtime.start(dev=True)
         self._dev = True
 
     def stop_dev(self) -> None:
@@ -389,18 +442,18 @@ class ContainerAppResource(ResourceTypeRuntimeObject):
     def _mount(self) -> None:
         if self.proxy is not None:
             return
-        self.config = load_config(self.project_folder)
+        self.config = load_config(
+            self.project_folder, project_name=self.resource
+        )
         runtime = self._require_runtime()
-        app = self.config["app"]
-        if app is None:
+        web = _web_main(self.config)
+        if web is None:
             return
         title = f"{self.title} (dev)"
-        if app["kind"] == "command":
-            if not app["web"]:
-                return
+        if web["type"] == "webserver":
             self.proxy = PathProxy(
                 prefix=self.dev_prefix,
-                target=runtime.unix_target(),
+                target=f"http://127.0.0.1:{web['port']}",
                 title=title,
                 permissions=self.permissions,
                 module=self.module,
@@ -410,7 +463,7 @@ class ContainerAppResource(ResourceTypeRuntimeObject):
         else:
             self.proxy = StaticFilesApp(
                 prefix=self.dev_prefix,
-                source_dir=runtime.static_source_dir(),
+                source_dir=runtime.static_source_dir(web),
                 title=title,
                 permissions=self.permissions,
                 module=self.module,
@@ -478,7 +531,7 @@ class ContainerAppInstanceResource(ResourceTypeRuntimeObject):
         self.app_resource = app_resource
 
         app_root, self.project_folder = _project_paths(app_module, app_resource)
-        config = load_config(self.project_folder)
+        config = load_config(self.project_folder, project_name=self.name)
 
         owner = f"instance:{self.module}:{self.resource}"
         self.config = config
@@ -489,6 +542,7 @@ class ContainerAppInstanceResource(ResourceTypeRuntimeObject):
             base_path=self.base_path,
             env_base_dir=os.path.dirname(self.data_dir),
             env_values=self.effective_env_values(),
+            project_name=self.name,
         )
         self.api_key = api_keys.add_ephemeral_api_key(
             app_data.get("service_user") or "__guest__"
@@ -528,20 +582,18 @@ class ContainerAppInstanceResource(ResourceTypeRuntimeObject):
         if self.proxy is not None:
             return
         runtime = self._require_runtime()
-        self.config = load_config(self.project_folder)
+        self.config = load_config(self.project_folder, project_name=self.name)
 
         assert self.config is not None
-        app = self.config["app"]
-        if app is None:
+        web = _web_main(self.config)
+        if web is None:
             return
         title = self.data.get("title") or f"{self.app_resource} ({self.name})"
-        if app["kind"] == "command":
-            if not app["web"]:
-                return
+        if web["type"] == "webserver":
             self.proxy = PathProxy(
                 prefix=self.base_path,
                 rewrite=[("^/$", "/index")],
-                target=runtime.unix_target(),
+                target=f"http://127.0.0.1:{web['port']}",
                 title=title,
                 module=self.module,
                 resource=self.resource,
@@ -551,7 +603,7 @@ class ContainerAppInstanceResource(ResourceTypeRuntimeObject):
         else:
             self.proxy = StaticFilesApp(
                 prefix=self.base_path,
-                source_dir=runtime.static_source_dir(),
+                source_dir=runtime.static_source_dir(web),
                 title=title,
                 module=self.module,
                 resource=self.resource,
@@ -617,10 +669,7 @@ class ContainerAppInstanceResource(ResourceTypeRuntimeObject):
 
     @property
     def app_kind(self) -> str | None:
-        if self.config is None:
-            return None
-        app = self.config["app"]
-        return None if app is None else app["kind"]
+        return _app_kind(self.config)
 
     @property
     def is_static(self) -> bool:
@@ -638,8 +687,8 @@ class ContainerAppInstanceResource(ResourceTypeRuntimeObject):
         if self.runtime is None:
             return False
         if self.is_static:
-            return True
-        return self.runtime.status in ("running", "loading")
+            return self.runtime.is_built()
+        return self.runtime.status in ("running", "loading", "dev")
 
     def is_built(self) -> bool:
         return bool(self.runtime and self.runtime.is_built())
@@ -648,6 +697,41 @@ class ContainerAppInstanceResource(ResourceTypeRuntimeObject):
         if self.runtime is None:
             return []
         return self.runtime.get_commands()
+
+    def get_fixtures(self) -> list[dict[str, Any]]:
+        if self.runtime is None:
+            return []
+        return self.runtime.get_fixtures()
+
+    def get_mains(self) -> list[dict[str, Any]]:
+        if self.runtime is None:
+            return []
+        return self.runtime.get_mains()
+
+    def get_pages(self) -> list[dict[str, Any]]:
+        if self.runtime is None:
+            return []
+        return self.runtime.get_pages()
+
+    def start_fixture(self, name: str) -> None:
+        self._require_runtime().start_fixture(name)
+
+    def stop_fixture(self, name: str, force: bool = False) -> None:
+        self._require_runtime().stop_fixture(name, force=force)
+
+    def start_main(self, index: int) -> None:
+        self._require_runtime().start_main(index)
+
+    def stop_main(self, index: int, force: bool = False) -> None:
+        self._require_runtime().stop_main(index, force=force)
+
+    def stop_action(self, name: str, force: bool = False) -> None:
+        self._require_runtime().stop_action(name, force=force)
+
+    def write_input(self, node_id: str, data: str) -> bool:
+        if self.runtime is None:
+            return False
+        return self.runtime.write_input(node_id, data)
 
     def get_log(self) -> str:
         if self.runtime is None:
@@ -691,7 +775,7 @@ class ContainerAppInstanceResource(ResourceTypeRuntimeObject):
     def get_env_config(self) -> dict[str, Any]:
         """Describe the instance's editable settings for the admin page."""
         return {
-            "entries": list(self.config["env_config"]) if self.config else [],
+            "entries": list(self.config.env_config) if self.config else [],
             "values": self.env_values,
             "inherited": self.inherited_env_values(),
             "base_dir": os.path.dirname(self.data_dir),
@@ -718,9 +802,7 @@ class ContainerAppInstanceResource(ResourceTypeRuntimeObject):
         if self.runtime is None:
             raise RuntimeError(self.error or "Container app is not set up")
         if self.app_kind is None:
-            raise RuntimeError("This project has no app")
-        if self.is_static:
-            return
+            raise RuntimeError("This project has no main entries")
         self.runtime.start(dev=False)
 
     def stop(self) -> None:
@@ -730,7 +812,7 @@ class ContainerAppInstanceResource(ResourceTypeRuntimeObject):
     def stop_app(self) -> None:
         """Stop the app from its console toolbar."""
         if self.runtime is not None:
-            self.runtime.stop_script("app")
+            self.runtime.stop()
 
     def run_script(self, name: str) -> None:
         self._require_runtime().run_script(name)
@@ -988,7 +1070,7 @@ def _instance_blurb(
 app_resource_type = resource_type_from_schema(
     resource_type=APP_RESOURCE_TYPE,
     title="Container App",
-    icon="mdi-docker",
+    icon="square-rounded-badge",
     schema=APP_SCHEMA,
     runtime_object_cls=ContainerAppResource,
     default=APP_DEFAULT,
@@ -1000,7 +1082,7 @@ app_resource_type = resource_type_from_schema(
 instance_resource_type = resource_type_from_schema(
     resource_type=INSTANCE_RESOURCE_TYPE,
     title="Container App Instance",
-    icon="mdi-docker",
+    icon="apps",
     schema=INSTANCE_SCHEMA,
     runtime_object_cls=ContainerAppInstanceResource,
     default=INSTANCE_DEFAULT,

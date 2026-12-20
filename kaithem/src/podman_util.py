@@ -1281,12 +1281,16 @@ def run_container(
     stderr: BinaryIO | int | None = None,
     args: list[str] | None = None,
     detach: bool = False,
-    publish: list[tuple[int, int]] | None = None,
+    publish: list[tuple[int, int] | str] | None = None,
     network: str | None = None,
     track: bool = False,
     remove_on_exit: bool = True,
     entrypoint: str | None = None,
     keep_user: bool = False,
+    mounts: list[str] | None = None,
+    cap_add: list[str] | None = None,
+    ulimits: list[str] | None = None,
+    group_add: list[str] | None = None,
 ) -> subprocess.Popen[bytes] | None:
     """Start a container with the settings and bindings you pass to it.
 
@@ -1307,6 +1311,12 @@ def run_container(
         plus an explicit ``--user``).  Use this for trusted first-party
         projects that need to read and write host files as the owning user
         rather than through subordinate UID/GID mappings.
+    mounts: raw ``--mount`` specs, appended after ``bindings`` (bind and
+        named-volume mounts the dict form cannot express, e.g. read-only).
+    cap_add: capabilities to add (``--cap-add`` each).
+    ulimits: ``--ulimit`` values like ``nofile=1024:1024``.
+    group_add: supplementary groups to add (``--group-add`` each, usually
+        numeric GIDs resolved by the caller).
 
     Returns a Popen handle if not detached, else None.
     """
@@ -1356,8 +1366,20 @@ def run_container(
         cmd.append("--rm")
     for host, ctr in (bindings or {}).items():
         cmd += ["--mount", f"type=bind,src={host},dst={ctr}"]
-    for host_port, ctr_port in publish or []:
-        cmd += ["--publish", f"{host_port}:{ctr_port}"]
+    for mount in mounts or []:
+        cmd += ["--mount", mount]
+    for published in publish or []:
+        if isinstance(published, str):
+            cmd += ["--publish", published]
+        else:
+            host_port, ctr_port = published
+            cmd += ["--publish", f"{host_port}:{ctr_port}"]
+    for cap in cap_add or []:
+        cmd += ["--cap-add", cap]
+    for ulimit in ulimits or []:
+        cmd += ["--ulimit", ulimit]
+    for group in group_add or []:
+        cmd += ["--group-add", str(group)]
     for k, v in (env or {}).items():
         cmd += ["--env", f"{k}={v}"]
     cmd += [image]

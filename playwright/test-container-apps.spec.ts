@@ -30,6 +30,7 @@ interface ContainerSnapshot {
   status: string;
   dev_url: string;
   commands: CommandSnapshot[];
+  fixtures: CommandSnapshot[];
 }
 
 const PY_MODULE = 'capp_e2e_py';
@@ -138,7 +139,11 @@ async function commandStatus(
     const snapshot = instance
       ? await instanceSnapshot(page, module, resource)
       : await appSnapshot(page, module, resource);
-    return snapshot.commands.find((c) => c.name === name)?.status ?? null;
+    return (
+      snapshot.commands.find((c) => c.name === name)?.status ??
+      snapshot.fixtures.find((c) => c.name === name)?.status ??
+      null
+    );
   } catch {
     return null;
   }
@@ -266,7 +271,7 @@ test('runs and debugs a uv python app that calls the REST API', async ({
     new RegExp(`[?&]type=app&module=${PY_MODULE}&resource=${PY_APP}$`)
   );
   await expect(page.getByTestId('ca-title')).toHaveText(PY_APP);
-  await expect(page.getByTestId('ca-kind')).toContainText('command');
+  await expect(page.getByTestId('ca-kind')).toContainText('daemon');
 
   // The template ships an instance-template, so a default instance was
   // created with boot=true.  It would try to run the app before `sync`
@@ -333,7 +338,9 @@ result = True
     .poll(
       async () => {
         const snapshot = await instanceSnapshot(page, PY_MODULE, PY_INSTANCE);
-        const log = snapshot.commands.find((c) => c.name === 'app')?.log;
+        const log =
+          snapshot.commands.find((c) => c.name === 'app')?.log ??
+          snapshot.fixtures.find((c) => c.name === 'app')?.log;
         return (
           typeof log === 'string' &&
           log.includes('KAITHEM USER: admin') &&

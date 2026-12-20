@@ -1,10 +1,11 @@
-# Test runner help
+# CoopersKeep Bridge help
 
-Welcome to the Kaithem test runner. Pick a topic on the left.
+Welcome to CoopersKeep Bridge, the shared test/container runner.
+Pick a topic on the left.
 
 - [Quick start](quickstart.md) — run your first tests
 - [Tests, fixtures and actions](concepts.md) — what everything means
-- [Writing tests.toml entries](toml-reference.md) — the config format
+- [Writing bridge.toml entries](toml-reference.md) — the config format
 - [Troubleshooting](troubleshooting.md) — hang-ups, images, ports
 
 > Tip: use the *Run all tests* button on the Dashboard to run

@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Test-runner configuration. TRUSTED file: every command below runs via
-# bash -c. Object commands { cmd = ..., sudo = "root" } run through
-# `sudo -S`; the password is prompted once, kept in RAM only, and
-# never written to disk or shown in a log.
+# CoopersKeep Bridge configuration. TRUSTED file: every command below
+# runs via bash -c. Object commands { cmd = ..., sudo = "root" } run
+# through `sudo -S`; the password is prompted once, kept in RAM only,
+# and never written to disk or shown in a log.
 #
 # Port of the old Makefile dev-run-all-tests /
 # dev-run-playwright-against-production-app / dev-run-bluetooth-test
 # recipes. Container behavior is unchanged: Playwright runs in its
 # compose service, pytest and the test server run via `exec` inside
 # the dev/app containers (host networking, so :8002 is shared).
+# Groups reference named [runners] templates; the runner wraps the
+# group command as %c.
 
 run_all = ["playwright", "pytest", "coverage-html", "playwright-clean"]
 
@@ -157,15 +159,23 @@ ready_wait = "curl --retry-connrefused --retry 100 --retry-delay 1 -fsS http://l
 detect_timeout = 180
 teardown = "docker compose -f docker/docker-compose.yaml exec -T kaithem sh -c 'killall kmakefiletest 2>/dev/null; sleep 1; killall -w kmakefiletest 2>/dev/null; true' || true"
 
+# ---------------------------------------------------------------- runners
+
+[runners.playwright]
+cmd = "docker compose -f docker/docker-compose.yaml run --rm --remove-orphans --env KAITHEM_REPORTLOG_FILE --env KAITHEM_TEST_SESSIONID playwright npx playwright %c"
+
+[runners.exec-dev]
+cmd = "docker compose -f docker/docker-compose.yaml exec -T kaithem-dev %c"
+
 # ---------------------------------------------------------------- test groups
 
 [testgroups.playwright]
-runner = "docker compose -f docker/docker-compose.yaml run --rm --remove-orphans --env KAITHEM_REPORTLOG_FILE --env KAITHEM_TEST_SESSIONID playwright npx playwright"
+runner = "playwright"
 pattern = "playwright/test-*.spec.ts"
-run_one = "%r test %f --reporter=./playwright/status-reporter.ts,line --workers 1"
+run_one = "test %f --reporter=./playwright/status-reporter.ts,line --workers 1"
 # ${PLAYWRIGHT_RUN_ONLY} is expanded by bash (Makefile exported it, or
 # set it in your shell before `make dev-run-all-tests`).
-run_many = "%r test ${PLAYWRIGHT_RUN_ONLY} --reporter=./playwright/status-reporter.ts,html,line --workers 1 --max-failures 5"
+run_many = "test ${PLAYWRIGHT_RUN_ONLY} --reporter=./playwright/status-reporter.ts,html,line --workers 1 --max-failures 5"
 reportlog_file = "/dev/shm/kaithem-reports/playwright-%sessionid.jsonl"
 cleanup = "rm -f /dev/shm/kaithem-reports/playwright-%sessionid.jsonl"
 depends = ["appserver", "bt"]
@@ -176,10 +186,10 @@ exclusive = true
 parallel = false
 
 [testgroups.pytest]
-runner = "docker compose -f docker/docker-compose.yaml exec -T kaithem-dev"
+runner = "exec-dev"
 pattern = "kaithem/src/tests/test_*.py"
-run_one = "%r pw-jack uv run coverage run --append -m pytest -vs --report-log /dev/shm/kaithem-reports/pytest-%sessionid.jsonl %f"
-run_many = "%r pw-jack uv run coverage run --append -m pytest -vs --report-log /dev/shm/kaithem-reports/pytest-%sessionid.jsonl"
+run_one = "pw-jack uv run coverage run --append -m pytest -vs --report-log /dev/shm/kaithem-reports/pytest-%sessionid.jsonl %f"
+run_many = "pw-jack uv run coverage run --append -m pytest -vs --report-log /dev/shm/kaithem-reports/pytest-%sessionid.jsonl"
 reportlog_file = "/dev/shm/kaithem-reports/pytest-%sessionid.jsonl"
 cleanup = "rm -f /dev/shm/kaithem-reports/pytest-%sessionid.jsonl"
 depends = "devcontainer"
@@ -187,16 +197,16 @@ exclusive = true
 parallel = false
 
 [testgroups.coverage-html]
-runner = "docker compose -f docker/docker-compose.yaml exec -T kaithem-dev"
-run_many = "%r uv run coverage html -i; echo Coverage report: htmlcov/index.html"
+runner = "exec-dev"
+run_many = "uv run coverage html -i; echo Coverage report: htmlcov/index.html"
 depends = "devcontainer"
 exclusive = true
 
 [testgroups.playwright-clean]
-runner = "docker compose -f docker/docker-compose.yaml run --rm --remove-orphans --env KAITHEM_REPORTLOG_FILE --env KAITHEM_TEST_SESSIONID playwright npx playwright"
+runner = "playwright"
 pattern = "playwright/test-*.spec.ts"
-run_one = "%r test %f --reporter=./playwright/status-reporter.ts,line --workers 1"
-run_many = "%r test --reporter=./playwright/status-reporter.ts,html,line --workers 1 --max-failures 3"
+run_one = "test %f --reporter=./playwright/status-reporter.ts,line --workers 1"
+run_many = "test --reporter=./playwright/status-reporter.ts,html,line --workers 1 --max-failures 3"
 reportlog_file = "/dev/shm/kaithem-reports/playwright-clean-%sessionid.jsonl"
 cleanup = "rm -f /dev/shm/kaithem-reports/playwright-clean-%sessionid.jsonl"
 depends = "appserver-clean"
@@ -205,10 +215,10 @@ exclusive = true
 parallel = false
 
 [testgroups.playwright-prod]
-runner = "docker compose -f docker/docker-compose.yaml run --rm --remove-orphans --env KAITHEM_REPORTLOG_FILE --env KAITHEM_TEST_SESSIONID playwright npx playwright"
+runner = "playwright"
 pattern = "playwright/test-*.spec.ts"
-run_one = "%r test %f --reporter=./playwright/status-reporter.ts,line --workers 1"
-run_many = "%r test --reporter=./playwright/status-reporter.ts,html,line --workers 1 --max-failures 1"
+run_one = "test %f --reporter=./playwright/status-reporter.ts,line --workers 1"
+run_many = "test --reporter=./playwright/status-reporter.ts,html,line --workers 1 --max-failures 1"
 reportlog_file = "/dev/shm/kaithem-reports/playwright-prod-%sessionid.jsonl"
 cleanup = "rm -f /dev/shm/kaithem-reports/playwright-prod-%sessionid.jsonl"
 depends = "appserver-prod"
@@ -217,8 +227,8 @@ exclusive = true
 parallel = false
 
 [testgroups.playwright-bluetooth]
-runner = "docker compose -f docker/docker-compose.yaml run --rm --remove-orphans --env KAITHEM_REPORTLOG_FILE --env KAITHEM_TEST_SESSIONID playwright npx playwright"
-run_one = "%r test playwright/test-bluetooth-console.spec.ts --reporter=./playwright/status-reporter.ts,line --workers 1"
+runner = "playwright"
+run_one = "test playwright/test-bluetooth-console.spec.ts --reporter=./playwright/status-reporter.ts,line --workers 1"
 reportlog_file = "/dev/shm/kaithem-reports/playwright-bluetooth-%sessionid.jsonl"
 cleanup = "rm -f /dev/shm/kaithem-reports/playwright-bluetooth-%sessionid.jsonl"
 depends = ["appserver-host", "bt"]
@@ -309,21 +319,21 @@ depends = "registry"
 # the real filesystem, never against the shortcut path.
 
 [[pages]]
-page = "Test runner"
-path = "docs/testrunner"
+page = "Bridge"
+path = "docs/cooperskeep-bridge"
 
 [[pages]]
-page = "Test runner/Quick start"
-path = "docs/testrunner/quickstart.md"
+page = "Bridge/Quick start"
+path = "docs/cooperskeep-bridge/quickstart.md"
 
 [[pages]]
-page = "Test runner/Concepts"
-path = "docs/testrunner/concepts.md"
+page = "Bridge/Concepts"
+path = "docs/cooperskeep-bridge/concepts.md"
 
 [[pages]]
-page = "Test runner/tests.toml reference"
-path = "docs/testrunner/toml-reference.md"
+page = "Bridge/tests.toml reference"
+path = "docs/cooperskeep-bridge/toml-reference.md"
 
 [[pages]]
-page = "Test runner/Troubleshooting"
-path = "docs/testrunner/troubleshooting.md"
+page = "Bridge/Troubleshooting"
+path = "docs/cooperskeep-bridge/troubleshooting.md"

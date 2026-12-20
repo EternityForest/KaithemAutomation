@@ -1,19 +1,23 @@
 # Bun + Lit + Vite starter for a Kaithem container app.
 #
-# `build` is an ordinary manual script, not a special name: run it from
+# `build` is an ordinary manual action, not a special name: run it from
 # the app admin page whenever you want to rebuild.  It runs in the Bun
-# image and writes a platform independent static site into ./dist.
-# Kaithem then serves that directory straight from disk, so the app needs
-# no runtime image and no platform specific data.  See check-platform.ts
-# for the rule against compiled addons.
+# image (the project folder is bound at /app) and writes a platform
+# independent static site into ./dist.  Kaithem then serves that
+# directory straight from disk, so the app needs no runtime image and
+# no platform specific data.  See check-platform.ts for the rule
+# against compiled addons.
 
-[scripts]
+[container.default]
 image = "docker.io/oven/bun:1-slim"
+ephemeral = true
+working_dir = "/app"
+volumes = ["./:/app"]
 
-[scripts.build]
-[[scripts.build.command]]
-command = ["bun", "run", "ci"]
+[[actions]]
+name = "build"
+cmd = "bun run ci"
 
-[app]
+[[main]]
 type = "staticfiles"
-source = "dist"
+for = "dist"

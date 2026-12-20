@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import mimetypes
+import os
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import quote
@@ -92,6 +94,9 @@ def _app_snapshot(app: ContainerAppResource) -> dict[str, Any]:
         "built": app.is_built(),
         "kind": app.app_kind,
         "commands": app.get_commands(),
+        "fixtures": app.get_fixtures(),
+        "mains": app.get_mains(),
+        "pages": app.get_pages(),
         "dev_url": app.dev_prefix,
         "run_images": runtime.run_images if runtime else [],
         "environment": app.get_environment(),
@@ -121,6 +126,9 @@ def _instance_snapshot(
         "app": app_ref,
         "url": instance.base_path,
         "commands": instance.get_commands(),
+        "fixtures": instance.get_fixtures(),
+        "mains": instance.get_mains(),
+        "pages": instance.get_pages(),
         "run_images": runtime.run_images if runtime else [],
         "environment": instance.get_environment(),
         "env_config": instance.get_env_config(),
@@ -132,10 +140,21 @@ def _instance_snapshot(
 
 
 def _script_name(body: dict[str, Any]) -> str:
-    name = body.get("name")
+    name = body.get("name") or body.get("node") or body.get("fixture")
     if not isinstance(name, str) or not name.strip():
-        raise ValueError("'name' must be a script name")
+        raise ValueError("'name' must be a script, action or fixture name")
     return name.strip()
+
+
+def _force(body: dict[str, Any]) -> bool:
+    return bool(body.get("force", False))
+
+
+def _main_index(body: dict[str, Any]) -> int:
+    index = body.get("index")
+    if isinstance(index, bool) or not isinstance(index, int):
+        raise ValueError("'index' must be the [[main]] entry number")
+    return index
 
 
 def _env_values(body: dict[str, Any]) -> dict[str, str]:
@@ -158,7 +177,30 @@ APP_ACTIONS: dict[
     "reload": lambda app, body: app.reload(),
     "delete-runtime": lambda app, body: app.delete_runtime(),
     "run-script": lambda app, body: app.run_script(_script_name(body)),
-    "stop-script": lambda app, body: app.stop_script(_script_name(body)),
+    "stop-script": lambda app, body: app.stop_action(
+        _script_name(body), force=_force(body)
+    ),
+    "run-action": lambda app, body: app.run_script(_script_name(body)),
+    "stop-action": lambda app, body: app.stop_action(
+        _script_name(body), force=_force(body)
+    ),
+    "force-stop-action": lambda app, body: app.stop_action(
+        _script_name(body), force=True
+    ),
+    "start-fixture": lambda app, body: app.start_fixture(_script_name(body)),
+    "stop-fixture": lambda app, body: app.stop_fixture(
+        _script_name(body), force=_force(body)
+    ),
+    "force-stop-fixture": lambda app, body: app.stop_fixture(
+        _script_name(body), force=True
+    ),
+    "start-main": lambda app, body: app.start_main(_main_index(body)),
+    "stop-main": lambda app, body: app.stop_main(
+        _main_index(body), force=_force(body)
+    ),
+    "force-stop-main": lambda app, body: app.stop_main(
+        _main_index(body), force=True
+    ),
     "stop-app": lambda app, body: app.stop_app(),
     "set-env-config": lambda app, body: app.set_env_values(_env_values(body)),
 }
@@ -173,8 +215,33 @@ INSTANCE_ACTIONS: dict[
     "run-script": lambda instance, body: instance.run_script(
         _script_name(body)
     ),
-    "stop-script": lambda instance, body: instance.stop_script(
+    "stop-script": lambda instance, body: instance.stop_action(
+        _script_name(body), force=_force(body)
+    ),
+    "run-action": lambda instance, body: instance.run_script(
         _script_name(body)
+    ),
+    "stop-action": lambda instance, body: instance.stop_action(
+        _script_name(body), force=_force(body)
+    ),
+    "force-stop-action": lambda instance, body: instance.stop_action(
+        _script_name(body), force=True
+    ),
+    "start-fixture": lambda instance, body: instance.start_fixture(
+        _script_name(body)
+    ),
+    "stop-fixture": lambda instance, body: instance.stop_fixture(
+        _script_name(body), force=_force(body)
+    ),
+    "force-stop-fixture": lambda instance, body: instance.stop_fixture(
+        _script_name(body), force=True
+    ),
+    "start-main": lambda instance, body: instance.start_main(_main_index(body)),
+    "stop-main": lambda instance, body: instance.stop_main(
+        _main_index(body), force=_force(body)
+    ),
+    "force-stop-main": lambda instance, body: instance.stop_main(
+        _main_index(body), force=True
     ),
     "stop-app": lambda instance, body: instance.stop_app(),
     "set-env-config": lambda instance, body: instance.set_env_values(
@@ -275,6 +342,78 @@ async def instance_action(module: str, resource: str, action: str):
     return quart.jsonify(_instance_snapshot(instance))
 
 
+# -- Markdown pages ---------------------------------------------------------
+
+
+def _target_runtime(target: Any):
+    return getattr(target, "sandbox_runtime", None) or getattr(
+        target, "runtime", None
+    )
+
+
+def _lookup(kind: str, module: str, resource: str):
+    return (
+        _get_app(module, resource)
+        if kind == "app"
+        else _get_instance(module, resource)
+    )
+
+
+@api_bp.route("/<kind>/<module>/<resource>/page", methods=["GET"])
+@web.admin_only_api()
+async def get_page(kind: str, module: str, resource: str):
+    """Markdown content for one declared ``[[pages]]`` entry."""
+    if kind not in ("app", "instance"):
+        return _error("not_found", 404)
+    target = _lookup(kind, module, resource)
+    if target is None:
+        return _error("not_found", 404)
+    runtime = _target_runtime(target)
+    if runtime is None:
+        return _error("not_found", 404)
+    page_name = quart.request.args.get("name", "")
+    try:
+        path = runtime.resolve_page_file(page_name)
+    except KeyError as exc:
+        return _error(str(exc), 404)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            content = handle.read()
+    except OSError as exc:
+        return _error(str(exc), 500)
+    directory = os.path.relpath(os.path.dirname(path), runtime.project_folder)
+    return quart.jsonify(
+        {
+            "page": page_name,
+            "content": content,
+            "dir": "" if directory == "." else directory,
+        }
+    )
+
+
+@api_bp.route("/<kind>/<module>/<resource>/page-file", methods=["GET"])
+@web.admin_only_api()
+async def get_page_file(kind: str, module: str, resource: str):
+    """A file under the project folder (images/links in pages)."""
+    if kind not in ("app", "instance"):
+        return _error("not_found", 404)
+    target = _lookup(kind, module, resource)
+    if target is None:
+        return _error("not_found", 404)
+    runtime = _target_runtime(target)
+    if runtime is None:
+        return _error("not_found", 404)
+    relative = quart.request.args.get("path", "")
+    try:
+        path = runtime.page_file_path(relative)
+    except KeyError as exc:
+        return _error(str(exc), 404)
+    mimetype, _encoding = mimetypes.guess_type(path)
+    return await quart.send_file(
+        path, mimetype=mimetype or "application/octet-stream"
+    )
+
+
 # -- Creation -----------------------------------------------------------
 
 
@@ -359,7 +498,9 @@ async def _monitor(
         loop.call_soon_threadsafe(_put)
 
     def on_output(script: str, data: str) -> None:
-        push({"event": "output", "script": script, "data": data})
+        push(
+            {"event": "output", "node": script, "script": script, "data": data}
+        )
 
     def on_command(script: str, status: str, exit_code: int | None) -> None:
         dap_id = (
@@ -368,6 +509,7 @@ async def _monitor(
         push(
             {
                 "event": "command",
+                "node": script,
                 "script": script,
                 "status": status,
                 "exit_code": exit_code,
@@ -401,6 +543,29 @@ async def _monitor(
             except asyncio.CancelledError:
                 break
 
+            if isinstance(message, str) and message.strip():
+                try:
+                    incoming = json.loads(message)
+                except (ValueError, TypeError):
+                    incoming = None
+                if (
+                    isinstance(incoming, dict)
+                    and incoming.get("type") == "input"
+                ):
+                    node = incoming.get("node", "")
+                    data = incoming.get("data", "")
+                    if isinstance(node, str) and isinstance(data, str):
+
+                        def _write() -> None:
+                            try:
+                                target.write_input(node, data)
+                            except Exception:
+                                logger.debug(
+                                    "Container app input write failed",
+                                    exc_info=True,
+                                )
+
+                        await asyncio.to_thread(_write)
             if message is None:
                 break
     except Exception:

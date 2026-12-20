@@ -5,7 +5,8 @@
 A group is a set of test files run by one command template.
 `run_many` runs the whole suite in one invocation (preferred);
 without it, `run_one` is looped per file. `%f` is the file list,
-`%r` the runner wrapper (e.g. a `docker compose exec`), and
+the group's `[runners]` template wraps the command as `%c`
+(e.g. a `docker compose exec`), and
 `%sessionid` a unique per-run id. Groups are serial: exactly one
 test run at a time. `teardown_after` releases fixtures between
 phases of a run-all sequence.

@@ -4,11 +4,12 @@
 Two resource types work together:
 
 ``container_app``
-    A project folder holding a ``container-app.toml`` (see
-    :mod:`appconfig`).  It owns the code, the optional app, and any
-    manually triggered scripts, and can be started in a throwaway dev
-    mode whose ``/data`` lives in the vardir sandbox instead of the
-    module.
+    A project folder holding a ``container-app.toml`` -- a bridge
+    config in restricted container-apps mode (see :mod:`appconfig`
+    and :mod:`cooperskeep_bridge.config`).  It owns the code, the
+    fixtures/actions, and the ``[[main]]`` entries that start at
+    load, and can be started in a throwaway dev mode whose data
+    folder lives in the vardir sandbox instead of the module.
 
 ``container_app_instance``
     A running instance of a ``container_app``.  It references the app by
@@ -21,8 +22,8 @@ git clone.  A default ``container_app_instance`` named ``<app>_default``
 is created only when the chosen template ships an ``instance-template``
 folder, which seeds the instance's data directory; instanceless
 templates skip it.  Building is never automatic: a project that needs a
-build exposes it as an ordinary script the developer runs by hand, and a
-project may have no app at all and only scripts.
+build exposes it as an ordinary action the developer runs by hand, and a
+project may have no main entries at all and only actions.
 """
 
 from __future__ import annotations

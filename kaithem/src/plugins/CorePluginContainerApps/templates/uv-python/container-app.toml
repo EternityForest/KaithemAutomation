@@ -1,41 +1,46 @@
-# UV + Python starter for a UIless Kaithem container app.
+# UV + Python starter for a Kaithem container app.
 #
-# The app is a plain command that runs automatically when the app starts.
-# It sets `web = false` because a UIless service has no web interface to
-# proxy.  Dependencies are installed by the `sync` script; `sync-offline`
-# installs from the local uv cache when the network is unavailable.
+# The app is a daemon fixture started automatically by the [[main]]
+# entry below.  Dependencies are installed by the `sync` action;
+# `sync-offline` installs from the local uv cache when the network
+# is unavailable.
 #
-# The virtualenv and uv cache live inside the project folder so multiple
-# machines can share the project without clobbering each other's Python
-# environments.  The `.venv-${IMAGE_ARCH}` suffix keeps a machine's
+# The virtualenv and uv cache live inside the project folder (bound
+# at /app) so multiple machines can share the project without
+# clobbering each other's Python environments.  The
+# `.venv-${IMAGE_ARCH}` suffix keeps a machine's
 # architecture-specific environment separate from another's.
+# /data is the instance's persistent folder, bound explicitly.
 
-[scripts]
+[container.default]
 image = "docker.io/jfxs/devcontainer-uv:0.13.8-001"
+working_dir = "/app"
+volumes = ["./:/app", "${KAITHEM_CONTAINER_DATA_DIR}:/data"]
 
 [env]
 UV_PROJECT_ENVIRONMENT = ".venv-${IMAGE_ARCH}"
 UV_CACHE_DIR = ".cache/uv"
 
-[scripts.sync]
-[[scripts.sync.command]]
-command = ["uv", "sync"]
+[[actions]]
+name = "sync"
+cmd = "uv sync"
 
-[scripts.sync-offline]
-[[scripts.sync-offline.command]]
-command = ["uv", "sync", "--offline"]
+[[actions]]
+name = "sync-offline"
+cmd = "uv sync --offline"
 
-# A debug entry point.  The command is the complete debugger invocation;
-# the launch table tells debugpy which program to run.
-[scripts.debug]
-[[scripts.debug.command]]
-command = ["uv", "run", "--offline", "python", "-m", "debugpy.adapter"]
+# A debug entry point.  The command is the complete debugger
+# invocation; launch tells debugpy which program to run.
+[[actions]]
+name = "debug"
+cmd = "uv run --offline python -m debugpy.adapter"
 dap = true
 launch = { program = "main.py" }
 
-[app]
-type = "command"
-web = false
+[fixtures.app]
+background = "uv run --offline python main.py"
+container = "default"
 
-[[app.command]]
-command = ["uv", "run", "--offline", "python", "main.py"]
+[[main]]
+type = "daemon"
+fixture = "app"

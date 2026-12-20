@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Command-line interface: ``run-tests`` with no args opens the TUI."""
+"""Command-line interface: ``cooperskeep-bridge`` opens the TUI."""
 
 import argparse
 import asyncio
@@ -49,6 +49,8 @@ def _cmd_list(engine: Engine) -> int:
     for name, fixture in config.fixtures.items():
         deps = ", ".join(fixture.get("depends", [])) or "-"
         print(f"  {name}  (depends: {deps})")
+        if fixture.get("container"):
+            print(f"    container: {(fixture['container'] or {}).get('image')}")
         for key in ("run", "background", "detect", "teardown", "ready_wait"):
             if key in fixture:
                 mark = " [sudo]" if command_sudo(fixture[key]) else ""
@@ -65,6 +67,8 @@ def _cmd_list(engine: Engine) -> int:
         )
         deps = ", ".join(group.get("depends", [])) or "-"
         print(f"  {name}  [{len(files)} files, {mode}, depends: {deps}]")
+        if group.get("container"):
+            print(f"    container: {(group['container'] or {}).get('image')}")
         print(f"    $ {command}")
     if config.actions:
         print("\nActions:")
@@ -86,6 +90,15 @@ def _cmd_list(engine: Engine) -> int:
                     print(f"      {key}: {', '.join(refs)}")
             if action.get("description"):
                 print(f"      {action['description']}")
+    if config.mains:
+        print("\nMains:")
+        for main in config.mains:
+            print(
+                f"  {main['type']}"
+                f" fixture={main.get('fixture', '-')}"
+                f" port={main.get('port', '-')}"
+                f" for={main.get('for', '-')}"
+            )
     if config.pages:
         print("\nPages:")
         for page in config.pages:
@@ -204,10 +217,10 @@ async def _amain(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="run-tests",
-        description="TOML-driven test runner (TUI by default).",
+        prog="cooperskeep-bridge",
+        description="TOML-driven bridge runner (TUI by default).",
     )
-    parser.add_argument("--config", help="path to tests.toml")
+    parser.add_argument("--config", help="path to bridge.toml")
     sub = parser.add_subparsers(dest="command")
 
     sub.add_parser("tui", help="open the Textual dashboard (default)")

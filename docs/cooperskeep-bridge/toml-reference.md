@@ -1,6 +1,6 @@
-# tests.toml reference
+# bridge.toml reference
 
-`tests.toml` in the repo root is **trusted input**: commands run
+`bridge.toml` in the repo root is **trusted input**: commands run
 via `bash -c`. A command is a plain string, or an object for
 privileged steps:
 
@@ -31,7 +31,7 @@ once). Merging is deep: tables merge recursively (so fragments
 can each define different `[fixtures.x]` sections, or different
 keys of the same one), lists concatenate (`[[actions]]`,
 `[[pages]]`, `run_all`, …), and scalars are won by the
-including/later file — the root `tests.toml` always wins over
+including/later file — the root `bridge.toml` always wins over
 its fragments.
 
 ### `[env]` — global environment
@@ -67,6 +67,7 @@ Variable names must match `[A-Za-z_][A-Za-z0-9_]*`.
 | `teardown` | manual teardown command |
 | `timeout`, `detect_timeout` | seconds (defaults 3600 / 120) |
 | `env` | extra environment for this fixture's commands |
+| `container` | podman container spec (table or `[container.NAME]` ref); all commands incl. `ready_wait=` run in one shared instance. `detect=`/`teardown=`/`sudo=` cannot combine with it |
 
 Stopping a fixture that is still `starting` (or any node that is
 `stopping` — stop signal sent, process not yet gone) can be done
@@ -85,11 +86,12 @@ in the TUI.
 
 | key | meaning |
 | --- | --- |
-| `runner` | command prefix wrapper, e.g. `docker compose … exec -T svc` |
+| `runner` | named `[runners.NAME]` template wrapping the command as `%c` |
 | `pattern` / `patterns` | glob(s) discovering test files |
-| `run_one` | per-file template (`%f`, `%r`, `%sessionid`) |
+| `run_one` | per-file template (`%f`, `%sessionid`) |
 | `run_many` | whole-group template; preferred when present |
 | `run` | alias used as both |
+| `container` | container spec for all group commands (see Containers) |
 | `depends` | fixtures this group needs |
 | `teardown_after` | fixtures to release after a passing group, between phases of a run-all (left up on failure or at the end of the run, for debugging) |
 | `reportlog_file` | JSONL status file to tail live (`%sessionid` expands) |
@@ -97,9 +99,25 @@ in the TUI.
 | `parallel`, `exclusive` | validated; runs are serial in v1 |
 | `timeout`, `env` | per-group limits/environment |
 
-Templates: `%r` = runner, `%f` = quoted file list, `%s` /
-`%sessionid` = unique run id, `%%` = literal `%`. Without `%r`,
-the runner is prepended automatically.
+Templates: `%f` = quoted file list, `%s` / `%sessionid` =
+unique run id, `%%` = literal `%`. The expanded command is
+substituted for `%c` in the group's runner template.
+
+## Runners — `[runners.NAME]`
+
+```toml
+[runners.playwright]
+cmd = "docker compose … run … playwright npx playwright %c"
+
+[testgroups.playwright]
+runner = "playwright"
+run_many = "test --workers 1"
+```
+
+A runner **references** the command: `%c` in its `cmd=` template
+is replaced by the expanded group command. A literal runner
+string containing spaces (the old style) is treated as a prefix
+with `%c` appended.
 
 ## Actions — `[[actions]]`
 
@@ -114,6 +132,9 @@ the runner is prepended automatically.
 | `includes` | other actions run **in order** before `cmd`, output streamed into the same session log |
 | `preconditions` | other actions run **in parallel** before everything, output captured (see below) |
 | `env`, `timeout` | session environment/limit |
+| `container` | container spec for this action (see Containers) |
+| `background` | may run alongside other actions (container apps) |
+| `dap`, `launch` | debug adapter entry point (container apps) |
 
 ### Composing actions: `includes=` and `preconditions=`
 
@@ -150,6 +171,74 @@ Output handling differs by kind:
 Stopping a composite session (Stop, or Force-stop/kill -9)
 signals every running step's process group and cancels the
 session's runner task, so no further steps start.
+
+## Containers — `container =`
+
+Fixtures, groups and actions may carry `container=`: a table,
+or a string referencing `[container.NAME]`. Table specs merge
+over `[container.default]`. In container apps the default is
+implicit for nodes without `container=`.
+
+```toml
+[container.default]
+image = "docker.io/library/alpine:3.20"
+ephemeral = true
+network_mode = "host"
+volumes = ["./data:/data:ro", "cache:/cache"]
+ports = ["8080:80"]
+cap_add = ["SYS_PTRACE"]
+group_add = ["video"]        # names resolve to host GIDs
+[container.default.ulimit]
+nofile = 4096
+[container.default.environment]
+TOKEN = "${MY_TOKEN}"        # host-expanded, no shell
+```
+
+Keys: `image` (required), `name` (default
+`<project>-<node>`; project = explicit name, else
+`$COOPERSKEEP_BRIDGE_PROJECT`, else the config folder name
+minus a trailing `.d`/`-d`), `ephemeral` (`--rm`),
+`network_mode`, `volumes` (short or long compose syntax;
+relative bind sources resolve against the file that declares
+them, before `include` merging), `ports`, `cap_add`,
+`ulimit`, `group_add`, `environment` (`${VAR}` host expansion;
+a `null` value passes the host variable through),
+`working_dir`. `privileged`, `pid` and `user` are rejected —
+containers run as the host user. All of a node's commands run
+in one shared container instance (`podman exec`); shutdown is
+generated (stop, or remove when ephemeral). `detect=`,
+`teardown=` and `sudo=` cannot combine with `container=`;
+use `ready_wait=` instead.
+
+In the bridge, containers run through the user's own podman
+with their environment as the baseline (`environment=`
+overrides). In container apps they run through `podman_util`:
+no host environment is passed except explicit
+`container.environment` values, `/ipc` is always bound, and
+`${KAITHEM_CONTAINER_DATA_DIR}` expands to the instance data
+folder. Container apps reject `sudo` and any node without a
+container — bare metal is not supported there.
+
+## Main entries — `[[main]]`
+
+Auto-started entries (container apps start them at load):
+
+```toml
+[[main]]
+type = "webserver"   # proxy to http://127.0.0.1:<port>
+fixture = "web"
+port = 3838
+
+[[main]]
+type = "staticfiles" # serve a directory from disk
+for = "dist"
+
+[[main]]
+type = "daemon"      # just run the fixture
+fixture = "worker"
+```
+
+At most one web-exposed main (webserver or staticfiles).
 
 ## Pages — `[[pages]]`
 

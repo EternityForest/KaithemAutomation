@@ -5,8 +5,14 @@
 // /containerapps/api.
 
 export interface CommandSnapshot {
-  /** Script name, or `app` for the project's own long running command. */
+  /** Action name, or (legacy) a script name. */
   name: string;
+  label?: string;
+  kind?: string;
+  node_id?: string;
+  interactive?: boolean;
+  container_name?: string | null;
+  container_image?: string | null;
   background: boolean;
   /** `stopped`, `running`, `exited` or `failed` (or an app status). */
   status: string;
@@ -17,6 +23,40 @@ export interface CommandSnapshot {
   dap: boolean;
   /** Access id of the running DAP bridge, or null when not running. */
   dap_id: string | null;
+}
+
+/** One fixture's snapshot (same console shape as actions). */
+export interface FixtureSnapshot extends CommandSnapshot {
+  kind: 'fixture';
+  command: string | null;
+  has_command: boolean;
+}
+
+/** One ``[[main]]`` entry's snapshot. */
+export interface MainSnapshot {
+  name: string;
+  label: string;
+  kind: 'main';
+  node_id: string;
+  index: number;
+  type: string;
+  fixture: string | null;
+  port: number | null;
+  for: string | null;
+  status: string;
+  exit_code: number | null;
+  log: string;
+  container_name: string | null;
+  background: boolean;
+  interactive: boolean;
+  dap: boolean;
+  dap_id: string | null;
+}
+
+/** One declared markdown page. */
+export interface PageEntry {
+  page: string;
+  path: string;
 }
 
 export interface BaseSnapshot {
@@ -31,6 +71,9 @@ export interface BaseSnapshot {
   web: boolean;
   run_images: string[];
   commands: CommandSnapshot[];
+  fixtures: FixtureSnapshot[];
+  mains: MainSnapshot[];
+  pages: PageEntry[];
   environment: Record<string, string>;
   env_config: EnvConfigState;
 }
@@ -88,6 +131,15 @@ export type AppAction =
   | 'delete-runtime'
   | 'run-script'
   | 'stop-script'
+  | 'run-action'
+  | 'stop-action'
+  | 'force-stop-action'
+  | 'start-fixture'
+  | 'stop-fixture'
+  | 'force-stop-fixture'
+  | 'start-main'
+  | 'stop-main'
+  | 'force-stop-main'
   | 'stop-app'
   | 'set-env-config';
 
@@ -98,6 +150,15 @@ export type InstanceAction =
   | 'delete-runtime'
   | 'run-script'
   | 'stop-script'
+  | 'run-action'
+  | 'stop-action'
+  | 'force-stop-action'
+  | 'start-fixture'
+  | 'stop-fixture'
+  | 'force-stop-fixture'
+  | 'start-main'
+  | 'stop-main'
+  | 'force-stop-main'
   | 'stop-app'
   | 'set-env-config';
 
@@ -256,4 +317,36 @@ export async function getEnvOptions(format: string): Promise<EnvOption[]> {
     `/env-options/${encodeURIComponent(format)}`
   );
   return payload.options;
+}
+
+/** One markdown page's rendered-source payload. */
+export interface PageContent {
+  page: string;
+  content: string;
+  /** Directory of the page file, relative to the project folder. */
+  dir: string;
+}
+
+/** Fetch one declared page's markdown source. */
+export async function getPage(
+  kind: SurfaceKind,
+  module: string,
+  resource: string,
+  page: string
+): Promise<PageContent> {
+  const query = new URLSearchParams({ name: page });
+  return request<PageContent>(
+    `${resourcePath(kind, module, resource)}/page?${query.toString()}`
+  );
+}
+
+/** URL of a file under the project folder (page images/links). */
+export function pageFileUrl(
+  kind: SurfaceKind,
+  module: string,
+  resource: string,
+  path: string
+): string {
+  const query = new URLSearchParams({ path });
+  return `${API_ROOT}${resourcePath(kind, module, resource)}/page-file?${query.toString()}`;
 }

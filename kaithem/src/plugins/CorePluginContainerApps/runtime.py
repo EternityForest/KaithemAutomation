@@ -1,28 +1,26 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Container backed app runtimes.
+"""Container-backed runtimes for container apps.
 
-A container app project describes itself with a ``container-app.toml``
-file (see :mod:`appconfig`).  Every script is a list of command steps that
-run in series, so a build can use one image for one step and a different
-image for the next.  Each command is ``podman exec``'d into a long lived
-"keepalive" container, so running several commands in turn reuses one
-container and its writable layer instead of paying to create a fresh
-container every time.
+One runtime owns one parsed bridge config (see
+:mod:`cooperskeep_bridge.config`, mode ``container_apps``) and runs
+its nodes:
 
-Foreground scripts run one at a time; background scripts and the app may
-run alongside them.  Every command keeps its own log, tagged with the
-command that produced it, so the UI can route each line to its console.
+* *fixtures* -- setup/background units, started on demand or as the
+  backing for a ``[[main]]`` entry;
+* *actions* -- manually triggered commands (the former scripts),
+  foreground-exclusive unless ``background = true``;
+* *mains* -- the auto-started entries replacing the old ``[app]``:
+  ``webserver`` (fixture + port proxy), ``staticfiles`` (directory
+  served by Kaithem), ``daemon`` (fixture only).
 
-A container is named from the owning resource id and the image it runs,
-so a :class:`ContainerRuntime` that asks for the same image under the same
-owner shares a container, and one that asks for a different image gets its
-own.  Containers are only ever ``podman stop``ped, never recreated, so a
-stop/start cycle is nearly free.
-
-No custom images are ever built.  A build step and the run command may use
-different stock images, and every build artifact lands back inside the
-project folder, so a project stays a normal, standalone runnable project
-and needs no platform specific data at runtime.
+Every command runs inside a container: specs are processed by
+:mod:`cooperskeep_bridge.container` and created through
+``podman_util``.  Nodes sharing a processed container name share one
+keepalive instance (commands ``podman exec``'d in); shutdown is
+generated from the spec (stop, or remove when ephemeral).  The
+``/ipc`` bind and the Kaithem environment variables are always
+injected here -- they are container-apps features, not config.
+There is no bare-metal execution and no sudo in this runtime.
 """
 
 from __future__ import annotations
@@ -39,19 +37,17 @@ from typing import Any, Final, Literal
 
 import structlog
 
+from cooperskeep_bridge.config import Config as BridgeConfig
+from cooperskeep_bridge.container import (
+    ContainerError,
+    ProcessedContainer,
+    process_container,
+)
 from kaithem.api.util import get_vardir
 from kaithem.src import podman_util
 
 from . import dap_bridge
-from .appconfig import (
-    APP_SCRIPT_NAME,
-    CommandApp,
-    CommandStep,
-    ContainerAppConfig,
-    ScriptConfig,
-    expand_env,
-    load_config,
-)
+from .appconfig import expand_env, load_config
 from .dap_bridge import DapBridge
 from .env_config import resolve_env_config
 
@@ -79,10 +75,11 @@ OUTPUT_CHUNK_SIZE: Final = 4096
 #: ``kaithem-temp-`` prefix on top of this.
 NAME_PREFIX: Final = "capp-"
 
-#: Path, inside the container, where the app is expected to serve.
+#: Path, inside the container, where the app is expected to serve
+#: its socket.  Injected by this runtime, never by user config.
 SERVER_SOCKET: Final = "/ipc/server.sock"
 
-#: Seconds to wait before restarting an app command that exited.
+#: Seconds to wait before restarting a main fixture that exited.
 RESTART_DELAY: Final = 2.0
 
 #: PID 1 of a keepalive container.  Overriding the entrypoint means a
@@ -90,123 +87,21 @@ RESTART_DELAY: Final = 2.0
 KEEPALIVE_ENTRYPOINT: Final = "sleep"
 KEEPALIVE_ARGS: Final = ["infinity"]
 
-#: Container apps are trusted first-party code.  Host networking lets an
-#: app reach ``KAITHEM_ADDRESS`` and other host services even though
-#: Kaithem itself only listens on the loopback interface.  The app's web
-#: interface still goes through the Unix socket proxy, not a published
-#: port.
 CONTAINER_NETWORK: Final = "host"
 
+#: Host environment variable the data directory bind expands from.
+DATA_ENV_VAR: Final = "KAITHEM_CONTAINER_DATA_DIR"
+
 StatusCallback = Callable[[ContainerStatus], None]
-#: Called with ``(script_name, chunk)`` for each piece of output as it
-#: arrives.  A chunk is raw terminal text, so it may hold several lines,
-#: a partial line, or ANSI escape codes.
 MessageCallback = Callable[[str, str], None]
 CommandCallback = Callable[[str, str, int | None], None]
 
-#: Script name reserved for the app command in snapshots and events.
-APP_COMMAND: Final = APP_SCRIPT_NAME
-
-#: Run status of a manually triggered script.
+#: Run status of a manually triggered action.
 CommandStatus = Literal["stopped", "running", "exited", "failed"]
-
-
-class CommandState:
-    """Everything known about one app or script command.
-
-    The runtime keeps one of these per script plus one for the app, so the
-    UI can build its launch buttons and consoles from a single list and
-    every log line can be routed to the console that produced it.
-    """
-
-    def __init__(self, name: str, steps: list[CommandStep], background: bool):
-        self.name = name
-        self.steps = steps
-        self.background = background
-        self.status: str = "stopped"
-        self.exit_code: int | None = None
-        self.proc: subprocess.Popen[bytes] | None = None
-        self.cancel = threading.Event()
-        self.thread: threading.Thread | None = None
-        # Output chunks, capped at LOG_BUFFER_CHARS.  Kept as chunks rather
-        # than lines so raw terminal output (ANSI codes, carriage returns)
-        # replays faithfully.
-        self.log: deque[str] = deque()
-        self._log_size = 0
-        self.dap = any(step.get("dap", False) for step in steps)
-        self.dap_id: str | None = None
-        self.dap_bridge: DapBridge | None = None
-
-    def append_output(self, chunk: str) -> None:
-        """Append an output chunk, trimming the oldest text past the cap."""
-        if not chunk:
-            return
-        self.log.append(chunk)
-        self._log_size += len(chunk)
-        while self._log_size > LOG_BUFFER_CHARS and len(self.log) > 1:
-            self._log_size -= len(self.log.popleft())
-
-    def clear_output(self) -> None:
-        """Discard all buffered output."""
-        self.log.clear()
-        self._log_size = 0
-
-    def log_text(self) -> str:
-        """Return the buffered output as one string."""
-        return "".join(self.log)
-
-    def snapshot(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "background": self.background,
-            "status": self.status,
-            "exit_code": self.exit_code,
-            "log": self.log_text(),
-            "dap": self.dap,
-            "dap_id": self.dap_id,
-        }
-
-
-def kaithem_local_address() -> str:
-    """Return the ``http://127.0.0.1:<port>`` Kaithem itself serves on.
-
-    Used as ``KAITHEM_ADDRESS``.  Apps only need it if they can reach the
-    host directly (host networking or published ports).
-    """
-    # Imported lazily: ``config`` pulls in a lot and is not needed until a
-    # runtime asks for its environment.
-    from kaithem.src.config import config
-
-    port = config.get("http_port", 8000)
-    return f"http://127.0.0.1:{port}"
 
 
 def _owner_digest(owner_id: str) -> str:
     return hashlib.sha256(owner_id.encode("utf-8")).hexdigest()
-
-
-def _step_images(steps: list[CommandStep]) -> list[str]:
-    """Return the distinct images used by steps, in first-seen order."""
-    images: list[str] = []
-    for step in steps:
-        if step["image"] not in images:
-            images.append(step["image"])
-    return images
-
-
-def container_name(owner_id: str, image: str) -> str:
-    """Return the deterministic container name for an owner and image.
-
-    The name is derived only from the owning resource id and the image, so
-    every command that uses the same owner and image shares one container.
-    """
-    if not owner_id:
-        raise ValueError("owner_id is required")
-    if not image:
-        raise ValueError("image is required")
-    key = f"{owner_id}\n{podman_util.resolve_image_name(image)}"
-    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
-    return f"{NAME_PREFIX}{digest[:12]}"
 
 
 def runtime_dir(owner_id: str) -> str:
@@ -217,12 +112,7 @@ def runtime_dir(owner_id: str) -> str:
 
 
 def sandbox_dir(owner_id: str) -> str:
-    """Return an ephemeral ``/data`` directory for the app's dev runtime.
-
-    Dev runs are for experimenting, so they get a throwaway data folder
-    under the vardir sandbox instead of the module's own data, and nothing
-    they write can end up in a real instance's storage.
-    """
+    """Return an ephemeral ``/data`` directory for the app's dev runtime."""
     if not owner_id:
         raise ValueError("owner_id is required")
     return os.path.join(
@@ -234,28 +124,171 @@ def sandbox_dir(owner_id: str) -> str:
     )
 
 
+class _LogState:
+    """Log buffer + process handles shared by actions and fixtures."""
+
+    def __init__(self, node_id: str, label: str):
+        self.node_id = node_id
+        self.label = label
+        self.status: str = "stopped"
+        self.exit_code: int | None = None
+        self.proc: subprocess.Popen[bytes] | None = None
+        self.procs: set[subprocess.Popen[bytes]] = set()
+        self.cancel = threading.Event()
+        self.thread: threading.Thread | None = None
+        self.log: deque[str] = deque()
+        self._log_size = 0
+        self.io_lock = threading.Lock()
+        self.container_name: str | None = None
+        self.container_image: str | None = None
+
+    def append_output(self, chunk: str) -> None:
+        if not chunk:
+            return
+        self.log.append(chunk)
+        self._log_size += len(chunk)
+        while self._log_size > LOG_BUFFER_CHARS and len(self.log) > 1:
+            self._log_size -= len(self.log.popleft())
+
+    def clear_output(self) -> None:
+        self.log.clear()
+        self._log_size = 0
+
+    def log_text(self) -> str:
+        return "".join(self.log)
+
+
+class CommandState(_LogState):
+    """Everything known about one runnable action."""
+
+    def __init__(self, key: str, definition: dict):
+        super().__init__(f"action:{key}", str(definition.get("name", key)))
+        self.name = key
+        self.definition = definition
+        self.background = bool(definition.get("background", False))
+        self.interactive = bool(definition.get("interactive", False))
+        self.dap = bool(definition.get("dap", False))
+        self.dap_id: str | None = None
+        self.dap_bridge: DapBridge | None = None
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "label": self.label,
+            "kind": "action",
+            "node_id": self.node_id,
+            "background": self.background,
+            "interactive": self.interactive,
+            "status": self.status,
+            "exit_code": self.exit_code,
+            "log": self.log_text(),
+            "dap": self.dap,
+            "dap_id": self.dap_id,
+            "container_name": self.container_name,
+            "container_image": self.container_image,
+        }
+
+
+class FixtureState(_LogState):
+    """Everything known about one fixture."""
+
+    def __init__(self, name: str, definition: dict):
+        super().__init__(f"fixture:{name}", name)
+        self.name = name
+        self.definition = definition
+        self.auto_restart = False
+
+    @property
+    def background(self) -> bool:
+        return "background" in self.definition
+
+    def snapshot(self) -> dict[str, Any]:
+        command = self.definition.get("run", self.definition.get("background"))
+        return {
+            "name": self.name,
+            "label": self.label,
+            "kind": "fixture",
+            "node_id": self.node_id,
+            "background": self.background,
+            "interactive": False,
+            "status": self.status,
+            "exit_code": self.exit_code,
+            "log": self.log_text(),
+            "dap": False,
+            "dap_id": None,
+            "container_name": self.container_name,
+            "container_image": self.container_image,
+            "command": "run"
+            if "run" in self.definition
+            else ("background" if self.background else None),
+            "has_command": command is not None,
+        }
+
+
+class MainState:
+    """One ``[[main]]`` entry and its observable status."""
+
+    def __init__(self, index: int, definition: dict):
+        self.index = index
+        self.node_id = f"main:{index}"
+        self.definition = definition
+        self.type = str(definition.get("type", ""))
+        self.label = self.type
+        self.status: str = "stopped"
+        self.exit_code: int | None = None
+
+    def snapshot(self, fixture: FixtureState | None) -> dict[str, Any]:
+        return {
+            "name": self.node_id,
+            "label": self.label,
+            "kind": "main",
+            "node_id": self.node_id,
+            "index": self.index,
+            "type": self.type,
+            "fixture": self.definition.get("fixture"),
+            "port": self.definition.get("port"),
+            "for": self.definition.get("for"),
+            "status": self.status,
+            "exit_code": self.exit_code,
+            "log": fixture.log_text() if fixture is not None else "",
+            "container_name": (
+                fixture.container_name if fixture is not None else None
+            ),
+            "background": True,
+            "interactive": False,
+            "dap": False,
+            "dap_id": None,
+        }
+
+
+def kaithem_local_address() -> str:
+    """Return the ``http://127.0.0.1:<port>`` Kaithem itself serves on."""
+    from kaithem.src.config import config
+
+    port = config.get("http_port", 8000)
+    return f"http://127.0.0.1:{port}"
+
+
 class ContainerSession:
     """One long lived container that commands are exec'd into.
 
     The container runs ``sleep infinity`` as PID 1 and every command is
-    run with ``podman exec``.  The container is created once and then only
-    ever stopped and started, so its writable layer survives a restart.
+    run with ``podman exec``.  It is created once from the processed
+    spec and then only ever stopped and started (or removed, when the
+    spec is ephemeral), so its writable layer survives a restart.
     """
 
     def __init__(
         self,
-        owner_id: str,
-        image: str,
-        bindings: dict[str, str],
-        workdir: str = "/app",
+        processed: ProcessedContainer,
+        create_env: dict[str, str] | None = None,
     ):
-        self.owner_id = owner_id
-        self.image = image
-        self.name = container_name(owner_id, image)
-        self.bindings = dict(bindings)
-        self.workdir = workdir
-        # Serialises create/start so two commands never race to make the
-        # same container.
+        self.processed = processed
+        self.owner_id = ""
+        self.image = processed.image
+        self.name = processed.name
+        self.workdir = processed.working_dir or "/app"
+        self._create_env = dict(create_env or {})
         self._lock = threading.RLock()
 
     def ensure_running(self) -> None:
@@ -270,31 +303,21 @@ class ContainerSession:
                 podman_util.start_container(self.name)
 
     def _create(self) -> None:
-        for host in self.bindings:
+        for host in self.processed.bind_sources:
             os.makedirs(host, exist_ok=True)
+        options = self.processed.podman_util_options(default_workdir="/app")
+        options["env"] = dict(self._create_env)
         proc = podman_util.run_container(
-            image=self.image,
-            name=self.name,
-            bindings=self.bindings,
-            workdir=self.workdir,
+            **options,
             args=list(KEEPALIVE_ARGS),
             entrypoint=KEEPALIVE_ENTRYPOINT,
             detach=True,
             track=True,
-            network=CONTAINER_NETWORK,
-            # Trusted first-party apps run as the host user so bind mounts
-            # are owned by the invoking account, not a subordinate UID.
-            keep_user=True,
-            # Keep the container so a stop/start cycle is free.
-            remove_on_exit=False,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
         assert proc is not None
-        # ``--detach`` makes podman print the id and exit, so this returns
-        # quickly; reading it turns a launch failure into an exception
-        # instead of a silently missing container.
         _out, err = proc.communicate(timeout=120)
         if proc.returncode != 0:
             detail = err.decode("utf-8", "replace").strip()
@@ -312,12 +335,7 @@ class ContainerSession:
         stderr: int | None = None,
         tty: bool = False,
     ) -> subprocess.Popen[bytes]:
-        """Run a command in the container, starting it first if needed.
-
-        ``tty`` allocates a pseudo terminal so the command line buffers
-        its output instead of block buffering it; use it for commands
-        whose output is streamed live.
-        """
+        """Run a command in the container, starting it first if needed."""
         if not args:
             raise ValueError("args is required")
         with self._lock:
@@ -334,9 +352,12 @@ class ContainerSession:
         )
 
     def stop(self) -> None:
-        """Stop the container, keeping it and its writable layer around."""
+        """Generated shutdown: stop, or remove when ephemeral."""
         with self._lock:
-            podman_util.stop_keep(self.name)
+            if self.processed.ephemeral:
+                podman_util.remove_container(self.name)
+            else:
+                podman_util.stop_keep(self.name)
 
     def remove(self) -> None:
         """Delete the container entirely."""
@@ -348,14 +369,14 @@ class ContainerSession:
 
 
 class ContainerRuntime:
-    """Run one project folder as a container through ``podman_util``.
+    """Run one project folder through ``podman_util``.
 
-    ``project_folder`` becomes ``/app`` in every container and is where a
-    build must put its output.  ``data_dir`` becomes ``/data`` and is the
-    only persistent place the app is expected to write.
-
-    ``base_path`` is the URL prefix the app is reachable at; it is passed
-    to the container as ``BASE_PATH`` so the app can build its own links.
+    ``project_folder`` is where the config and code live (bind it
+    explicitly, e.g. ``./:/app``); ``data_dir`` is the instance data
+    directory, offered to specs as ``${KAITHEM_CONTAINER_DATA_DIR}``.
+    ``base_path`` is the URL prefix the app is reachable at.
+    ``project_name`` always overrides the detected project name --
+    the owning instance/app knows it programmatically.
     """
 
     def __init__(
@@ -366,6 +387,7 @@ class ContainerRuntime:
         base_path: str,
         env_base_dir: str | None = None,
         env_values: dict[str, str] | None = None,
+        project_name: str | None = None,
     ):
         if not owner_id:
             raise ValueError("owner_id is required")
@@ -380,19 +402,15 @@ class ContainerRuntime:
         self.project_folder = os.path.abspath(project_folder)
         self.data_dir = os.path.abspath(data_dir)
         self.base_path = base_path
+        self._project_name = project_name
         self._ipc_dir = os.path.join(runtime_dir(owner_id), "ipc")
 
-        # Guards the resolved values of ``[[env-config]]`` entries and the
-        # directory relative ``file`` paths resolve against.
         self._env_lock = threading.RLock()
         self._env_base_dir = os.path.abspath(
             env_base_dir or self.project_folder
         )
         self._env_values = dict(env_values or {})
 
-        # Guards ``_status``, ``_error``, ``_want_running`` and ``_dev``;
-        # separate from the other locks so a status read never blocks on
-        # container I/O.
         self._state_lock = threading.RLock()
         self._status: ContainerStatus = "stopped"
         self._error: str | None = None
@@ -400,25 +418,23 @@ class ContainerRuntime:
         self._dev = False
 
         self._sessions: dict[str, ContainerSession] = {}
+        self._session_users: dict[str, set[str]] = {}
         self._session_lock = threading.Lock()
-        # Only one foreground script may run at a time.  Background scripts
-        # and the app never take this lock.
         self._foreground_lock = threading.Lock()
 
-        # Guards the command states and their logs.
         self._command_lock = threading.RLock()
-        self._commands: dict[str, CommandState] = {}
+        self._actions: dict[str, CommandState] = {}
+        self._fixtures: dict[str, FixtureState] = {}
+        self._mains: list[MainState] = []
 
         self._message_callbacks: list[MessageCallback] = []
         self._command_callbacks: list[CommandCallback] = []
         self._status_callbacks: list[StatusCallback] = []
         self._notify_lock = threading.Lock()
 
-        self.config: ContainerAppConfig
+        self.config: BridgeConfig
         self.reload_config()
 
-        #: Set by the owning resource so the app can call back into
-        #: Kaithem.  Apps that never connect to the server ignore it.
         self.api_key: str | None = None
 
     # -- Introspection --------------------------------------------------
@@ -439,95 +455,185 @@ class ContainerRuntime:
             return self._dev
 
     @property
+    def mains(self) -> list[dict]:
+        return [dict(m.definition) for m in self._mains]
+
+    def web_main(self) -> dict | None:
+        """The web-exposed main (webserver/staticfiles), if any."""
+        for main in self._mains:
+            if main.type in ("webserver", "staticfiles"):
+                return dict(main.definition)
+        return None
+
+    @property
     def supports_run(self) -> bool:
-        """Whether the app is a command run inside a container."""
-        app = self.config["app"]
-        return app is not None and app["kind"] == "command"
+        return any(m.type in ("webserver", "daemon") for m in self._mains)
 
     @property
     def app_kind(self) -> str | None:
-        app = self.config["app"]
-        return None if app is None else app["kind"]
+        web = self.web_main()
+        if web is not None:
+            return str(web["type"])
+        if self._mains:
+            return "daemon"
+        return None
 
     @property
     def web_enabled(self) -> bool:
-        """Whether this project is reachable over the web.
-
-        A static app always is; a command app may opt out with
-        ``[app] web = false`` to run as a UIless service.
-        """
-        app = self.config["app"]
-        if app is None:
-            return False
-        if app["kind"] == "staticfiles":
-            return True
-        return app["web"]
+        return self.web_main() is not None
 
     @property
     def run_images(self) -> list[str]:
-        """Distinct images used by the run steps, in order."""
-        app = self.config["app"]
-        if app is None or app["kind"] != "command":
-            return []
-        return _step_images(app["steps"])
+        images: list[str] = []
+        specs: list[dict] = []
+        for main in self._mains:
+            fixture = self.config.fixtures.get(
+                str(main.definition.get("fixture", ""))
+            )
+            if fixture and fixture.get("container"):
+                specs.append(cast_spec(fixture["container"]))
+        for action in self.config.actions:
+            if action.get("container"):
+                specs.append(cast_spec(action["container"]))
+        for spec in specs:
+            try:
+                processed = self._processed_for_spec(spec, "probe", "probe")
+            except Exception:
+                continue
+            if processed.image not in images:
+                images.append(processed.image)
+        return images
 
     @property
-    def scripts(self) -> dict[str, ScriptConfig]:
-        """Named commands the project exposes as runnable actions."""
-        return self.config["scripts"]
+    def scripts(self) -> dict[str, Any]:
+        """Legacy-shaped view: action states keyed by action name."""
+        with self._command_lock:
+            return dict(self._actions)  # type: ignore[return-value]
+
+    @property
+    def actions(self) -> list[dict]:
+        return [dict(a) for a in self.config.actions]
+
+    def _all_states(self) -> list[_LogState]:
+        with self._command_lock:
+            return [*self._actions.values(), *self._fixtures.values()]
+
+    def _state_for_node(self, node_id: str) -> _LogState | None:
+        with self._command_lock:
+            if node_id.startswith("action:"):
+                return self._actions.get(node_id[len("action:") :])
+            if node_id.startswith("fixture:"):
+                return self._fixtures.get(node_id[len("fixture:") :])
+            if node_id.startswith("main:"):
+                try:
+                    index = int(node_id.split(":", 1)[1])
+                except ValueError:
+                    return None
+                if 0 <= index < len(self._mains):
+                    fixture_name = self._mains[index].definition.get("fixture")
+                    if isinstance(fixture_name, str):
+                        return self._fixtures.get(fixture_name)
+                return None
+            if node_id in self._actions:
+                return self._actions[node_id]
+            return self._fixtures.get(node_id)
 
     def get_commands(self) -> list[dict[str, Any]]:
-        """Snapshot every command, with the app always first."""
+        """Snapshot every action (legacy ``commands`` list)."""
         with self._command_lock:
-            names: list[str] = []
-            if APP_COMMAND in self._commands:
-                names.append(APP_COMMAND)
-            names.extend(name for name in self._commands if name != APP_COMMAND)
-            return [self._commands[name].snapshot() for name in names]
+            return [s.snapshot() for s in self._actions.values()]
+
+    def get_actions(self) -> list[dict[str, Any]]:
+        return self.get_commands()
+
+    def get_fixtures(self) -> list[dict[str, Any]]:
+        with self._command_lock:
+            return [s.snapshot() for s in self._fixtures.values()]
+
+    def get_mains(self) -> list[dict[str, Any]]:
+        with self._command_lock:
+            result = []
+            for main in self._mains:
+                fixture_name = main.definition.get("fixture")
+                fixture = (
+                    self._fixtures.get(str(fixture_name))
+                    if fixture_name
+                    else None
+                )
+                result.append(main.snapshot(fixture))
+            return result
+
+    def get_nodes(self) -> list[dict[str, Any]]:
+        return self.get_mains() + self.get_fixtures() + self.get_actions()
+
+    def get_pages(self) -> list[dict[str, Any]]:
+        """Declared ``[[pages]]`` entries (markdown help pages)."""
+        return [dict(page) for page in self.config.pages]
+
+    def resolve_page_file(self, page_name: str) -> str:
+        """Absolute markdown file for a page's shortcut name."""
+        for page in self.config.pages:
+            if page["page"] == page_name:
+                resolved = self.config.resolve_page_file(page)
+                if resolved is None:
+                    raise KeyError(f"Page {page_name!r} has no markdown file")
+                return str(resolved)
+        raise KeyError(f"Unknown page {page_name!r}")
+
+    def page_file_path(self, relative: str) -> str:
+        """Absolute path of a file under the project folder (pages)."""
+        root = os.path.realpath(self.project_folder)
+        candidate = os.path.realpath(os.path.join(root, relative))
+        if candidate != root and not candidate.startswith(root + os.sep):
+            raise KeyError(f"Path {relative!r} escapes the project folder")
+        if not os.path.isfile(candidate):
+            raise KeyError(f"No such project file {relative!r}")
+        return candidate
 
     def get_command_log(self, name: str) -> str:
-        """Return one command's buffered output as raw terminal text."""
-        with self._command_lock:
-            state = self._commands.get(name)
-            return state.log_text() if state is not None else ""
+        state = self._state_for_node(name)
+        if state is not None:
+            return state.log_text()
+        if name == "app":
+            for snapshot in self.get_mains():
+                return str(snapshot["log"])
+        return ""
 
     def get_command_dap_id(self, name: str) -> str | None:
-        """Return the access id of a command's DAP bridge, if any."""
-        with self._command_lock:
-            state = self._commands.get(name)
-            return state.dap_id if state is not None else None
+        state = self._state_for_node(name)
+        if isinstance(state, CommandState):
+            return state.dap_id
+        return None
 
     @property
     def ipc_dir(self) -> str:
-        """Directory bound to ``/ipc``; holds the app's server socket."""
         return self._ipc_dir
 
     def unix_target(self) -> str:
-        """Return the proxy target for the app's server socket."""
         return f"unix://{os.path.join(self._ipc_dir, 'server.sock')}"
 
-    def static_source_dir(self) -> str:
-        """Absolute path of the directory a static app is served from."""
-        app = self.config["app"]
-        if app is None or app["kind"] != "staticfiles":
-            raise RuntimeError("This project is not a static file app")
-        return os.path.join(self.project_folder, app["source"])
+    def static_source_dir(self, main: dict | None = None) -> str:
+        """Absolute path of the staticfiles main's directory."""
+        candidates = (
+            [main]
+            if main is not None
+            else [m.definition for m in self._mains if m.type == "staticfiles"]
+        )
+        for candidate in candidates:
+            if candidate and candidate.get("type") == "staticfiles":
+                return str(candidate["for"])
+        raise RuntimeError("This project has no static files main")
 
     def container_names(self) -> list[str]:
         with self._session_lock:
-            return [session.name for session in self._sessions.values()]
+            return list(self._sessions)
 
     def get_environment(self, image: str | None = None) -> dict[str, str]:
-        """Return the environment every command runs with.
+        """Adapter + ``[env]`` + env-config environment (pre-container).
 
-        The project's ``[env]`` entries may reference predefined
-        variables such as ``${IMAGE_ARCH}``, which are expanded from the
-        image the command is about to run in.  Pass the step's image to
-        expand them; pass ``None`` for a display-only view that leaves
-        the references as written.
-
-        ``[[env-config]]`` values are applied after ``[env]``, so an
-        explicit setting wins over a fixed environment entry.
+        ``[env]`` entries may reference ``${IMAGE_ARCH}``; pass the
+        spec's image to expand them.  Container-spec environment and
+        per-node env are layered on top at exec time.
         """
         env: dict[str, str] = {
             "SERVER_ADDRESS": SERVER_SOCKET,
@@ -536,7 +642,7 @@ class ContainerRuntime:
         }
         if self.api_key:
             env["KAITHEM_API_KEY"] = self.api_key
-        for key, template in self.config["env"].items():
+        for key, template in self.config.env.items():
             if image is None:
                 env[key] = template
             else:
@@ -549,19 +655,29 @@ class ContainerRuntime:
             env_base_dir = self._env_base_dir
         env.update(
             resolve_env_config(
-                self.config["env_config"], env_values, env_base_dir
+                list(self.config.env_config), env_values, env_base_dir
             )
         )
         return env
 
+    def _exec_env(
+        self,
+        processed: ProcessedContainer,
+        node_env: dict[str, str] | None,
+    ) -> dict[str, str]:
+        env = self.get_environment(processed.image)
+        env.update(processed.environment)
+        if node_env:
+            env.update(node_env)
+        return env
+
     # -- Log and command plumbing ---------------------------------------
 
-    def _emit(self, name: str, chunk: str) -> None:
-        """Append an output chunk to a command's log and notify listeners."""
+    def _emit(self, node_id: str, chunk: str) -> None:
         if not isinstance(chunk, str):
             raise TypeError("chunk must be a string")
         with self._command_lock:
-            state = self._commands.get(name)
+            state = self._state_for_node(node_id)
             if state is None:
                 return
             state.append_output(chunk)
@@ -569,21 +685,18 @@ class ContainerRuntime:
             callbacks = list(self._message_callbacks)
         for callback in callbacks:
             try:
-                callback(name, chunk)
+                callback(node_id, chunk)
             except Exception:
                 logger.exception("Container app log callback failed")
 
-    def _emit_line(self, name: str, text: str) -> None:
-        """Emit a synthetic line (a header or status message) to a log."""
-        self._emit(name, text + "\r\n")
+    def _emit_line(self, node_id: str, text: str) -> None:
+        self._emit(node_id, text + "\r\n")
 
-    def _stream_output(self, name: str, proc: subprocess.Popen[bytes]) -> None:
-        """Stream a command's output to its log as it is produced.
-
-        Reads raw bytes and decodes incrementally, so multi-byte UTF-8
-        characters split across reads survive, and output is forwarded the
-        moment it arrives rather than one whole line at a time.
-        """
+    def _stream_output_to(
+        self,
+        proc: subprocess.Popen[bytes],
+        emit_chunk: Callable[[str], None],
+    ) -> None:
         stdout = proc.stdout
         assert stdout is not None
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
@@ -597,28 +710,37 @@ class ContainerRuntime:
                 break
             text = decoder.decode(data)
             if text:
-                self._emit(name, text)
+                emit_chunk(text)
         tail = decoder.decode(b"", True)
         if tail:
-            self._emit(name, tail)
+            emit_chunk(tail)
 
-    def _set_command_state(
-        self, name: str, status: str, exit_code: int | None = None
+    def _stream_output(
+        self, node_id: str, proc: subprocess.Popen[bytes]
     ) -> None:
-        """Update a command's run status and notify listeners."""
-        with self._command_lock:
-            state = self._commands.get(name)
-            if state is None:
-                return
-            state.status = status
-            state.exit_code = exit_code
+        self._stream_output_to(proc, lambda chunk: self._emit(node_id, chunk))
+
+    def _notify_command(
+        self, node_id: str, status: str, exit_code: int | None
+    ) -> None:
         with self._notify_lock:
             callbacks = list(self._command_callbacks)
         for callback in callbacks:
             try:
-                callback(name, status, exit_code)
+                callback(node_id, status, exit_code)
             except Exception:
                 logger.exception("Container app command callback failed")
+
+    def _set_state_status(
+        self,
+        state: _LogState,
+        status: str,
+        exit_code: int | None = None,
+    ) -> None:
+        with self._command_lock:
+            state.status = status
+            state.exit_code = exit_code
+        self._notify_command(state.node_id, status, exit_code)
 
     def add_message_callback(self, callback: MessageCallback) -> None:
         with self._notify_lock:
@@ -648,7 +770,6 @@ class ContainerRuntime:
                 self._status_callbacks.remove(callback)
 
     def set_error_state(self, error: str | None) -> None:
-        """Set or clear the error shown next to the app in the UI."""
         if error is not None and not isinstance(error, str):
             raise TypeError("error must be a string or None")
         with self._state_lock:
@@ -661,39 +782,48 @@ class ContainerRuntime:
             if self._status == status:
                 return
             self._status = status
-        with self._command_lock:
-            app_state = self._commands.get(APP_COMMAND)
-            if app_state is not None:
-                app_state.status = status
         with self._notify_lock:
-            status_callbacks = list(self._status_callbacks)
-            command_callbacks = list(self._command_callbacks)
-        for callback in status_callbacks:
+            callbacks = list(self._status_callbacks)
+        for callback in callbacks:
             try:
                 callback(status)
             except Exception:
                 logger.exception("Container app status callback failed")
-        if app_state is not None:
-            for callback in command_callbacks:
-                try:
-                    callback(APP_COMMAND, status, app_state.exit_code)
-                except Exception:
-                    logger.exception("Container app command callback failed")
+
+    def write_input(self, node_id: str, data: str | bytes) -> bool:
+        """Write keyboard input to a node's running process (2-way)."""
+        state = self._state_for_node(node_id)
+        if state is None:
+            return False
+        with self._command_lock:
+            proc = state.proc
+        if proc is None or proc.stdin is None:
+            return False
+        payload = data.encode() if isinstance(data, str) else data
+        try:
+            with state.io_lock:
+                proc.stdin.write(payload)
+                proc.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            return False
+        return True
 
     # -- Config state ---------------------------------------------------
 
     def is_built(self) -> bool:
         """Whether a usable app exists on disk.
 
-        Building is a manual developer action, so a command app is always
-        startable; a static app is only usable once its output directory
-        exists.
+        Building is a manual developer action, so webserver/daemon
+        mains are always startable; a staticfiles main is only
+        usable once its output directory exists.
         """
-        app = self.config["app"]
-        if app is None:
+        if not self._mains:
             return False
-        if app["kind"] == "staticfiles":
-            return os.path.isdir(self.static_source_dir())
+        for main in self._mains:
+            if main.type == "staticfiles" and not os.path.isdir(
+                self.static_source_dir(main.definition)
+            ):
+                return False
         return True
 
     def set_env_config(
@@ -701,368 +831,248 @@ class ContainerRuntime:
         values: dict[str, str] | None,
         base_dir: str | None = None,
     ) -> None:
-        """Replace the resolved ``[[env-config]]`` values used by commands.
-
-        Running commands keep the environment they were started with; the
-        new values apply to the next command that launches.
-        """
         with self._env_lock:
             self._env_values = dict(values or {})
             if base_dir is not None:
                 self._env_base_dir = os.path.abspath(base_dir)
 
     def reload_config(self) -> None:
-        config = load_config(self.project_folder)
-        self._sync_commands(config)
+        config = load_config(
+            self.project_folder, project_name=self._project_name
+        )
+        self._sync_states(config)
         self.config = config
 
-    def _sync_commands(self, config: ContainerAppConfig) -> None:
-        """Match the command states to the scripts in a fresh config."""
-        app = config["app"]
-        desired: dict[str, tuple[list[CommandStep], bool]] = {}
-        if app is not None and app["kind"] == "command":
-            desired[APP_COMMAND] = (app["steps"], True)
-        for name, script in config["scripts"].items():
-            desired[name] = (script["steps"], script["background"])
+    def _sync_states(self, config: BridgeConfig) -> None:
+        """Match node states to a fresh config; stop stale nodes."""
+        desired_actions: dict[str, dict] = {}
+        for action in config.actions:
+            desired_actions[BridgeConfig.action_suffix(action)] = dict(action)
+        desired_fixtures = {
+            name: dict(defn) for name, defn in config.fixtures.items()
+        }
 
-        stale: list[CommandState] = []
+        stale_mains: list[MainState] = []
         with self._command_lock:
-            for name, state in self._commands.items():
-                if name in desired:
-                    state.steps, state.background = desired[name]
+            old_mains = self._mains
+            self._mains = [
+                MainState(i, dict(m)) for i, m in enumerate(config.mains)
+            ]
+            for old in old_mains:
+                if old.index >= len(self._mains) or (
+                    self._mains[old.index].definition != old.definition
+                ):
+                    stale_mains.append(old)
+            # Preserve main statuses across a pure reload.
+            for new, old in zip(self._mains, old_mains):
+                if new.definition == old.definition:
+                    new.status = old.status
+
+            stale_actions: list[CommandState] = []
+            for key, state in self._actions.items():
+                if key in desired_actions:
+                    state.definition = desired_actions[key]
+                    state.background = bool(
+                        desired_actions[key].get("background", False)
+                    )
+                    state.interactive = bool(
+                        desired_actions[key].get("interactive", False)
+                    )
+                    state.dap = bool(desired_actions[key].get("dap", False))
                 else:
-                    stale.append(state)
-            for state in stale:
-                self._commands.pop(state.name, None)
-            for name, (steps, background) in desired.items():
-                if name in self._commands:
-                    continue
-                state = CommandState(name, steps, background)
-                if name == APP_COMMAND:
-                    state.status = self._status
-                self._commands[name] = state
+                    stale_actions.append(state)
+            for state in stale_actions:
+                self._actions.pop(state.name, None)
+            for key, defn in desired_actions.items():
+                self._actions.setdefault(key, CommandState(key, defn))
 
-        for state in stale:
+            stale_fixtures: list[FixtureState] = []
+            for name, state in self._fixtures.items():
+                if name in desired_fixtures:
+                    state.definition = desired_fixtures[name]
+                else:
+                    stale_fixtures.append(state)
+            for state in stale_fixtures:
+                self._fixtures.pop(state.name, None)
+            for name, defn in desired_fixtures.items():
+                self._fixtures.setdefault(name, FixtureState(name, defn))
+
+        for main in stale_mains:
+            fixture_name = main.definition.get("fixture")
+            if (
+                isinstance(fixture_name, str)
+                and fixture_name in self._fixtures
+                and main.status != "stopped"
+            ):
+                try:
+                    self.stop_fixture(fixture_name)
+                except Exception:
+                    logger.debug(
+                        "Stale main fixture stop failed", exc_info=True
+                    )
+        for state in stale_actions:
             self._cancel_state(state)
-            if state.name == APP_COMMAND:
-                with self._state_lock:
-                    self._want_running = False
+            self._release_user(state)
+        for state in stale_fixtures:
+            state.auto_restart = False
+            self._cancel_state(state)
+            self._release_user(state)
 
-    def _cancel_state(self, state: CommandState) -> None:
-        """Ask a running command to stop and kill its exec client."""
+    def _cancel_state(self, state: _LogState) -> None:
         state.cancel.set()
         with self._command_lock:
-            proc = state.proc
-            bridge = state.dap_bridge
+            procs = list(state.procs)
+            if state.proc is not None:
+                procs.append(state.proc)
+            bridge = (
+                state.dap_bridge if isinstance(state, CommandState) else None
+            )
         if bridge is not None:
             try:
                 bridge.stop()
             except Exception:
                 logger.debug("Failed to stop DAP bridge", exc_info=True)
-        if proc is None:
-            return
-        try:
-            proc.kill()
-        except Exception:
-            logger.debug("Failed to kill command client", exc_info=True)
+        for proc in procs:
+            try:
+                proc.kill()
+            except Exception:
+                logger.debug("Failed to kill command client", exc_info=True)
 
-    # -- Lifecycle ------------------------------------------------------
+    # -- Container sessions ----------------------------------------------
 
     def _prepare_dirs(self) -> None:
         os.makedirs(self.project_folder, exist_ok=True)
         os.makedirs(self.data_dir, exist_ok=True)
         os.makedirs(self._ipc_dir, exist_ok=True)
 
-    def _bindings(self) -> dict[str, str]:
-        return {
-            self.project_folder: "/app",
-            self.data_dir: "/data",
-            self._ipc_dir: "/ipc",
-        }
-
-    def _session(self, image: str) -> ContainerSession:
-        key = podman_util.resolve_image_name(image)
-        with self._session_lock:
-            session = self._sessions.get(key)
-            if session is None:
-                session = ContainerSession(
-                    self.owner_id, image, self._bindings()
-                )
-                self._sessions[key] = session
-            return session
-
-    def start(self, dev: bool = False) -> None:
-        """Run the app command inside a container.
-
-        Does nothing but launch the command; it never builds.  Building
-        is always a manual developer action.
-        """
-        app = self.config["app"]
-        if app is None or app["kind"] != "command":
-            raise RuntimeError("This project has no run command")
-
-        state = self._app_state()
-        state.cancel.clear()
-        with self._state_lock:
-            self._want_running = True
-            self._dev = dev
-        self._set_status("loading")
-        try:
-            self._prepare_dirs()
-            self._launch(app)
-        except Exception as exc:
-            with self._state_lock:
-                self._want_running = False
-            self.set_error_state(str(exc))
-            self._set_status("stopped")
-            raise
-        self.set_error_state(None)
-
-    def _app_state(self) -> CommandState:
-        with self._command_lock:
-            state = self._commands.get(APP_COMMAND)
-        if state is None:
-            raise RuntimeError("This project has no run command")
-        return state
-
-    def _launch(self, app: CommandApp) -> None:
-        """Run the setup steps, then keep the final step running."""
-        state = self._app_state()
-        steps = app["steps"]
-        for step in steps[:-1]:
-            if step.get("dap", False):
-                raise RuntimeError("A dap step cannot be a setup step")
-            code = self._run_attached(state, step)
-            if code != 0:
+    def _processed_for_spec(
+        self, spec: dict, node_name: str, node_key: str
+    ) -> ProcessedContainer:
+        volumes = spec.get("volumes") or []
+        for entry in volumes:
+            if isinstance(entry, str):
+                parts = entry.split(":")
+                target = parts[1] if len(parts) > 1 else parts[0]
+            elif isinstance(entry, dict):
+                target = str(entry.get("target", ""))
+            else:
+                continue
+            if target == "/ipc":
                 raise RuntimeError(
-                    f"Setup command failed with exit code {code}"
+                    f"container for {node_key} binds /ipc, which is "
+                    "reserved by container apps"
                 )
-        final = steps[-1]
-        if final.get("dap", False):
-            self._launch_dap(state, final)
-        else:
-            self._launch_persistent(state, final)
-
-    def _launch_persistent(
-        self, state: CommandState, step: CommandStep
-    ) -> None:
-        session = self._session(step["image"])
-        proc = session.exec(
-            list(step["command"]),
-            env=self.get_environment(step["image"]),
-            workdir="/app",
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            tty=True,
-        )
-        assert proc.stdout is not None
-        with self._command_lock:
-            state.proc = proc
-            state.exit_code = None
-        with self._state_lock:
-            status: ContainerStatus = "dev" if self._dev else "running"
-        self._set_command_state(APP_COMMAND, status, None)
-        self._set_status(status)
-        thread = threading.Thread(
-            target=self._monitor,
-            args=(state, proc, step),
-            daemon=True,
-            name=f"capp-mon-{session.name}",
-        )
-        with self._command_lock:
-            state.thread = thread
-        thread.start()
-
-    def _monitor(
-        self,
-        state: CommandState,
-        proc: subprocess.Popen[bytes],
-        step: CommandStep,
-    ) -> None:
-        """Stream the app's output and restart it if it dies."""
-        self._stream_output(APP_COMMAND, proc)
-        code = proc.wait()
-
-        with self._command_lock:
-            if state.proc is not proc:
-                # Superseded by a newer launch or an explicit stop.
-                return
-            state.proc = None
-            state.exit_code = code
-        with self._state_lock:
-            want_running = self._want_running
-
-        if not want_running:
-            self._set_status("stopped")
-            return
-
-        self.set_error_state(f"App exited with code {code}")
-        self._emit_line(APP_COMMAND, f"App exited with code {code}; restarting")
-        self._set_command_state(APP_COMMAND, state.status, code)
-        time.sleep(RESTART_DELAY)
-        with self._state_lock:
-            if not self._want_running:
-                self._set_status("stopped")
-                return
+        host_env = dict(os.environ)
+        host_env[DATA_ENV_VAR] = self.data_dir
         try:
-            self._launch_persistent(state, step)
-        except Exception as exc:
-            logger.exception("Failed to restart container app")
-            self.set_error_state(str(exc))
-            self._set_status("stopped")
+            return process_container(
+                spec,
+                project_name=self.config.project_name,
+                node_name=node_name,
+                host_env=host_env,
+                base_dir=self.project_folder,
+                passthrough_env=False,
+                extra_volumes=[f"{self._ipc_dir}:/ipc"],
+                default_network=CONTAINER_NETWORK,
+                default_workdir="/app",
+            )
+        except ContainerError as error:
+            raise RuntimeError(str(error)) from error
 
-    def _launch_dap(self, state: CommandState, step: CommandStep) -> None:
-        """Launch the app's debug entry point and keep the adapter running.
+    def _acquire_session(
+        self, spec: dict, node_name: str, node_key: str
+    ) -> tuple[ContainerSession, ProcessedContainer]:
+        processed = self._processed_for_spec(spec, node_name, node_key)
+        with self._session_lock:
+            session = self._sessions.get(processed.name)
+            if session is not None:
+                if session.processed.spec_key() != processed.spec_key():
+                    raise RuntimeError(
+                        f"container name {processed.name} is already "
+                        "in use with a different spec"
+                    )
+                self._session_users.setdefault(processed.name, set()).add(
+                    node_key
+                )
+            else:
+                session = ContainerSession(
+                    processed,
+                    create_env=self._exec_env(processed, None),
+                )
+                self._sessions[processed.name] = session
+                self._session_users[processed.name] = {node_key}
+        try:
+            session.ensure_running()
+        except Exception:
+            self._release_user_key(processed.name, node_key, stop=False)
+            raise
+        return session, session.processed
 
-        The adapter stays alive until the app is stopped or the browser
-        explicitly disconnects it; detaching a browser does not stop it.
-        """
-        session = self._session(step["image"])
-        bridge = DapBridge(
-            session,
-            list(step["command"]),
-            self.get_environment(step["image"]),
-            workdir="/app",
-            launch=step.get("launch"),
-        )
-        bridge.start()
-        bridge_id = dap_bridge.register(bridge)
-        with self._command_lock:
-            state.dap_bridge = bridge
-            state.dap_id = bridge_id
-            state.exit_code = None
-        with self._state_lock:
-            status: ContainerStatus = "dev" if self._dev else "running"
-        self._set_command_state(APP_COMMAND, status, None)
-        self._set_status(status)
-        thread = threading.Thread(
-            target=self._monitor_dap,
-            args=(state, bridge, bridge_id),
-            daemon=True,
-            name=f"capp-dap-mon-{session.name}",
-        )
-        with self._command_lock:
-            state.thread = thread
-        thread.start()
-
-    def _monitor_dap(
-        self, state: CommandState, bridge: DapBridge, bridge_id: str
+    def _release_user_key(
+        self, container_name: str, node_key: str, stop: bool = True
     ) -> None:
-        """Keep the app's DAP adapter alive and restart it if it dies."""
-        try:
-            while not state.cancel.is_set() and bridge.is_running():
-                time.sleep(0.1)
-        finally:
-            bridge.stop()
-            dap_bridge.unregister(bridge_id)
-            with self._command_lock:
-                if state.dap_bridge is bridge:
-                    state.dap_bridge = None
-                    state.dap_id = None
-        with self._state_lock:
-            want_running = self._want_running
-        if not want_running or state.cancel.is_set():
-            self._set_status("stopped")
-            return
-        self.set_error_state("Debug adapter exited")
-        self._emit_line(APP_COMMAND, "Debug adapter exited; restarting")
-        time.sleep(RESTART_DELAY)
-        with self._state_lock:
-            if not self._want_running:
-                self._set_status("stopped")
-                return
-        try:
-            self._launch_dap(state, state.steps[-1])
-        except Exception as exc:
-            logger.exception("Failed to restart DAP adapter")
-            self.set_error_state(str(exc))
-            self._set_status("stopped")
-
-    def stop(self) -> None:
-        """Stop the app and every script command.
-
-        Safe to call when already stopped.
-        """
-        with self._state_lock:
-            self._want_running = False
-
-        self._stop_all_commands()
-        for session in self._sessions_snapshot():
+        session: ContainerSession | None = None
+        with self._session_lock:
+            users = self._session_users.get(container_name)
+            if users is not None:
+                users.discard(node_key)
+                if users:
+                    return
+                del self._session_users[container_name]
+            if stop:
+                session = self._sessions.pop(container_name, None)
+        if session is not None:
             try:
                 session.stop()
             except Exception:
                 logger.exception("Failed to stop container session")
 
-        with self._command_lock:
-            app_state = self._commands.get(APP_COMMAND)
-            if app_state is not None and app_state.proc is not None:
-                try:
-                    app_state.proc.wait(timeout=15)
-                except Exception:
-                    logger.debug("Killing stuck exec client", exc_info=True)
-                    try:
-                        app_state.proc.kill()
-                    except Exception:
-                        pass
-                app_state.proc = None
-        self._set_status("stopped")
+    def _release_user(self, state: _LogState) -> None:
+        if state.container_name:
+            self._release_user_key(state.container_name, state.node_id)
 
-    def _stop_all_commands(self) -> None:
-        """Cancel every running command and wait for its thread."""
-        with self._command_lock:
-            states = list(self._commands.values())
-        for state in states:
-            self._cancel_state(state)
-        for state in states:
-            thread = state.thread
-            if thread is not None and thread.is_alive():
-                thread.join(timeout=10)
-
-    def _sessions_snapshot(self) -> list[ContainerSession]:
+    def _force_remove_container(self, container_name: str) -> None:
+        session: ContainerSession | None = None
         with self._session_lock:
-            return list(self._sessions.values())
-
-    def delete_runtime(self) -> None:
-        """Stop every command and delete the runtime's containers.
-
-        The project files are left untouched.
-        """
-        self.stop()
-        for session in self._sessions_snapshot():
+            session = self._sessions.pop(container_name, None)
+            self._session_users.pop(container_name, None)
+        if session is not None:
             try:
                 session.remove()
             except Exception:
                 logger.exception("Failed to remove container session")
-        with self._session_lock:
-            self._sessions.clear()
+        # Every other node sharing this container is now stopped.
+        for state in self._all_states():
+            if state.container_name == container_name:
+                state.cancel.set()
+                self._kill_state_procs(state)
+                self._set_state_status(state, "stopped", None)
 
-    def _run_steps(self, state: CommandState, steps: list[CommandStep]) -> int:
-        """Run steps in order, stopping at the first failure or cancel.
+    def _kill_state_procs(self, state: _LogState) -> None:
+        with self._command_lock:
+            procs = list(state.procs)
+            if state.proc is not None:
+                procs.append(state.proc)
+        for proc in procs:
+            try:
+                proc.kill()
+            except Exception:
+                logger.debug("Failed to kill command client", exc_info=True)
 
-        Returns the exit code of the first failing step, or 0 when every
-        step succeeded.
-        """
-        for step in steps:
-            if state.cancel.is_set():
-                return -1
-            if step.get("dap", False):
-                return self._run_dap_step(state, step)
-            code = self._run_attached(state, step)
-            if code != 0 or state.cancel.is_set():
-                return code
-        return 0
-
-    def _run_attached(self, state: CommandState, step: CommandStep) -> int:
-        """Run a command to completion, streaming its output to its log."""
-        session = self._session(step["image"])
-        command = step["command"]
-        self._emit_line(state.name, f"$ {' '.join(command)}")
+    def _start_exec(
+        self,
+        state: _LogState,
+        session: ContainerSession,
+        processed: ProcessedContainer,
+        command_text: str,
+        node_env: dict[str, str] | None,
+        interactive_stdin: bool = True,
+    ) -> subprocess.Popen[bytes]:
         proc = session.exec(
-            list(command),
-            env=self.get_environment(step["image"]),
-            workdir="/app",
-            stdin=subprocess.DEVNULL,
+            ["/bin/bash", "-c", command_text],
+            env=self._exec_env(processed, node_env),
+            workdir=processed.working_dir or "/app",
+            stdin=subprocess.PIPE if interactive_stdin else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             tty=True,
@@ -1070,37 +1080,468 @@ class ContainerRuntime:
         assert proc.stdout is not None
         with self._command_lock:
             state.proc = proc
+            state.procs.add(proc)
             if state.cancel.is_set():
                 proc.kill()
-        self._stream_output(state.name, proc)
+        return proc
+
+    def _finish_exec(
+        self, state: _LogState, proc: subprocess.Popen[bytes]
+    ) -> int:
         code = proc.wait()
         with self._command_lock:
             if state.proc is proc:
                 state.proc = None
+            state.procs.discard(proc)
         return code
 
-    def _run_dap_step(self, state: CommandState, step: CommandStep) -> int:
-        """Run a script's debug entry point and bridge its adapter to the UI.
+    def _exec_capture(
+        self,
+        session: ContainerSession,
+        processed: ProcessedContainer,
+        command_text: str,
+        node_env: dict[str, str] | None,
+        timeout: float,
+    ) -> tuple[int, str]:
+        proc = session.exec(
+            ["/bin/bash", "-c", command_text],
+            env=self._exec_env(processed, node_env),
+            workdir=processed.working_dir or "/app",
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            tty=False,
+        )
+        try:
+            out, _err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out, _err = proc.communicate()
+            return 124, out.decode(errors="replace")
+        return proc.returncode or 0, out.decode(errors="replace")
 
-        Blocks until the adapter exits or the command is canceled.  The
-        bridge stays registered so the UI can attach a debugger to it.
+    # -- Fixtures ----------------------------------------------------------
+
+    def _fixture_state(self, name: str) -> FixtureState:
+        with self._command_lock:
+            state = self._fixtures.get(name)
+        if state is None:
+            raise KeyError(f"No fixture named {name!r}")
+        return state
+
+    def start_fixture(self, name: str, auto_restart: bool = False) -> None:
+        """Bring one fixture up (dependencies first), ready-gated."""
+        self._fixture_state(name)  # validate early
+        for dep in self.config.fixture_order([name]):
+            self._start_one_fixture(
+                dep, auto_restart=auto_restart and dep == name
+            )
+
+    def _start_one_fixture(self, name: str, auto_restart: bool) -> None:
+        state = self._fixture_state(name)
+        with self._command_lock:
+            if state.status == "running":
+                if auto_restart:
+                    state.auto_restart = True
+                return
+            if state.status == "starting":
+                return
+        definition = state.definition
+        spec = definition.get("container")
+        if not isinstance(spec, dict):
+            raise RuntimeError(
+                f"fixture {name} has no container (config error)"
+            )
+        state.cancel.clear()
+        state.auto_restart = auto_restart
+        state.exit_code = None
+        state.clear_output()
+        self._set_state_status(state, "starting", None)
+        try:
+            self._prepare_dirs()
+            session, processed = self._acquire_session(
+                spec, name, state.node_id
+            )
+            state.container_name = processed.name
+            state.container_image = processed.image
+            node_env = definition.get("env")
+            node_env = dict(node_env) if isinstance(node_env, dict) else None
+            run_cmd = definition.get("run")
+            if run_cmd is not None:
+                from cooperskeep_bridge.config import command_text
+
+                self._emit_line(state.node_id, f"$ {command_text(run_cmd)}")
+                proc = self._start_exec(
+                    state,
+                    session,
+                    processed,
+                    command_text(run_cmd),
+                    node_env,
+                )
+                self._stream_output(state.node_id, proc)
+                code = self._finish_exec(state, proc)
+                if code != 0 or state.cancel.is_set():
+                    raise RuntimeError(
+                        f"fixture {name} failed with exit code {code}"
+                    )
+            elif definition.get("background") is not None:
+                from cooperskeep_bridge.config import command_text
+
+                text = command_text(definition["background"])
+                self._emit_line(state.node_id, f"$ {text}")
+                proc = self._start_exec(
+                    state, session, processed, text, node_env
+                )
+                thread = threading.Thread(
+                    target=self._monitor_fixture,
+                    args=(state, session, processed, text, node_env, proc),
+                    daemon=True,
+                    name=f"capp-fixture-{name}",
+                )
+                with self._command_lock:
+                    state.thread = thread
+                thread.start()
+            # No run or background: just the container itself.
+            ready = definition.get("ready_wait")
+            if ready is not None:
+                from cooperskeep_bridge.config import command_text
+
+                timeout = float(
+                    definition.get(
+                        "detect_timeout",
+                        definition.get("timeout", 120),
+                    )
+                )
+                if not self._poll_ready(
+                    state,
+                    session,
+                    processed,
+                    command_text(ready),
+                    node_env,
+                    timeout,
+                ):
+                    raise RuntimeError(
+                        f"fixture {name} ready_wait did not pass "
+                        f"within {timeout:.0f}s"
+                    )
+        except Exception as exc:
+            self._set_state_status(state, "failed", state.exit_code)
+            self._emit_line(state.node_id, f"Fixture {name} failed: {exc}")
+            raise
+        self._set_state_status(state, "running", 0)
+
+    def _poll_ready(
+        self,
+        state: FixtureState,
+        session: ContainerSession,
+        processed: ProcessedContainer,
+        command_text: str,
+        node_env: dict[str, str] | None,
+        timeout: float,
+    ) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if state.cancel.is_set():
+                return False
+            remaining = max(1.0, deadline - time.monotonic())
+            code, _out = self._exec_capture(
+                session,
+                processed,
+                command_text,
+                node_env,
+                timeout=min(10.0, remaining),
+            )
+            if code == 0:
+                return True
+            time.sleep(0.2)
+        return False
+
+    def _monitor_fixture(
+        self,
+        state: FixtureState,
+        session: ContainerSession,
+        processed: ProcessedContainer,
+        text: str,
+        node_env: dict[str, str] | None,
+        proc: subprocess.Popen[bytes],
+    ) -> None:
+        current = proc
+        while True:
+            self._stream_output(state.node_id, current)
+            code = self._finish_exec(state, current)
+            if state.cancel.is_set() or not state.auto_restart:
+                self._set_state_status(
+                    state,
+                    "stopped" if state.cancel.is_set() else "failed",
+                    code,
+                )
+                return
+            self.set_error_state(
+                f"Fixture {state.name} exited with code {code}"
+            )
+            self._emit_line(
+                state.node_id,
+                f"Fixture {state.name} exited with code {code}; restarting",
+            )
+            self._set_state_status(state, "failed", code)
+            time.sleep(RESTART_DELAY)
+            if state.cancel.is_set() or not state.auto_restart:
+                self._set_state_status(state, "stopped", code)
+                return
+            try:
+                current = self._start_exec(
+                    state, session, processed, text, node_env
+                )
+            except Exception as exc:
+                logger.exception("Failed to restart fixture")
+                self.set_error_state(str(exc))
+                self._set_state_status(state, "failed", code)
+                return
+            self._set_state_status(state, "running", None)
+
+    def stop_fixture(self, name: str, force: bool = False) -> None:
+        """Generated shutdown of one fixture (kill its exec client,
+        release the shared container; force removes the container)."""
+        state = self._fixture_state(name)
+        state.auto_restart = False
+        state.cancel.set()
+        self._kill_state_procs(state)
+        container_name = state.container_name
+        if force and container_name:
+            self._force_remove_container(container_name)
+        thread = state.thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=10)
+        if not force:
+            self._release_user(state)
+        self._set_state_status(state, "stopped", state.exit_code)
+
+    def _stop_all_fixtures(self) -> None:
+        with self._command_lock:
+            names = list(self._fixtures)
+        for name in names:
+            with self._command_lock:
+                state = self._fixtures.get(name)
+                active = state is not None and state.status not in (
+                    "stopped",
+                    "failed",
+                )
+            if active:
+                try:
+                    self.stop_fixture(name)
+                except Exception:
+                    logger.debug("Fixture stop failed", exc_info=True)
+
+    # -- Actions -----------------------------------------------------------
+
+    def _action_state(self, key: str) -> CommandState:
+        plain = key.removeprefix("action:")
+        with self._command_lock:
+            state = self._actions.get(plain)
+        if state is None:
+            raise KeyError(f"No action named {key!r}")
+        return state
+
+    def run_action(self, key: str) -> None:
+        """Start one action; returns immediately (thread streams)."""
+        state = self._action_state(key)
+        with self._command_lock:
+            if state.status == "running":
+                raise RuntimeError(f"Action {key!r} is already running")
+            background = state.background
+        if not background:
+            if not self._foreground_lock.acquire(blocking=False):
+                raise RuntimeError(
+                    "Another foreground command is already running"
+                )
+        try:
+            self._prepare_dirs()
+            with self._command_lock:
+                if state.status == "running":
+                    raise RuntimeError(f"Action {key!r} is already running")
+                state.cancel.clear()
+                state.exit_code = None
+                state.clear_output()
+            self._set_state_status(state, "running", None)
+            thread = threading.Thread(
+                target=self._run_action_thread,
+                args=(state, background),
+                daemon=True,
+                name=f"capp-action-{state.name}",
+            )
+            with self._command_lock:
+                state.thread = thread
+            thread.start()
+        except Exception:
+            if not background:
+                self._foreground_lock.release()
+            raise
+
+    # Legacy names used by the resource layer.
+    def run_script(self, name: str) -> None:
+        self.run_action(name)
+
+    def _run_action_thread(self, state: CommandState, background: bool) -> None:
+        name = state.name
+        try:
+            self._emit_line(state.node_id, f"Running action {name}")
+            code = self._execute_action(state, state.definition, None)
+            if state.cancel.is_set():
+                self._emit_line(state.node_id, f"Action {name} canceled")
+                self._set_state_status(state, "stopped", None)
+            elif code == 0:
+                self._emit_line(
+                    state.node_id, f"Action {name} exited with code 0"
+                )
+                self._set_state_status(state, "exited", 0)
+            else:
+                self._emit_line(
+                    state.node_id, f"Action {name} exited with code {code}"
+                )
+                self._set_state_status(state, "failed", code)
+        except Exception as exc:
+            logger.exception("Container app action failed")
+            self._emit_line(state.node_id, f"Action {name} failed: {exc}")
+            self._set_state_status(state, "failed", None)
+        finally:
+            with self._command_lock:
+                state.proc = None
+                state.thread = None
+            if not background:
+                self._foreground_lock.release()
+
+    def _execute_action(
+        self,
+        state: CommandState,
+        definition: dict,
+        capture: list[str] | None,
+    ) -> int:
+        """Run preconditions (parallel, captured), includes, then cmd.
+
+        ``capture=None`` streams to the action's log; a list collects
+        output (precondition semantics: shown only on failure).
         """
-        session = self._session(step["image"])
+
+        def emit_chunk(chunk: str) -> None:
+            if capture is not None:
+                capture.append(chunk)
+            else:
+                self._emit(state.node_id, chunk)
+
+        def emit_line(text: str) -> None:
+            emit_chunk(text + "\r\n")
+
+        if state.cancel.is_set():
+            return -1
+
+        preconditions: list[str] = list(definition.get("preconditions", []))
+        if preconditions:
+            results: list[tuple[str, int, list[str]]] = []
+            results_lock = threading.Lock()
+
+            def run_pre(ref: str) -> None:
+                target = self.config.resolve_action_ref(ref)
+                captured: list[str] = []
+                code = self._execute_action(state, dict(target), captured)
+                with results_lock:
+                    results.append((ref, code, captured))
+
+            threads = [
+                threading.Thread(target=run_pre, args=(ref,), daemon=True)
+                for ref in preconditions
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            failed = [r for r in results if r[1] != 0]
+            for ref, code, _captured in results:
+                emit_line(f"[precondition {ref}] exit {code}")
+            if failed:
+                for ref, code, captured in failed:
+                    emit_line(f"[precondition {ref}] output (exit {code}):")
+                    for chunk in captured:
+                        emit_chunk(chunk)
+                return failed[0][1]
+
+        for ref in definition.get("includes", []):
+            target = self.config.resolve_action_ref(str(ref))
+            code = self._execute_action(state, dict(target), capture)
+            if code != 0 or state.cancel.is_set():
+                return code
+
+        command = definition.get("cmd")
+        if command is None:
+            return 0
+        from cooperskeep_bridge.config import command_text
+
+        text = command_text(command)  # type: ignore[arg-type]
+        spec = definition.get("container")
+        if not isinstance(spec, dict):
+            raise RuntimeError("action has no container (config error)")
+        category = str(definition.get("category", "")).strip(" /")
+        action_name = str(definition.get("name", ""))
+        suffix = f"{category}/{action_name}" if category else action_name
+        session, processed = self._acquire_session(spec, suffix, state.node_id)
+        state.container_name = processed.name
+        state.container_image = processed.image
+        node_env = definition.get("env")
+        node_env = dict(node_env) if isinstance(node_env, dict) else None
+        try:
+            if definition.get("dap"):
+                return self._run_dap_action(
+                    state,
+                    definition,
+                    session,
+                    processed,
+                    text,
+                    node_env,
+                    emit_chunk,
+                    emit_line,
+                )
+            emit_line(f"$ {text}")
+            if capture is not None:
+                proc = self._start_exec(
+                    state,
+                    session,
+                    processed,
+                    text,
+                    node_env,
+                    interactive_stdin=False,
+                )
+                self._stream_output_to(proc, emit_chunk)
+                return self._finish_exec(state, proc)
+            proc = self._start_exec(state, session, processed, text, node_env)
+            self._stream_output(state.node_id, proc)
+            return self._finish_exec(state, proc)
+        finally:
+            self._release_user_key(processed.name, state.node_id)
+
+    def _run_dap_action(
+        self,
+        state: CommandState,
+        definition: dict,
+        session: ContainerSession,
+        processed: ProcessedContainer,
+        text: str,
+        node_env: dict[str, str] | None,
+        emit_chunk: Callable[[str], None],
+        emit_line: Callable[[str], None],
+    ) -> int:
         bridge = DapBridge(
             session,
-            list(step["command"]),
-            self.get_environment(step["image"]),
-            workdir="/app",
-            launch=step.get("launch"),
+            ["/bin/bash", "-c", text],
+            self._exec_env(processed, node_env),
+            workdir=processed.working_dir or "/app",
+            launch=definition.get("launch"),
         )
         bridge.start()
         bridge_id = dap_bridge.register(bridge)
         with self._command_lock:
             state.dap_bridge = bridge
             state.dap_id = bridge_id
-        self._emit_line(state.name, "Debug adapter listening")
-        # Re-fire the command state so the UI learns the access id.
-        self._set_command_state(state.name, state.status, state.exit_code)
+        emit_line("Debug adapter listening")
+        self._notify_command(state.node_id, state.status, state.exit_code)
         try:
             while not state.cancel.is_set() and bridge.is_running():
                 time.sleep(0.1)
@@ -1115,87 +1556,137 @@ class ContainerRuntime:
             return -1
         return 0
 
-    def run_script(self, name: str) -> None:
-        """Start a named script.
-
-        Foreground scripts run one at a time and stream their output to
-        their own log.  A background script may run alongside other
-        commands; starting any script returns immediately.
-        """
-        if name == APP_COMMAND:
-            raise ValueError("'app' is not a script")
-        with self._command_lock:
-            state = self._commands.get(name)
-            if state is None:
-                raise KeyError(f"No script named {name!r}")
-            background = state.background
-            if state.status == "running":
-                raise RuntimeError(f"Script {name!r} is already running")
-
-        if not background:
-            if not self._foreground_lock.acquire(blocking=False):
-                raise RuntimeError(
-                    "Another foreground command is already running"
-                )
-        try:
-            self._prepare_dirs()
-            with self._command_lock:
-                if state.status == "running":
-                    raise RuntimeError(f"Script {name!r} is already running")
-                state.cancel.clear()
-                state.exit_code = None
-                state.status = "running"
-                state.clear_output()
-            self._set_command_state(name, "running", None)
-            thread = threading.Thread(
-                target=self._run_script_thread,
-                args=(state, background),
-                daemon=True,
-                name=f"capp-action-{name}",
-            )
-            with self._command_lock:
-                state.thread = thread
-            thread.start()
-        except Exception:
-            if not background:
-                self._foreground_lock.release()
-            raise
-
-    def _run_script_thread(self, state: CommandState, background: bool) -> None:
-        name = state.name
-        try:
-            self._emit_line(name, f"Running action {name}")
-            code = self._run_steps(state, state.steps)
-            if state.cancel.is_set():
-                self._emit_line(name, f"Action {name} canceled")
-                self._set_command_state(name, "stopped", None)
-            elif code == 0:
-                self._emit_line(name, f"Action {name} exited with code 0")
-                self._set_command_state(name, "exited", 0)
-            else:
-                self._emit_line(name, f"Action {name} exited with code {code}")
-                self._set_command_state(name, "failed", code)
-        except Exception as exc:
-            logger.exception("Container app action failed")
-            self._emit_line(name, f"Action {name} failed: {exc}")
-            self._set_command_state(name, "failed", None)
-        finally:
-            with self._command_lock:
-                state.proc = None
-                state.thread = None
-            if not background:
-                self._foreground_lock.release()
-
-    def stop_script(self, name: str) -> None:
-        """Cancel a running script, or stop the app by its special name."""
-        if name == APP_COMMAND:
+    def stop_action(self, key: str, force: bool = False) -> None:
+        if key in ("app", "main"):
             self.stop()
             return
-        with self._command_lock:
-            state = self._commands.get(name)
-        if state is None:
-            raise KeyError(f"No script named {name!r}")
-        self._cancel_state(state)
+        state = self._action_state(key)
+        state.cancel.set()
+        self._kill_state_procs(state)
+        bridge = state.dap_bridge
+        if bridge is not None:
+            try:
+                bridge.stop()
+            except Exception:
+                logger.debug("Failed to stop DAP bridge", exc_info=True)
+        if force and state.container_name:
+            self._force_remove_container(state.container_name)
+
+    def stop_script(self, name: str) -> None:
+        self.stop_action(name)
+
+    # -- Mains / lifecycle ---------------------------------------------------
+
+    def _main_by_index(self, index: int) -> MainState:
+        if not (0 <= index < len(self._mains)):
+            raise KeyError(f"No main at index {index}")
+        return self._mains[index]
+
+    def start_main(self, index: int) -> None:
+        main = self._main_by_index(index)
+        if main.type == "staticfiles":
+            main.status = (
+                "running"
+                if os.path.isdir(self.static_source_dir(main.definition))
+                else "stopped"
+            )
+            self._notify_command(main.node_id, main.status, None)
+            return
+        fixture_name = main.definition.get("fixture")
+        if not isinstance(fixture_name, str):
+            raise RuntimeError("main has no fixture (config error)")
+        main.status = "starting"
+        self._notify_command(main.node_id, "starting", None)
+        self.start_fixture(fixture_name, auto_restart=True)
+        fixture = self._fixture_state(fixture_name)
+        main.status = fixture.status
+        main.exit_code = fixture.exit_code
+        self._notify_command(main.node_id, main.status, main.exit_code)
+
+    def stop_main(self, index: int, force: bool = False) -> None:
+        main = self._main_by_index(index)
+        fixture_name = main.definition.get("fixture")
+        if isinstance(fixture_name, str):
+            self.stop_fixture(fixture_name, force=force)
+        main.status = "stopped"
+        main.exit_code = None
+        self._notify_command(main.node_id, "stopped", None)
+
+    def start(self, dev: bool = False) -> None:
+        """Start every main entry, in order.  Never builds."""
+        if not self._mains:
+            raise RuntimeError("This project has no main entries")
+        with self._state_lock:
+            self._want_running = True
+            self._dev = dev
+        self._set_status("loading")
+        try:
+            self._prepare_dirs()
+            for index in range(len(self._mains)):
+                self.start_main(index)
+        except Exception as exc:
+            with self._state_lock:
+                self._want_running = False
+            self.set_error_state(str(exc))
+            self._set_status("stopped")
+            raise
+        self.set_error_state(None)
+        self._set_status("dev" if dev else "running")
+
+    def stop(self) -> None:
+        """Stop mains, fixtures and actions; containers are stopped
+        (generated) but kept for reuse unless ephemeral."""
+        with self._state_lock:
+            self._want_running = False
+        for index in range(len(self._mains)):
+            try:
+                self.stop_main(index)
+            except Exception:
+                logger.debug("Main stop failed", exc_info=True)
+        self._stop_all_fixtures()
+        # Cancel actions and wait briefly for their threads (their
+        # steps release container users as they unwind).
+        for state in list(self._actions.values()):
+            if state.status == "running":
+                state.cancel.set()
+                self._kill_state_procs(state)
+        for state in list(self._actions.values()):
+            thread = state.thread
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=10)
+        self._release_user_state_cleanup()
+        self._set_status("stopped")
+
+    def _release_user_state_cleanup(self) -> None:
+        """Release every session user once all nodes are stopped."""
+        with self._session_lock:
+            sessions = list(self._sessions.values())
+            self._session_users.clear()
+        for session in sessions:
+            try:
+                session.stop()
+            except Exception:
+                logger.exception("Failed to stop container session")
+        with self._session_lock:
+            for session in sessions:
+                if session.processed.ephemeral:
+                    self._sessions.pop(session.name, None)
+
+    def _sessions_snapshot(self) -> list[ContainerSession]:
+        with self._session_lock:
+            return list(self._sessions.values())
+
+    def delete_runtime(self) -> None:
+        """Stop everything and delete this runtime's containers."""
+        self.stop()
+        for session in self._sessions_snapshot():
+            try:
+                session.remove()
+            except Exception:
+                logger.exception("Failed to remove container session")
+        with self._session_lock:
+            self._sessions.clear()
+            self._session_users.clear()
 
     def close(self) -> None:
         """Stop everything this runtime started and remove its containers."""
@@ -1203,3 +1694,7 @@ class ContainerRuntime:
             self.delete_runtime()
         except Exception:
             logger.exception("Failed to close container runtime")
+
+
+def cast_spec(spec: object) -> dict:
+    return dict(spec) if isinstance(spec, dict) else {}
