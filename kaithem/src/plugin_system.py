@@ -165,7 +165,7 @@ def load_user_plugins():
         usr = os.path.join(directories.vardir, "plugins")
         try:
             os.makedirs(usr, exist_ok=True)
-        except Exception:
+        except Exception:  # pragma: no-cover - vardir not writable yet
             pass
 
         if os.path.isdir(usr):

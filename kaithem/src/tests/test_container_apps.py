@@ -387,6 +387,320 @@ def test_builtin_provision_copies_template(shm_tmp):
     assert config.mains[0]["type"] == "staticfiles"
 
 
+def test_builtin_provision_unknown_template(shm_tmp):
+    with pytest.raises(ValueError, match="Unknown template"):
+        provisioning.provision_builtin("nope", str(shm_tmp / "proj"))
+
+
+def test_builtin_provision_uv_python_seed(shm_tmp):
+    # uv-python ships an (empty) instance-template folder, so it counts
+    # as instanced: the seed path comes back even though it has no files.
+    project = shm_tmp / "proj"
+    seed = provisioning.provision_builtin("uv-python", str(project))
+    assert seed is not None
+    assert os.path.basename(seed) == provisioning.INSTANCE_TEMPLATE
+    assert (project / "container-app.toml").is_file()
+    assert (project / "main.py").is_file()
+    # The seed is left behind, not copied into the project.
+    assert not (project / provisioning.INSTANCE_TEMPLATE).exists()
+    config = appconfig.load_config(str(project), project_name="demo")
+    assert config.mains[0]["type"] == "daemon"
+
+
+# -- Git-backed provisioning (custom templates + clone) ------------------
+#
+# A real local repository under /dev/shm stands in for a community
+# template / clone remote.  The custom-template mode clones it into the
+# vardir cache once and copies the checkout (minus .git and the seed)
+# into each new project; the clone mode clones straight into the
+# project folder, .git included.  cache_root() is monkeypatched into
+# the shm sandbox so the cache never touches the real vardir.
+
+_GIT_IDENTITY = ["-c", "user.name=Test", "-c", "user.email=test@localhost"]
+
+TEMPLATE_TOML = """
+[container.default]
+image = "alpine:3.20"
+volumes = ["./:/app"]
+
+[[actions]]
+name = "hello"
+cmd = "echo hello"
+
+[[main]]
+type = "daemon"
+fixture = "app"
+
+[fixtures.app]
+background = "sleep 30"
+container = "default"
+"""
+
+# A second branch whose tree differs, so --branch selection is visible.
+BRANCH_TOML = TEMPLATE_TOML.replace("echo hello", "echo from-branch")
+
+
+def _git(cwd, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", "--no-pager", *_GIT_IDENTITY, *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
+def _template_repo(root: Path) -> Path:
+    """Make a template repo: main + a ``feature`` branch, with a seed."""
+    repo = root / "upstream"
+    repo.mkdir(parents=True)
+    _git(repo, "init", "-b", "main")
+    (repo / "container-app.toml").write_text(TEMPLATE_TOML)
+    (repo / "README.md").write_text("upstream readme\n")
+    seed = repo / provisioning.INSTANCE_TEMPLATE
+    seed.mkdir()
+    (seed / "seed.txt").write_text("seed-data\n")
+    nested = seed / "nested"
+    nested.mkdir()
+    (nested / "deep.txt").write_text("deep\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "--quiet", "-m", "main commit")
+    _git(repo, "checkout", "--quiet", "-b", "feature")
+    (repo / "container-app.toml").write_text(BRANCH_TOML)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "--quiet", "-m", "feature commit")
+    _git(repo, "checkout", "--quiet", "main")
+    return repo
+
+
+@pytest.fixture
+def template_repo(shm_tmp, monkeypatch):
+    cache = shm_tmp / "cache"
+    cache.mkdir()
+    monkeypatch.setattr(provisioning, "cache_root", lambda: str(cache))
+    return _template_repo(shm_tmp)
+
+
+def test_cache_path_is_deterministic_and_branch_sensitive(template_repo):
+    a = provisioning.cache_path(str(template_repo))
+    assert a == provisioning.cache_path(str(template_repo))
+    assert a != provisioning.cache_path(str(template_repo), "feature")
+    assert os.path.dirname(a) == provisioning.cache_root()
+    # Trailing slash / .git suffix do not change the base name.
+    assert os.path.basename(a).startswith("upstream-")
+
+
+def test_custom_template_copies_without_git_or_seed(template_repo, shm_tmp):
+    project = shm_tmp / "proj"
+    seed = provisioning.provision_custom(
+        str(template_repo), "", str(project)
+    )
+    assert seed is not None
+    assert os.path.basename(seed) == provisioning.INSTANCE_TEMPLATE
+    # The cache clone holds .git; the project copy must not.
+    assert (project / "container-app.toml").is_file()
+    assert (project / "README.md").read_text() == "upstream readme\n"
+    assert not (project / ".git").exists()
+    assert not (project / provisioning.INSTANCE_TEMPLATE).exists()
+    # The seed in the cache carries the instance data.
+    assert (Path(seed) / "seed.txt").read_text() == "seed-data\n"
+    config = appconfig.load_config(str(project), project_name="demo")
+    assert config.mains[0]["type"] == "daemon"
+
+
+def test_custom_template_cache_reuse_picks_up_new_commits(
+    template_repo, shm_tmp
+):
+    first = shm_tmp / "first"
+    provisioning.provision_custom(str(template_repo), "", str(first))
+    dest = provisioning.cache_path(str(template_repo))
+    assert os.path.isdir(os.path.join(dest, ".git"))
+
+    # A new upstream commit must reach the next project via the
+    # fetch/reset/clean cache update, and stray cache files must go.
+    (template_repo / "README.md").write_text("v2 readme\n")
+    _git(template_repo, "add", "-A")
+    _git(template_repo, "commit", "--quiet", "-m", "v2")
+    (Path(dest) / "stray.txt").write_text("stray\n")
+
+    second = shm_tmp / "second"
+    provisioning.provision_custom(str(template_repo), "", str(second))
+    assert (second / "README.md").read_text() == "v2 readme\n"
+    assert not (second / "stray.txt").exists()
+    assert not (Path(dest) / "stray.txt").exists()
+
+
+def test_custom_template_branch_selection(template_repo, shm_tmp):
+    project = shm_tmp / "proj"
+    provisioning.provision_custom(
+        str(template_repo), "feature", str(project)
+    )
+    assert "echo from-branch" in (project / "container-app.toml").read_text()
+
+
+def test_custom_template_empty_repo_rejected(shm_tmp):
+    with pytest.raises(ValueError, match="repository is required"):
+        provisioning.provision_custom("  ", "", str(shm_tmp / "proj"))
+
+
+def test_custom_template_missing_repo_rejected(template_repo, shm_tmp):
+    missing = str(template_repo.parent / "does-not-exist")
+    with pytest.raises(RuntimeError, match="git clone failed"):
+        provisioning.provision_custom(missing, "", str(shm_tmp / "proj"))
+    # Nothing half-cloned is left in the cache or the project.
+    assert not os.path.exists(
+        provisioning.cache_path(missing)
+    )
+    assert not (shm_tmp / "proj").exists()
+
+
+def test_fetch_custom_template_recovers_from_broken_cache(
+    template_repo, shm_tmp
+):
+    # A partial clone (folder without .git) is deleted and re-cloned.
+    dest = provisioning.cache_path(str(template_repo))
+    os.makedirs(dest)
+    (Path(dest) / "junk.txt").write_text("junk\n")
+    fetched = provisioning.fetch_custom_template(str(template_repo))
+    assert fetched == dest
+    assert (Path(dest) / "README.md").is_file()
+    assert not (Path(dest) / "junk.txt").exists()
+
+
+def test_custom_template_cache_without_upstream_is_still_used(
+    template_repo, shm_tmp
+):
+    # If the cached clone's remote is gone (or fetch otherwise fails)
+    # the update is logged and the existing copy is used as-is.
+    dest = provisioning.cache_path(str(template_repo))
+    provisioning.fetch_custom_template(str(template_repo))
+    _git(dest, "remote", "remove", "origin")
+
+    project = shm_tmp / "proj"
+    seed = provisioning.provision_custom(
+        str(template_repo), "", str(project)
+    )
+    assert seed is not None
+    assert (project / "README.md").read_text() == "upstream readme\n"
+
+
+def test_clone_provision_keeps_git_and_seed(template_repo, shm_tmp):
+    project = shm_tmp / "proj"
+    seed = provisioning.provision_clone(
+        str(template_repo), "", str(project)
+    )
+    assert seed is not None
+    assert Path(seed) == project / provisioning.INSTANCE_TEMPLATE
+    # A literal clone: .git and the seed folder stay in the checkout.
+    assert (project / ".git").is_dir()
+    assert (project / "instance-template" / "seed.txt").read_text() == (
+        "seed-data\n"
+    )
+    assert (project / "container-app.toml").is_file()
+
+
+def test_clone_provision_branch_selection(template_repo, shm_tmp):
+    project = shm_tmp / "proj"
+    provisioning.provision_clone(
+        str(template_repo), "feature", str(project)
+    )
+    assert "echo from-branch" in (project / "container-app.toml").read_text()
+    branch = _git(project, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    assert branch == "feature"
+
+
+def test_clone_provision_empty_repo_rejected(shm_tmp):
+    with pytest.raises(ValueError, match="repository is required"):
+        provisioning.provision_clone("", "", str(shm_tmp / "proj"))
+
+
+def test_clone_provision_missing_repo_rejected(shm_tmp):
+    project = shm_tmp / "proj"
+    with pytest.raises(RuntimeError, match="git clone failed"):
+        provisioning.provision_clone(
+            str(shm_tmp / "no-such-repo"), "", str(project)
+        )
+    assert not project.exists()
+
+
+def test_copy_instance_seed_copies_files_and_dirs(shm_tmp):
+    seed = shm_tmp / "seed"
+    (seed / "sub").mkdir(parents=True)
+    (seed / "top.txt").write_text("top\n")
+    (seed / "sub" / "deep.txt").write_text("deep\n")
+    data = shm_tmp / "data"
+    provisioning.copy_instance_seed(str(seed), str(data))
+    assert (data / "top.txt").read_text() == "top\n"
+    assert (data / "sub" / "deep.txt").read_text() == "deep\n"
+
+
+@pytest.fixture
+def capp_module():
+    """A throwaway module for create_container_app end-to-end tests."""
+    from kaithem.src import modules
+
+    name = "cappcreate" + str(time.time()).replace(".", "_")
+    modules.newModule(name)
+    try:
+        yield name
+    finally:
+        modules.rmModule(name)
+
+
+def test_create_container_app_custom_mode(template_repo, capp_module):
+    # End to end through the resource layer: project files are laid
+    # down from the cached template, and the instance-template seed
+    # becomes the default instance's data.
+    resource = plugin.resource_types.create_container_app(
+        capp_module,
+        {
+            "name": "customapp",
+            "mode": "custom",
+            "repo": str(template_repo),
+        },
+    )
+    assert resource == "customapp"
+    root = modules_state.filename_for_file_resource(
+        capp_module, "customapp.d"
+    )
+    project = Path(root) / "app"
+    assert (project / "container-app.toml").is_file()
+    assert not (project / ".git").exists()
+    # The default instance's data dir is a sibling resource, seeded
+    # from the template's instance-template folder.
+    instance_root = modules_state.filename_for_file_resource(
+        capp_module, "customapp_default.d"
+    )
+    data = Path(instance_root) / "data" / "seed.txt"
+    assert data.read_text() == "seed-data\n"
+
+
+def test_create_container_app_clone_mode(template_repo, capp_module):
+    resource = plugin.resource_types.create_container_app(
+        capp_module,
+        {
+            "name": "cloneapp",
+            "mode": "clone",
+            "repo": str(template_repo),
+        },
+    )
+    assert resource == "cloneapp"
+    root = modules_state.filename_for_file_resource(
+        capp_module, "cloneapp.d"
+    )
+    project = Path(root) / "app"
+    assert (project / ".git").is_dir()
+    assert (project / "container-app.toml").is_file()
+
+
+def test_create_container_app_unknown_mode_rejected(shm_tmp):
+    with pytest.raises(ValueError, match="Unknown creation mode"):
+        plugin.resource_types.create_container_app(
+            "testmodule",
+            {"name": "badmode", "mode": "teleport"},
+        )
+
+
 def test_create_dir_drops_filedata_tree():
     # Browsing a project exposes <resource>.d directory resources;
     # a new app there belongs beside the containing app/instance,

@@ -204,7 +204,7 @@ def open_private_text_write(p):
     except Exception:
         try:
             os.close(x)
-        except Exception:
+        except Exception:  # pragma: no-cover - handle already closed
             pass
         return open(p, "w")
 

@@ -579,3 +579,58 @@ def test_tags():
 
     t1.value = -1000
     assert t1.value == 50
+
+
+# -- /tagpoints/<path:path> page (specific_tagpoint in tags_ui.py) -------
+
+
+async def test_specific_tagpoint_page_for_existing_tag():
+    from kaithem.src import tagpoints
+
+    from .helpers import make_client
+
+    # allTags holds weakrefs, so keep a strong reference for the test.
+    tag = tagpoints.Tag("/system/unit_test_tagpoint_page")
+    client = await make_client()
+
+    response = await client.get("/tagpoints/system/unit_test_tagpoint_page")
+    assert response.status_code == 200
+    assert b"unit_test_tagpoint_page" in await response.get_data()
+
+    # POST is accepted too (the page is also reached from forms).
+    response = await client.post("/tagpoints/system/unit_test_tagpoint_page")
+    assert response.status_code == 200
+    assert tag.name == "/system/unit_test_tagpoint_page"
+
+
+async def test_specific_tagpoint_page_normalizes_bare_name():
+    from kaithem.src import tagpoints
+
+    from .helpers import make_client
+
+    # allTags holds weakrefs, so keep a strong reference for the test.
+    tag = tagpoints.Tag("/system/unit_test_tagpoint_bare")
+    client = await make_client()
+
+    # No leading slash: the handler prepends one before lookup.
+    response = await client.get("/tagpoints/system/unit_test_tagpoint_bare")
+    assert response.status_code == 200
+    assert tag.name == "/system/unit_test_tagpoint_bare"
+
+
+async def test_specific_tagpoint_page_unknown_tag_is_404():
+    from .helpers import make_client
+
+    client = await make_client()
+    response = await client.get("/tagpoints/system/no_such_tag_zzz123")
+    assert response.status_code == 404
+
+
+async def test_specific_tagpoint_page_requires_admin():
+    from kaithem.src import quart_app
+
+    client = quart_app.app.test_client(use_cookies=True)
+    response = await client.get("/tagpoints/system/unit_test_tagpoint_page")
+    # Guests are bounced to the login page, not shown the tag page.
+    assert response.status_code in (301, 302, 303)
+    assert "/login" in response.headers.get("Location", "")

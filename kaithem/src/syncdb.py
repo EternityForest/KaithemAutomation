@@ -650,7 +650,7 @@ class SyncDatabase:
             if hasattr(self, "name") and self.name in allSyncDbs:
                 try:
                     del allSyncDbs[self.name]
-                except Exception:
+                except Exception:  # pragma: no-cover - already removed
                     pass
 
 

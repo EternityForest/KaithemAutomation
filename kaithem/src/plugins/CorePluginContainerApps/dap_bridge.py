@@ -180,14 +180,14 @@ class DapBridge:
                     "arguments": {},
                 },
             )
-        except Exception:
+        except Exception:  # pragma: no-cover - adapter already exited
             pass
         try:
             proc.wait(timeout=_DISCONNECT_WAIT_S)
         except Exception:
             try:
                 proc.kill()
-            except Exception:
+            except Exception:  # pragma: no-cover - process already gone
                 pass
         self._to_browser(None)
 
@@ -358,7 +358,7 @@ class DapBridge:
             return
         try:
             loop.call_soon_threadsafe(queue.put_nowait, text)
-        except Exception:
+        except Exception:  # pragma: no-cover - browser loop already gone
             pass
 
 

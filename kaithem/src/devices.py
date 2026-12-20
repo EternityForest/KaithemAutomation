@@ -462,7 +462,7 @@ class DeviceRuntimeState(iot_devices.host.DeviceHostContainer):
 
         try:
             self.tagpoints.clear()
-        except Exception:
+        except Exception:  # pragma: no-cover - defensive teardown/best-effort path
             pass
 
         try:

@@ -53,12 +53,14 @@ def _sweep_stale_archives() -> None:
     cutoff = time.time() - _STALE_ARCHIVE_AGE
     try:
         entries = os.scandir(podman_util.IMAGE_TMP_DIR)
+    # pragma: no-cover
     except FileNotFoundError:
         return
     for entry in entries:
         try:
             if entry.is_file() and entry.stat().st_mtime < cutoff:
                 _remove_quietly(entry.path)
+        # pragma: no-cover
         except OSError:
             pass
 

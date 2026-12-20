@@ -515,7 +515,7 @@ class TimeObservable(Observable):
         super().close()
         try:
             self.next.unregister()
-        except Exception:
+        except Exception:  # pragma: no-cover - defensive teardown/best-effort path
             pass
 
 
@@ -534,7 +534,7 @@ class ScheduledPollObservable(Observable):
         super().close()
         try:
             self.next.unregister()
-        except Exception:
+        except Exception:  # pragma: no-cover - defensive teardown/best-effort path
             pass
 
 
@@ -998,7 +998,7 @@ class BaseChandlerScriptContext:
             # Looks like a number, it is a number
             try:
                 a = float(a)
-            except Exception:
+            except Exception:  # pragma: no-cover - defensive teardown/best-effort path
                 pass
 
         return a

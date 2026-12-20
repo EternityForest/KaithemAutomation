@@ -593,7 +593,7 @@ def setGroupLimit(group: str, limit: str, val: int | float) -> None:
         if val == 0:
             try:
                 Groups[group].get("limits", {}).pop(limit)
-            except Exception:
+            except Exception:  # pragma: no-cover - limit not set
                 pass
         else:
             # TODO unlikely race condition here

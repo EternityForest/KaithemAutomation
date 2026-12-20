@@ -10,11 +10,14 @@ import time
 import niquests
 import PIL
 import quart
+import structlog
 from scullery import scheduling
 
 from kaithem.api import settings
 from kaithem.api.decorator_tags import unauthenticated
 from kaithem.src import directories, pages, quart_app
+
+logger = structlog.get_logger(__name__)
 
 
 def get_fn(x, y, z, map="openstreetmap"):
@@ -94,7 +97,13 @@ def get_layers_config() -> dict:
             with open(config_path) as f:
                 return json.load(f)
         except (OSError, json.JSONDecodeError):
-            pass
+            # A corrupt or unreadable config falls back to defaults
+            # below (and overwrites the file), so say so in the log.
+            logger.warning(
+                "Could not load map tile layers config; using defaults",
+                config_path=config_path,
+                exc_info=True,
+            )
 
     # Create default config if it doesn't exist
     os.makedirs(os.path.dirname(config_path), exist_ok=True)

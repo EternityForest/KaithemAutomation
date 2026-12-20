@@ -908,7 +908,7 @@ class GenericTagPointClass(Generic[T]):
                 # But we do it ourselves because we want to add a warning later.
                 self._poller.unregister()
                 self._poller = None
-            except Exception:
+            except Exception:  # pragma: no-cover - defensive teardown/best-effort path
                 pass
 
     def __call__(

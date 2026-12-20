@@ -214,7 +214,7 @@ class MidiSourceWorker:
         if proc is not None:
             try:
                 proc.terminate()
-            except Exception:
+            except Exception:  # pragma: no-cover - defensive teardown/best-effort path
                 pass
 
     def wait_until_ready(self, timeout: float = 5.0) -> bool:
@@ -313,7 +313,7 @@ class MidiSourceWorker:
             except Exception:
                 try:
                     proc.kill()
-                except Exception:
+                except Exception:  # pragma: no-cover - process already gone
                     pass
             self._last_exit_returncode = proc.returncode
             with self._lock:

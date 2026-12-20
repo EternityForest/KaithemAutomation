@@ -287,7 +287,7 @@ class LanguageServer:
         # expected when the process already died.
         try:
             self.request("shutdown", None, timeout=2.0)
-        except Exception:
+        except Exception:  # pragma: no-cover - server already exited
             pass
         try:
             self.notify("exit", None)

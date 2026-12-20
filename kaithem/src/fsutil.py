@@ -70,7 +70,7 @@ def clear_dir_keep_mounts(path: str) -> None:
                 try:
                     os.chmod(path, 0o700)
                     os.unlink(child)
-                except OSError:
+                except OSError:  # pragma: no-cover - file already gone
                     pass
 
     try:

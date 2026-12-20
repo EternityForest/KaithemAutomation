@@ -305,7 +305,7 @@ class BluezManager:
             return
         try:
             await bus.wait_for_disconnect()
-        except Exception:
+        except Exception:  # pragma: no-cover - defensive teardown/best-effort path
             pass
 
     async def _poll_loop(self) -> None:
@@ -360,7 +360,7 @@ class BluezManager:
         if bus is not None:
             try:
                 bus.disconnect()
-            except Exception:
+            except Exception:  # pragma: no-cover - bus already disconnected
                 pass
         if event is not None:
             self._notify(event)

@@ -218,7 +218,7 @@ def cleanup():
         if _active[i]() is None:
             try:
                 del _active[i]
-            except KeyError:
+            except KeyError:  # pragma: no-cover - already removed
                 pass
         active = _active.copy()
     for i in list(_unacknowledged.keys()):

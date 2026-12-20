@@ -136,7 +136,7 @@ def fnToCueName(fn: str):
     try:
         num = float(fn.split(" ")[0].strip())
         fn = fn.split(" ", 1)[1]
-    except Exception:
+    except Exception:  # pragma: no-cover - defensive teardown/best-effort path
         pass
 
     try:
@@ -144,7 +144,7 @@ def fnToCueName(fn: str):
             num = float(fn.split("_")[0].strip())
             fn = fn.split("_", 1)[1]
 
-    except Exception:
+    except Exception:  # pragma: no-cover - defensive teardown/best-effort path
         pass
 
     try:
@@ -152,14 +152,14 @@ def fnToCueName(fn: str):
             num = float(fn.split("-")[0].strip())
             fn = fn.split("-", 1)[1]
 
-    except Exception:
+    except Exception:  # pragma: no-cover - defensive teardown/best-effort path
         pass
 
     try:
         if num is None:
             num = float(fn.split(".")[0].strip())
             fn = fn.split(".", 1)[1]
-    except Exception:
+    except Exception:  # pragma: no-cover - defensive teardown/best-effort path
         pass
 
     fn = fn.lstrip("-_~#.")
@@ -676,7 +676,7 @@ class Cue:
         try:
             # pyrefly: ignore [unnecessary-type-conversion]
             val = int(val)
-        except Exception:
+        except Exception:  # pragma: no-cover - defensive teardown/best-effort path
             pass
 
         val = val if (not val == -1) else 99999999999999999

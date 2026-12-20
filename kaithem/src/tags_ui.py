@@ -114,7 +114,7 @@ def specific_tagpoint(path):
     if (not tn.startswith("=")) and not tn.startswith("/"):
         tn = "/" + tn
     if tagpoints.normalize_tag_name(tn) not in tagpoints.allTags:
-        raise ValueError("This tag does not exist")
+        quart.abort(404)
     return pages.get_template("settings/tagpoint.html").render(
         tagName=tn,
         data=quart.request.args,

@@ -151,7 +151,7 @@ class MQTTConnection:
             try:
                 if self.connection:
                     self.connection.disconnect()
-            except Exception:
+            except Exception:  # pragma: no-cover - already disconnected
                 pass
 
             try:

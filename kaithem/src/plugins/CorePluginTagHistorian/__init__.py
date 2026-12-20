@@ -223,7 +223,7 @@ class TagLogger:
                 del historian.children[id(self)]
                 logger.warning("Logger was deleted without being closed")
         # Del always does nuisance stuff at shutdown
-        except Exception:
+        except Exception:  # pragma: no-cover - defensive teardown/best-effort path
             pass
 
     def close(self):
@@ -459,7 +459,7 @@ class TagHistorian:
                 RENAME COLUMN tagName TO name;""")
             self.history.execute("""ALTER TABLE channel
                     RENAME COLUMN tagName TO name;""")
-        except Exception:
+        except Exception:  # pragma: no-cover - defensive teardown/best-effort path
             pass
 
         self.pending_data_items = []

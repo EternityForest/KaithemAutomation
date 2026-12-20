@@ -321,7 +321,7 @@ class WebSocketHandler:
                     widgets[i].on_subscriber_disconnected(
                         self.user, self.connection_id
                     )
-                except Exception:
+                except Exception:  # pragma: no-cover - defensive teardown/best-effort path
                     pass
 
     def closeUnderLock(self):
@@ -585,7 +585,7 @@ class RawWidgetDataHandler:
                     widgets[i].subscriptions_atomic = widgets[
                         i
                     ].subscriptions.copy()
-                except Exception:
+                except Exception:  # pragma: no-cover - defensive teardown/best-effort path
                     pass
 
 

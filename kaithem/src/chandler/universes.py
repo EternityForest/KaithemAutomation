@@ -631,7 +631,7 @@ class EnttecUniverse(Universe):
     def close(self):
         try:
             self.sender.onFrame(None)
-        except Exception:
+        except Exception:  # pragma: no-cover - defensive teardown path
             pass
         return super().close()
 
@@ -660,7 +660,7 @@ class DMXSender:
     def setStatus(self, s, ok):
         try:
             self.universe().setStatus(s, ok)
-        except Exception:
+        except Exception:  # pragma: no-cover - universe already gone
             pass
 
     def connect(self):
@@ -697,7 +697,7 @@ class DMXSender:
             try:
                 if self.port:
                     self.port.close()
-            except Exception:
+            except Exception:  # pragma: no-cover - defensive teardown path
                 pass
             self.port = serial.Serial(p, 57600, timeout=1.0, write_timeout=1.0)
 
@@ -723,7 +723,7 @@ class DMXSender:
             try:
                 self.port = None
                 self.setStatus("disconnected, " + str(e)[:100] + "...", False)
-            except Exception:
+            except Exception:  # pragma: no-cover - defensive teardown path
                 pass
 
     def run(self):
@@ -739,7 +739,7 @@ class DMXSender:
                     if self.data is None:
                         try:
                             self.port.close()
-                        except Exception:
+                        except Exception:  # pragma: no-cover - port not open
                             pass
                         return
                     self.port.write(self.data)
@@ -749,7 +749,7 @@ class DMXSender:
                 try:
                     if self.port:
                         self.port.close()
-                except Exception:
+                except Exception:  # pragma: no-cover - defensive teardown path
                     pass
                 try:
                     if self.data is None:

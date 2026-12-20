@@ -852,7 +852,7 @@ def force_rmtree(path: str) -> bool:
         for target in (os.path.dirname(failed_path), failed_path):
             try:
                 os.chmod(target, 0o700)
-            except OSError:
+            except OSError:  # pragma: no-cover - path already gone
                 pass
         try:
             func(failed_path)
@@ -1140,7 +1140,7 @@ def ensure_image(image: str) -> str:
                 )
                 try:
                     os.remove(cache_path)
-                except OSError:
+                except OSError:  # pragma: no-cover - cache already gone
                     pass
             else:
                 return normalized
@@ -1209,7 +1209,7 @@ def _export_image_to_cache(image: str) -> None:
     try:
         try:
             os.remove(temporary)
-        except OSError:
+        except OSError:  # pragma: no-cover - temp file does not exist
             pass
         _export_image_file(normalize_image_name(image), temporary)
         os.replace(temporary, destination)
@@ -1222,7 +1222,7 @@ def _export_image_to_cache(image: str) -> None:
         )
         try:
             os.remove(temporary)
-        except OSError:
+        except OSError:  # pragma: no-cover - defensive teardown/best-effort path
             pass
 
 
@@ -1738,7 +1738,7 @@ def stop_container(name: str) -> None:
             logger.exception("Failed to stop container %s", name)
             try:
                 p.kill()
-            except Exception:
+            except Exception:  # pragma: no-cover - defensive teardown/best-effort path
                 pass
 
 

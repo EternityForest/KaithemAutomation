@@ -649,7 +649,9 @@ async def dap_websocket(bridge_id: str):
                 data = data.decode("utf-8")
             bridge.from_browser(data)
     except Exception:
-        pass
+        # A disconnect is the normal way this loop ends; anything else
+        # (decode errors, dead socket) is worth a log line.
+        logger.debug("DAP websocket pump ended with an error", exc_info=True)
     finally:
         pump_task.cancel()
         bridge.detach()

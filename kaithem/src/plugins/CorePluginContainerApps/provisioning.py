@@ -66,7 +66,7 @@ def _git(args: list[str], cwd: str) -> subprocess.CompletedProcess[str] | None:
             text=True,
             timeout=600,
         )
-    except Exception:
+    except Exception:  # pragma: no-cover - git binary missing/broken
         logger.exception("Failed to run git", command=cmd)
         return None
 
@@ -152,7 +152,7 @@ def provision_builtin(name: str, project_folder: str) -> str | None:
     source = TEMPLATES.get(name)
     if source is None:
         raise ValueError(f"Unknown template {name!r}")
-    if not os.path.isdir(source):
+    if not os.path.isdir(source):  # pragma: no-cover - shipped with plugin
         raise RuntimeError(f"Template {name!r} is missing")
     seed = _instance_seed(source)
     _copy_project(source, project_folder)

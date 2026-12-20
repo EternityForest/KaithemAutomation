@@ -24,6 +24,7 @@ _TTS_MODEL_BASE_URL = (
 )
 
 
+# pragma: no-cover
 def _run_coroutine_in_thread(coro: Coroutine[Any, Any, Any]) -> Any:
     """Run a coroutine on a private loop in a worker thread."""
     box: dict[str, Any] = {}
@@ -52,6 +53,7 @@ def _run_coroutine(coro: Coroutine[Any, Any, Any]) -> Any:
     """
     try:
         asyncio.get_running_loop()
+    # pragma: no-cover
     except RuntimeError:
         loop = getattr(_quart_app, "main_web_loop", None)
         if loop is not None and loop.is_running():

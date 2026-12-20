@@ -449,7 +449,10 @@ async def save_board_endpoint(boardid: str):
                 f"dashboard-resource-{module}-{resource}-refresher"
             ].send(time.time())
         except Exception:
-            pass
+            logger.warning(
+                "Dashboard saved but refresher notification failed",
+                exc_info=True,
+            )
         return jsonify({"success": True, "error": None})
     except PermissionError:
         return jsonify({"error": "Permission denied"}), 403
