@@ -248,8 +248,7 @@ class Config:
             return False
         tail = dotted.rsplit(".", 1)[-1]
         return any(
-            fnmatch.fnmatch(dotted, pattern)
-            or fnmatch.fnmatch(tail, pattern)
+            fnmatch.fnmatch(dotted, pattern) or fnmatch.fnmatch(tail, pattern)
             for pattern in self.slow_op_patterns
         )
 
@@ -280,11 +279,11 @@ class Config:
 
 def _str_tuple(raw: JsonValue, key: str) -> tuple[str, ...]:
     if not isinstance(raw, list):
-        raise ValueError(f"config {key!r} must be a list of strings")
+        raise TypeError(f"config {key!r} must be a list of strings")
     result: list[str] = []
     for item in raw:
         if not isinstance(item, str):
-            raise ValueError(f"config {key!r} must be a list of strings")
+            raise TypeError(f"config {key!r} must be a list of strings")
         result.append(item)
     return tuple(result)
 
@@ -331,13 +330,16 @@ def config_from_mapping(raw: JsonObject) -> Config:
             raw["slow_op_patterns"], "slow_op_patterns"
         )
     if "extra_slow_op_patterns" in raw:
-        base = kwargs.get(
-            "slow_op_patterns", builtin_slow_op_patterns()
+        base_raw = kwargs.get("slow_op_patterns")
+        base: tuple[str, ...] = (
+            base_raw
+            if isinstance(base_raw, tuple)
+            else builtin_slow_op_patterns()
         )
-        kwargs["slow_op_patterns"] = tuple(base) + _str_tuple(
+        kwargs["slow_op_patterns"] = base + _str_tuple(
             raw["extra_slow_op_patterns"], "extra_slow_op_patterns"
         )
-    return Config(**kwargs)  # type: ignore[arg-type]
+    return Config(**kwargs)  # ty: ignore[invalid-argument-type]
 
 
 def _str_list_of_objects(raw: JsonValue) -> list[JsonValue]:

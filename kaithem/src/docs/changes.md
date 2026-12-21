@@ -1,7 +1,7 @@
 Change Log
 ----------
 
-### Dev
+### 0.99.0
 
 This release starts the process of replacing what was once the central
 feature of the whole system, the web based Python "events" editing.

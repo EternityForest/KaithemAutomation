@@ -169,6 +169,10 @@ docker-build
 **/.test_venvs
 **/node_modules
 **/dist
+**/.kaithem-podman-storage
+**/.kaithem-podman-storage-in-container
+**/.kaithem-web-resources-cache-in-container
+**/.kaithem-hf-cache-in-container
 ```
 
 ### Code style

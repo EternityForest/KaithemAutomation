@@ -64,7 +64,8 @@ class Site:
 class Event:
     """One observable operation inside a function body."""
 
-    kind: str  # acquire | release | call | await | bridge | join | wait | yield | fact
+    # acquire|release|call|await|bridge|join|wait|yield|fact
+    kind: str
     site: Site
     lock: LockId | None = None
     callee_names: tuple[str, ...] = ()

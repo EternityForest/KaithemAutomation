@@ -967,7 +967,7 @@ def _names_of(node: ast.AST) -> set[str]:
 
 def _annotate_parents(node: ast.AST) -> None:
     for child in ast.iter_child_nodes(node):
-        child._parent = node  # type: ignore[attr-defined]
+        child._parent = node  # ty: ignore[missing-attribute]
         _annotate_parents(child)
 
 

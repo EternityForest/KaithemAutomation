@@ -768,6 +768,60 @@ def test_fanout_cap_drops_ubiquitous_names(tmp_path: Path) -> None:
     assert _by_code(findings, "LOCK_REACQUIRE") == []
 
 
+def test_bare_call_prefers_same_file_definition(tmp_path: Path) -> None:
+    # Regression: async api_status() awaited its module-local async
+    # _run(job) wrapper, but bare-name resolution merged every _run
+    # in the tree and reported the unrelated sync
+    # EventSchedulerObject._run (which takes self.lock) as the callee.
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+
+_scheduler_lock = threading.Lock()
+
+
+class EventSchedulerObject:
+    def _run(self):
+        with _scheduler_lock:
+            pass
+
+
+async def _run(job):
+    return job()
+
+
+async def api_status():
+    return await _run(lambda: 1)
+""",
+    )
+    assert _by_code(findings, "ASYNC_CALLS_SYNC_LOCK") == []
+    assert _by_code(findings, "ASYNC_CALLS_SLOW_SYNC_LOCK") == []
+    assert _by_code(findings, "ASYNC_CALLS_UNSAFE_SYNC_LOCK") == []
+
+
+def test_bare_call_without_local_definition_still_resolves_globally(
+    tmp_path: Path,
+) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+lock = threading.Lock()
+
+
+def blocking():
+    with lock:
+        pass
+
+
+async def entry():
+    blocking()
+""",
+    )
+    assert _by_code(findings, "ASYNC_CALLS_SYNC_LOCK")
+
+
 # -- scoped lock identities (regression) ----------------------------------
 
 
@@ -1141,9 +1195,9 @@ def test_exclude_skips_test_files_in_directory_walk(
 
 
 def test_exclude_bad_config_rejected() -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(TypeError):
         config_from_mapping({"exclude": "test_*.py"})
-    with pytest.raises(ValueError):
+    with pytest.raises(TypeError):
         config_from_mapping({"exclude": [42]})
 
 

@@ -88,7 +88,15 @@ RUN --mount=type=cache,id=root-npm-${TARGETARCH},target=/root/.npm \
     --mount=type=cache,target=/workspace/Dashbeard/dist \
     rm -rf /workspace/build/* && \
     cd /workspace/Dashbeard && npm install && npm run build ; \
-    cd /workspace/KaithemAutomation && npm install && UV_LINK_MODE=copy make dev-build && \
+    cd /workspace/KaithemAutomation && npm install && \
+    UV_LINK_MODE=copy uv run sphinx-build -M markdown doc_source doc_build_md && \
+    rm -rf kaithem/src/docs/api && \
+    cp -r doc_build_md/markdown/autoapi/kaithem/api/ kaithem/src/docs/ && \
+    rm -rf doc_build_md && \
+    UV_LINK_MODE=copy bash scripts/build-builtin-kegs.sh && \
+    npm run build && \
+    rm -f .venv/lib/python3.12/site-packages/pandas/pyproject.toml && \
+    UV_LINK_MODE=copy bash scripts/uv_pinned_build.sh && \
     cp /workspace/KaithemAutomation/dist/*.whl /workspace/build
 
 

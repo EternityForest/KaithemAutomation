@@ -88,7 +88,11 @@ class Analyzer:
             model.Finding(code, severity, message, site, detail, chain)
         )
 
-    def _resolve(self, names: tuple[str, ...]) -> list[FunctionInfo]:
+    def _resolve(
+        self,
+        names: tuple[str, ...],
+        caller: FunctionInfo | None = None,
+    ) -> list[FunctionInfo]:
         resolved: dict[str, FunctionInfo] = {}
         for name in names:
             for info in self._by_name.get(name, ()):
@@ -97,6 +101,72 @@ class Analyzer:
         # Cap explosion from ubiquitous names (__init__, get, close):
         # beyond this fan-out the name carries no information.
         return results if len(results) <= _MAX_RESOLVE_FANOUT else []
+
+    def _resolve_for(
+        self,
+        names: tuple[str, ...],
+        caller: FunctionInfo,
+    ) -> list[FunctionInfo]:
+        """Resolve a call site, preferring the caller's own file.
+
+        A bare call (``_run(job)``) in Python binds to the name in
+        the caller's module namespace.  When the caller's file
+        defines a module-level function with that name, that
+        definition is the overwhelmingly likely target; merging
+        every same-named function in the tree reports cross-module
+        edges that do not exist (e.g. an async ``_run`` wrapper
+        resolved to an unrelated sync ``_run`` method).  Preference
+        order for bare names:
+
+        1. module-level functions in the caller's file (no ``.``
+           in the qualified name past the path);
+        2. nested functions in the caller's file that are not
+           methods (no class segment);
+        3. any definition in the caller's file (including methods,
+           reached via closure/class scopes the walker flattened);
+        4. the global pool.
+
+        Dotted names already encode the path and their buckets are
+        direct lookups, so they are not narrowed.
+
+        The fan-out cap still applies, to the narrowed pool.
+        """
+
+        def is_dotted(name: str) -> bool:
+            return "." in name
+
+        def qual_of(info: FunctionInfo) -> str:
+            return info.qname.split(":", 1)[-1]
+
+        bare_names = [name for name in names if not is_dotted(name)]
+        local_all: dict[str, FunctionInfo] = {}
+        for name in bare_names:
+            for info in self._by_name.get(name, ()):
+                if info.path == caller.path:
+                    local_all[info.qname] = info
+        local: dict[str, FunctionInfo] = {}
+        if local_all:
+            # Tier 1: module-level functions (qual has no dot).
+            local = {
+                qname: info
+                for qname, info in local_all.items()
+                if "." not in qual_of(info)
+            }
+            if not local:
+                # Tier 2/3: no module-level definition in this file.
+                # Same-file preference still beats the global pool,
+                # even when the only locals are methods/nested defs.
+                local = dict(local_all)
+        if local:
+            for name in names:
+                if not is_dotted(name):
+                    continue
+                for info in self._by_name.get(name, ()):
+                    if info.qname not in local:
+                        local[info.qname] = info
+            merged = [local[key] for key in sorted(local)]
+            return merged if len(merged) <= _MAX_RESOLVE_FANOUT else []
+        return self._resolve(names)
 
     def _direct_resolve(self, names: tuple[str, ...]) -> list[FunctionInfo]:
         """Uncapped resolution for the checks that need every callee."""
@@ -125,11 +195,11 @@ class Analyzer:
             direct_sync_calls,
             live_entry_qnames,
         ) = self._run_state_graph(collected)
-        self._check_lock_order(
-            collected, order_edges, live_entry_qnames
-        )
+        self._check_lock_order(collected, order_edges, live_entry_qnames)
         self._check_async_sync_calls(collected, direct_sync_calls)
-        self._check_blocking(collected, entry_lock_sets(entry_sets), thread_edges)
+        self._check_blocking(
+            collected, entry_lock_sets(entry_sets), thread_edges
+        )
         self._check_async_lock_reentry(
             collected, entry_lock_sets(entry_sets), order_edges
         )
@@ -209,10 +279,7 @@ class Analyzer:
                     known = locks.get(key)
                     # Semaphores are permits, not owned locks: exiting
                     # with a permit held has no leaked-lock semantics.
-                    if (
-                        known is not None
-                        and known.kind == model.KIND_SEMAPHORE
-                    ):
+                    if known is not None and known.kind == model.KIND_SEMAPHORE:
                         continue
                     self._emit(
                         "LOCK_LEAK",
@@ -283,9 +350,9 @@ class Analyzer:
                     ):
                         return False
             if len(current) >= config.max_states_per_function:
-                merged_locks = _union(
-                    {locks_ for locks_, _ in current}
-                ) | state[0]
+                merged_locks = (
+                    _union({locks_ for locks_, _ in current}) | state[0]
+                )
                 merged_facts = frozenset().union(
                     *(facts for _, facts in current), state[1]
                 )
@@ -299,9 +366,9 @@ class Analyzer:
             return True
 
         # Queue of (function, entry state, chain-from-seed, live)
-        queue: deque[
-            tuple[FunctionInfo, StateT, tuple[str, ...], bool]
-        ] = deque()
+        queue: deque[tuple[FunctionInfo, StateT, tuple[str, ...], bool]] = (
+            deque()
+        )
         # (qname, state) pairs already queued live: liveness is not
         # part of state identity, so a state first seeded as a
         # summary must still be queued when a live caller reaches
@@ -329,9 +396,7 @@ class Analyzer:
         for info in functions.values():
             if info.qname in roots:
                 seed_live(info, empty_state, (info.qname,))
-        processed_live_roots: set[str] = {
-            item[0].qname for item in queue
-        }
+        processed_live_roots: set[str] = {item[0].qname for item in queue}
         for info in functions.values():
             base_locks = frozenset(lock.key for lock in info.entry_locks)
             base_state: StateT = (base_locks, frozenset())
@@ -435,9 +500,7 @@ class Analyzer:
                 acquired_known = locks.get(held_key, event.lock)
                 # Semaphore permits have no owner and no lock order:
                 # they neither form order edges nor self-deadlock.
-                is_semaphore = (
-                    acquired_known.kind == model.KIND_SEMAPHORE
-                )
+                is_semaphore = acquired_known.kind == model.KIND_SEMAPHORE
                 if not is_semaphore:
                     for held_lock in sorted(held):
                         if held_lock == held_key:
@@ -495,7 +558,7 @@ class Analyzer:
                 # this path (heal setup-thread bypass etc.).
                 if event.requires_absent & facts:
                     continue
-                callees = self._resolve(event.callee_names)
+                callees = self._resolve_for(event.callee_names, info)
                 for callee in callees:
                     if info.is_async and not callee.is_async:
                         direct_sync_calls.append((info, callee, event))
@@ -508,7 +571,9 @@ class Analyzer:
                         continue
                     if (
                         event.requires_absent & callee.entry_guards
-                    ) and callee.entry_guards <= set(event.requires_absent) | facts:
+                    ) and callee.entry_guards <= set(
+                        event.requires_absent
+                    ) | facts:
                         continue
                     callee_state = (
                         frozenset(held),
@@ -518,21 +583,17 @@ class Analyzer:
                     if live:
                         seed_live(callee, callee_state, new_chain)
                     elif seed(callee, callee_state):
-                        queue.append(
-                            (callee, callee_state, new_chain, False)
-                        )
+                        queue.append((callee, callee_state, new_chain, False))
                     # Ensures: facts the callee guarantees afterwards
                     # (direct + transitive Event sets) hold for the
                     # remainder of this walk.
                     facts.update(callee.ensures_facts)
             elif event.kind == "thread_start":
-                callees = self._resolve(event.callee_names)
+                callees = self._resolve_for(event.callee_names, info)
                 for callee in callees:
                     thread_edges.append((info.qname, callee.qname))
                     empty_state = (frozenset(), frozenset())
-                    seed_live(
-                        callee, empty_state, (info.qname, callee.qname)
-                    )
+                    seed_live(callee, empty_state, (info.qname, callee.qname))
             elif event.kind in {"bridge", "join", "wait"}:
                 if local_held:
                     self._emit_blocking(event, info, local_held, chain)
@@ -690,9 +751,7 @@ class Analyzer:
                 for (src, dst), witness in order_edges.items()
                 if src in members and dst in members
             ]
-            cycle_all_live = all(
-                witness.live for witness in cycle_witnesses
-            )
+            cycle_all_live = all(witness.live for witness in cycle_witnesses)
             cycle_live_member = any(
                 witness.chain and witness.chain[-1] in live_entry_qnames
                 for witness in cycle_witnesses
@@ -773,11 +832,12 @@ class Analyzer:
             seen.add(key)
             # Skip resolutions that carry no identity information: a
             # bare name matching many functions produces one warning
-            # per candidate and drowns real findings.  _resolve
-            # returns [] above the cap, so re-resolving here and
-            # comparing against the uncapped resolution detects it.
-            if not self._resolve(event.callee_names) and self._direct_resolve(
-                event.callee_names
+            # per candidate and drowns real findings.  _resolve_for
+            # returns [] above the cap, so re-resolving here (for this
+            # caller) and comparing against the uncapped resolution
+            # detects it.
+            if not self._resolve_for(event.callee_names, caller) and (
+                self._direct_resolve(event.callee_names)
             ):
                 continue
             acquired = _locks_acquired_with_empty_entry(callee, collected)
@@ -793,7 +853,7 @@ class Analyzer:
             # class when every candidate reaching this lock agrees.
             # Mixed candidates (``await _run(job)`` vs every ``_run``
             # in the tree) downgrade to info.
-            all_candidates = self._resolve(event.callee_names)
+            all_candidates = self._resolve_for(event.callee_names, caller)
             worst = "fast"
             for lock_key in sync_locks:
                 lock_class = callee.lock_hold_class.get(lock_key, "fast")
@@ -866,8 +926,7 @@ class Analyzer:
                 event.kind == "slowop" for event in info.events
             )
             info.has_async_hazard = any(
-                event.kind in {"await", "bridge"}
-                for event in info.events
+                event.kind in {"await", "bridge"} for event in info.events
             )
         for _ in range(len(functions) + 1):
             changed = False
@@ -932,9 +991,9 @@ class Analyzer:
                                             info, held_key, "slow", rank
                                         ):
                                             changed = True
-                                for callee_class in (
-                                    callee.lock_hold_class.values()
-                                ):
+                                for (
+                                    callee_class
+                                ) in callee.lock_hold_class.values():
                                     if callee_class in ("slow", "unsafe"):
                                         for held_key in held:
                                             if self._upgrade_hold_class(
