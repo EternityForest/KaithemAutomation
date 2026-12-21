@@ -78,6 +78,11 @@ class Event:
     # the Event facts the callee guarantees afterwards (ensures).
     fact: str = ""
     fact_value: bool = False
+    # True when the call is the direct operand of an ``await``
+    # (``await send(...)``): the callee is async/awaitable by
+    # construction, so async-caller checks must not resolve its
+    # bare name to a sync function elsewhere in the tree.
+    awaited: bool = False
     live_facts: frozenset[str] = frozenset()
     requires_absent: frozenset[str] = frozenset()
     ensures_facts: frozenset[str] = frozenset()

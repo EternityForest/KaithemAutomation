@@ -194,6 +194,16 @@ def builtin_slow_op_patterns() -> tuple[str, ...]:
     shell, network clients, sleep, socket IO, and blocking bridge
     helpers.  Imports are handled separately by the walker (an
     ``import`` statement emits a ``slowop`` event directly).
+
+    Async-native lookalikes are deliberately absent: ``asyncio``
+    itself (``asyncio.sleep``) is never blocking, and the generic
+    ``*.send`` / ``httpx.*`` / ``socket.*`` globs must not flag
+    ``ws.send(...)`` / ``httpx.AsyncClient(...)`` in async code.
+    Bare ``sleep`` is kept (``time.sleep`` imported directly) —
+    ``asyncio.sleep`` is spelled with the module, so it does not
+    match the bare tail... except through the tail rule in
+    :meth:`Config.is_slow_op`, which is why ``asyncio.sleep`` is
+    excluded explicitly there.
     """
     return (
         "subprocess.*",
@@ -204,16 +214,11 @@ def builtin_slow_op_patterns() -> tuple[str, ...]:
         "commands.*",
         "requests.*",
         "niquests.*",
-        "httpx.*",
         "urllib.request.*",
         "urllib.error.*",
         "http.client.*",
-        "socket.*",
+        "socket.socket",
         "*.socket",
-        "*.connect",
-        "*.send",
-        "*.sendall",
-        "*.recv",
         "time.sleep",
         "sleep",
         "threading.Thread.start",
@@ -243,8 +248,11 @@ class Config:
 
         Patterns are tried against the full dotted name and its
         final component (``*.Popen`` style receivers included).
+        ``asyncio.sleep`` is never blocking and is excluded
+        explicitly: the bare ``sleep`` tail pattern would otherwise
+        match it.
         """
-        if not dotted:
+        if not dotted or dotted == "asyncio.sleep":
             return False
         tail = dotted.rsplit(".", 1)[-1]
         return any(

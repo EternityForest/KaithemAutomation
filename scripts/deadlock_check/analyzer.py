@@ -197,6 +197,7 @@ class Analyzer:
         ) = self._run_state_graph(collected)
         self._check_lock_order(collected, order_edges, live_entry_qnames)
         self._check_async_sync_calls(collected, direct_sync_calls)
+        self._check_async_slow_ops(collected)
         self._check_blocking(
             collected, entry_lock_sets(entry_sets), thread_edges
         )
@@ -560,7 +561,11 @@ class Analyzer:
                     continue
                 callees = self._resolve_for(event.callee_names, info)
                 for callee in callees:
-                    if info.is_async and not callee.is_async:
+                    if (
+                        info.is_async
+                        and not callee.is_async
+                        and not event.awaited
+                    ):
                         direct_sync_calls.append((info, callee, event))
                     # Entry guards of the callee also consult the
                     # call-site live-facts snapshot (walker-side
@@ -904,6 +909,82 @@ class Analyzer:
                 detail=detail,
                 chain=(caller.qname, callee.qname),
             )
+
+    def _check_async_slow_ops(self, collected: Collected) -> None:
+        """Slow/blocking ops in async functions, lock or no lock.
+
+        Direct ``slowop`` events in an ``async def`` body report
+        ``ASYNC_SLOW_OP``; a call from an async function to a sync
+        callee whose (transitive) ``has_slow_op`` is set reports
+        ``ASYNC_CALLS_SLOW_OP`` at the call site — unless that call
+        was already reported as ``ASYNC_CALLS_*_SYNC_LOCK`` (same
+        caller/callee/site), where the lock finding is the more
+        specific diagnosis.  Both are warnings: they stall the
+        event loop but do not by themselves deadlock it.  The
+        fast-lock case (``ASYNC_CALLS_SYNC_LOCK``) stays info.
+
+        Awaited calls (``await send(...)``) are skipped for the
+        transitive check: an awaited callable is async by
+        construction (often a parameter, e.g. an ASGI send
+        callable), and resolving its bare name to a sync function
+        elsewhere in the tree manufactures edges that cannot run.
+        The direct check is unaffected (slow ops are not awaited).
+        """
+        lock_sites = {
+            (finding.chain[0], finding.chain[1], finding.site.line)
+            for finding in self._findings
+            if finding.code.startswith("ASYNC_CALLS_")
+            and finding.code.endswith("_SYNC_LOCK")
+            and len(finding.chain) >= 2
+        }
+        seen: set[tuple[str, str, int]] = set()
+        for info in collected.functions.values():
+            if not info.is_async:
+                continue
+            for event in info.events:
+                if event.kind == "slowop":
+                    self._emit(
+                        "ASYNC_SLOW_OP",
+                        _SEVERITY_WARNING,
+                        f"async {info.name}() performs blocking "
+                        f"suspected-slow operation: "
+                        f"{event.callee_label or 'slow op'}",
+                        event.site,
+                        detail=(
+                            "This runs on the event-loop thread and "
+                            "stalls every other task for its duration. "
+                            "Use an async API, or move the work to "
+                            "asyncio.to_thread() / loop.run_in_executor()."
+                        ),
+                        chain=(info.qname,),
+                    )
+                elif event.kind == "call" and not event.awaited:
+                    for callee in self._resolve_for(event.callee_names, info):
+                        if callee.is_async or not callee.has_slow_op:
+                            continue
+                        key = (info.qname, callee.qname, event.site.line)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        if key in lock_sites:
+                            continue
+                        self._emit(
+                            "ASYNC_CALLS_SLOW_OP",
+                            _SEVERITY_WARNING,
+                            f"async {info.name}() calls sync "
+                            f"{callee.name}() which performs suspected-"
+                            f"slow/blocking operations",
+                            event.site,
+                            detail=(
+                                "The callee runs on the event-loop "
+                                "thread and stalls every other task "
+                                "for its duration. Use an async API, "
+                                "or move the call to "
+                                "asyncio.to_thread() / "
+                                "loop.run_in_executor()."
+                            ),
+                            chain=(info.qname, callee.qname),
+                        )
 
     def _fill_lock_hold_classes(self, collected: Collected) -> None:
         """Classify, per lock, what runs under it (transitive fixpoint).

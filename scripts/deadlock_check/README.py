@@ -18,7 +18,16 @@ Detects, mostly:
   ``WAIT_UNDER_LOCK``);
 * **async functions calling sync functions that acquire threading
   locks** directly instead of via ``asyncio.to_thread`` /
-  ``loop.run_in_executor`` (``ASYNC_CALLS_SYNC_LOCK``, warning);
+  ``loop.run_in_executor`` (``ASYNC_CALLS_SYNC_LOCK``, info when the
+  hold looks fast; ``ASYNC_CALLS_SLOW_SYNC_LOCK``, warning, when the
+  callee does slow work under the lock; ``ASYNC_CALLS_UNSAFE_SYNC_LOCK``,
+  error, when it awaits/bridges under the lock);
+* **suspected-slow operations in async functions**, with or without a
+  lock — directly (``ASYNC_SLOW_OP``, warning) or via a sync callee
+  (``ASYNC_CALLS_SLOW_OP``, warning); subprocess, sync network
+  clients, ``time.sleep``, imports, and similar (configurable via
+  ``slow_op_patterns``; ``asyncio.sleep`` and awaited callables are
+  exempt);
 * **manual ``acquire()`` without a matching release on an exit path**
   (``LOCK_LEAK``).
 
@@ -64,7 +73,9 @@ Patterns are configurable via ``--config file.json`` or a
 ``kind`` is ``"sync"`` or ``"async"``; ``"*"`` as a required-param
 value means "any value".  ``lock_patterns`` replaces the builtins;
 ``extra_lock_patterns`` appends.  Also configurable:
-``bridge_methods``, ``join_methods``, ``max_states_per_function``.
+``bridge_methods``, ``join_methods``, ``max_states_per_function``,
+``slow_op_patterns`` / ``extra_slow_op_patterns`` (dotted-name globs
+for suspected-slow operations).
 
 Waiving a finding: add ``# pragma: deadlock-ok`` on or near the line.
 
@@ -94,6 +105,12 @@ Limitations (by design, v1)
 * Attribute calls resolve by dotted name, except ``self.method()``
   which resolves by tail name (own-class dispatch).  Calls through
   computed receivers (``(x or {}).get()``) emit no call event.
+* Bare calls prefer a module-level definition in the caller's own
+  file, then any same-file definition, then the global pool — a bare
+  name never silently merges definitions from unrelated modules
+  when the caller's module defines the name itself.  Awaited calls
+  (``await send(...)``) are never resolved to sync callees for the
+  async-caller checks: an awaited callable is async by construction.
 
 Running
 -------

@@ -1434,3 +1434,154 @@ def entry(thread):
     joins = _by_code(findings, "JOIN_UNDER_LOCK")
     assert joins
     assert joins[0].severity == "error"
+
+
+# -- direct slow ops in async functions ------------------------------------
+
+
+def test_direct_slow_op_in_async_is_warning(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import time
+
+async def entry():
+    time.sleep(0.1)
+""",
+    )
+    slow = _by_code(findings, "ASYNC_SLOW_OP")
+    assert slow
+    assert slow[0].severity == "warning"
+    assert "time.sleep" in slow[0].message
+
+
+def test_asyncio_sleep_is_not_slow_op(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import asyncio
+
+async def entry():
+    await asyncio.sleep(0.1)
+""",
+    )
+    assert _by_code(findings, "ASYNC_SLOW_OP") == []
+    assert _by_code(findings, "ASYNC_CALLS_SLOW_OP") == []
+
+
+def test_async_calls_slow_op_without_lock(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import subprocess
+
+def helper():
+    subprocess.run(["true"])
+
+async def entry():
+    helper()
+""",
+    )
+    slow = _by_code(findings, "ASYNC_CALLS_SLOW_OP")
+    assert slow
+    assert slow[0].severity == "warning"
+    assert _by_code(findings, "ASYNC_SLOW_OP") == []
+
+
+def test_async_calls_slow_op_transitive(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import subprocess
+
+def leaf():
+    subprocess.run(["true"])
+
+def middle():
+    leaf()
+
+async def entry():
+    middle()
+""",
+    )
+    slow = _by_code(findings, "ASYNC_CALLS_SLOW_OP")
+    assert slow
+    assert slow[0].severity == "warning"
+
+
+def test_slow_op_suppressed_when_lock_finding_covers_site(
+    tmp_path: Path,
+) -> None:
+    # slow() both locks and does blocking work: the lock finding
+    # (ASYNC_CALLS_SLOW_SYNC_LOCK) is the specific diagnosis; the
+    # generic ASYNC_CALLS_SLOW_OP at the same site must not duplicate.
+    findings = _findings(
+        tmp_path,
+        """
+import asyncio, subprocess, threading
+lock = threading.Lock()
+
+def slow():
+    with lock:
+        subprocess.run(["true"])
+
+async def entry():
+    slow()
+""",
+    )
+    assert _by_code(findings, "ASYNC_CALLS_SLOW_SYNC_LOCK")
+    assert _by_code(findings, "ASYNC_CALLS_SLOW_OP") == []
+
+
+def test_to_thread_exempts_slow_op_call(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import asyncio, subprocess
+
+def helper():
+    subprocess.run(["true"])
+
+async def entry():
+    await asyncio.to_thread(helper)
+""",
+    )
+    assert _by_code(findings, "ASYNC_CALLS_SLOW_OP") == []
+    assert _by_code(findings, "ASYNC_SLOW_OP") == []
+
+
+def test_sync_function_slow_op_is_clean(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import time
+
+def entry():
+    time.sleep(0.1)
+""",
+    )
+    assert _by_code(findings, "ASYNC_SLOW_OP") == []
+    assert _by_code(findings, "ASYNC_CALLS_SLOW_OP") == []
+
+
+def test_awaited_callable_parameter_is_not_sync_callee(
+    tmp_path: Path,
+) -> None:
+    # await send(...) where send is a parameter (ASGI callable):
+    # the bare name must not resolve to an unrelated sync send()
+    # elsewhere that does slow work.
+    findings = _findings(
+        tmp_path,
+        """
+import subprocess
+
+def send(data):
+    subprocess.run(["true"])
+
+
+async def _send_text(send, text):
+    await send(text)
+""",
+    )
+    assert _by_code(findings, "ASYNC_CALLS_SLOW_OP") == []
+    assert _by_code(findings, "ASYNC_SLOW_OP") == []

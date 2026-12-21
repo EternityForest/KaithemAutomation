@@ -926,6 +926,7 @@ class _Extractor:
                 callee_label=dotted or tail,
                 live_facts=self.state.snapshot_facts(),
                 requires_absent=self.state.current_absent(),
+                awaited=awaited,
             )
         self._walk_call_args(call)
 
