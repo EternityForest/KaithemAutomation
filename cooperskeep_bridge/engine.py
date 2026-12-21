@@ -1669,10 +1669,9 @@ class Engine:
         detect = fixture.get("detect")
         if detect is None:
             return name in self._bg
-        from .config import command_text as _text
 
         proc = await asyncio.create_subprocess_shell(
-            _text(detect),
+            command_text(detect),
             cwd=str(self.config.root),
             env={**self._base_env(), **self._fixture_env(name)},
             stdout=asyncio.subprocess.DEVNULL,

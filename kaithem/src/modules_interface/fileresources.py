@@ -173,7 +173,7 @@ async def getfileresourcethumb(module: str, resource: str):
 
 
 @quart_app.app.route("/modules/module/<module>/addfileresource")
-async def addfileresource(module: str):
+def addfileresource(module: str):
     try:
         pages.require("system_admin")
     except PermissionError:

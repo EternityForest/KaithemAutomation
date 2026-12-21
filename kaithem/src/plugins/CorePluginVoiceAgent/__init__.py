@@ -1529,7 +1529,7 @@ async def list_output_devices():
 
 @api_bp.route("/shortcuts", methods=["GET"])
 @web.admin_only_api()
-async def list_shortcuts():
+def list_shortcuts():
     """Every Chandler shortcut code that currently has a listener."""
     from kaithem.src.chandler.global_actions import get_sc_codes
 

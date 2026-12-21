@@ -66,8 +66,11 @@ async def load_skills(workspace: str) -> list[SkillInfo]:
     if not workspace or not os.path.isdir(workspace):
         return []
     try:
-        from pydantic_ai.workspaces import LocalWorkspaceBackend
-        from pydantic_ai_harness import Skills
+        # Optional dependency: harness may be absent (see except).
+        from pydantic_ai.workspaces import (  # pragma: deadlock-ok
+            LocalWorkspaceBackend,
+        )
+        from pydantic_ai_harness import Skills  # pragma: deadlock-ok
     except ImportError:  # pragma: no cover - harness without Skills
         return []
     try:

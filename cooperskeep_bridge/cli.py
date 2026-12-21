@@ -351,7 +351,8 @@ async def _amain(args: argparse.Namespace) -> int:
     if args.command == "list":
         return _cmd_list(engine)
     if args.command == "tui":
-        from .app import run_tui
+        # Deferred: TUI deps (Textual) load only for the tui command.
+        from .app import run_tui  # pragma: deadlock-ok
 
         await run_tui(engine)
         return EXIT_OK

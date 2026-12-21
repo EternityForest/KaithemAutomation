@@ -462,7 +462,7 @@ async def save_board_endpoint(boardid: str):
 
 
 @api_bp.route("/system-themes", methods=["GET"])
-async def get_system_themes_endpoint():
+def get_system_themes_endpoint():
     """Get list of available system themes."""
     from kaithem.api import settings as api_settings
 

@@ -1748,7 +1748,7 @@ htmlfile = os.path.join(
 
 
 @quart_app.app.route("/settings/mixer/<boardname>")
-async def handle_mixer_plugin(boardname: str):
+def handle_mixer_plugin(boardname: str):
     pages.require("system_admin")
     return render_html_file(
         htmlfile,
@@ -1757,7 +1757,7 @@ async def handle_mixer_plugin(boardname: str):
 
 
 @quart_app.app.route("/settings/mixer/<boardname>/config")
-async def mixer_config(boardname: str):
+def mixer_config(boardname: str):
     """Provide mixer configuration as JSON for client-side initialization"""
     pages.require("system_admin")
 
