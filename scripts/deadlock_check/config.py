@@ -203,7 +203,15 @@ def builtin_slow_op_patterns() -> tuple[str, ...]:
     ``asyncio.sleep`` is spelled with the module, so it does not
     match the bare tail... except through the tail rule in
     :meth:`Config.is_slow_op`, which is why ``asyncio.sleep`` is
-    excluded explicitly there.
+    excluded explicitly there.  Async client classes
+    (``niquests.AsyncSession``, ``httpx.AsyncClient``, ...) are
+    likewise excluded in :meth:`Config.is_slow_op` even though the
+    sync ``niquests.*`` glob below matches them: construction is
+    cheap and their methods must be awaited.  Template rendering
+    (``render_jinja_template`` / ``get_template``) is included:
+    Jinja renders routinely cost tens of milliseconds, more with
+    large contexts, and ``get_template`` is the reliably detectable
+    companion call immediately before ``.render()``.
     """
     return (
         "subprocess.*",
@@ -214,6 +222,7 @@ def builtin_slow_op_patterns() -> tuple[str, ...]:
         "commands.*",
         "requests.*",
         "niquests.*",
+        "httpx.*",
         "urllib.request.*",
         "urllib.error.*",
         "http.client.*",
@@ -227,6 +236,10 @@ def builtin_slow_op_patterns() -> tuple[str, ...]:
         "*.result",
         "asyncio.run",
         "run_coroutine_threadsafe",
+        "render_jinja_template",
+        "*.render_jinja_template",
+        "get_template",
+        "*.get_template",
     )
 
 
@@ -250,11 +263,21 @@ class Config:
         final component (``*.Popen`` style receivers included).
         ``asyncio.sleep`` is never blocking and is excluded
         explicitly: the bare ``sleep`` tail pattern would otherwise
-        match it.
+        match it.  Async client classes (tail starting ``Async``,
+        e.g. ``niquests.AsyncSession``, ``httpx.AsyncClient``) are
+        likewise excluded: construction is cheap and their I/O
+        methods are coroutines that must be awaited, so flagging
+        them only manufactures transitive false positives.
         """
         if not dotted or dotted == "asyncio.sleep":
             return False
         tail = dotted.rsplit(".", 1)[-1]
+        if tail.startswith("Async") and (
+            dotted.startswith(("niquests", "httpx"))
+            or ".niquests." in dotted
+            or ".httpx." in dotted
+        ):
+            return False
         return any(
             fnmatch.fnmatch(dotted, pattern) or fnmatch.fnmatch(tail, pattern)
             for pattern in self.slow_op_patterns

@@ -128,6 +128,11 @@ class FunctionInfo:
     # Body-level hazard markers (transitive, filled by the analyser):
     # does slow/blocking work anywhere; does async-hazard work
     # (await / bridge / call to async function) anywhere.
+    # ``has_slow_op`` counts only non-import slow ops (subprocess,
+    # sync network, sleep, template renders, ...): an ``import``
+    # statement is a direct slow op in the body that performs it
+    # (``ASYNC_SLOW_OP``), but a callee whose only slow work is lazy
+    # imports must not taint every async caller transitively.
     has_slow_op: bool = False
     has_async_hazard: bool = False
     # exit lockset added minus entry lockset, per exit kind, for leaks

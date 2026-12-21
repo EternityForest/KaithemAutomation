@@ -25,9 +25,15 @@ Detects, mostly:
 * **suspected-slow operations in async functions**, with or without a
   lock — directly (``ASYNC_SLOW_OP``, warning) or via a sync callee
   (``ASYNC_CALLS_SLOW_OP``, warning); subprocess, sync network
-  clients, ``time.sleep``, imports, and similar (configurable via
-  ``slow_op_patterns``; ``asyncio.sleep`` and awaited callables are
-  exempt);
+  clients, ``time.sleep``, template rendering
+  (``render_jinja_template`` / ``get_template``), and direct
+  ``import`` statements in an async body (imports can take seconds
+  in a real-time system, so they stay warnings).  Configurable via
+  ``slow_op_patterns`` / ``extra_slow_op_patterns`` in
+  ``[tool.deadlock_check]``; async-native APIs (``asyncio.sleep``,
+  ``niquests.AsyncSession``, ``httpx.AsyncClient``) and awaited
+  callables are exempt, and a callee whose only slow work is lazy
+  imports does not taint transitive callers.
 * **manual ``acquire()`` without a matching release on an exit path**
   (``LOCK_LEAK``).
 
@@ -108,9 +114,12 @@ Limitations (by design, v1)
 * Bare calls prefer a module-level definition in the caller's own
   file, then any same-file definition, then the global pool — a bare
   name never silently merges definitions from unrelated modules
-  when the caller's module defines the name itself.  Awaited calls
-  (``await send(...)``) are never resolved to sync callees for the
-  async-caller checks: an awaited callable is async by construction.
+  when the caller's module defines the name itself.  A bare call to
+  a Python builtin name (``next(...)``, ``set(...)``, ``id(...)``)
+  binds to the builtin unless the caller's file defines that name
+  at module level.  Awaited calls (``await send(...)``) are never
+  resolved to sync callees for the async-caller checks: an awaited
+  callable is async by construction.
 
 Running
 -------

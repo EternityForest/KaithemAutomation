@@ -45,6 +45,81 @@ PRAGMA = "deadlock-ok"
 # carry no identity information at that fan-out).
 _MAX_RESOLVE_FANOUT = 12
 
+# Public callable builtins: a bare call to one of these names binds
+# to the builtin unless the caller's file defines it at module level.
+_BUILTIN_NAMES: frozenset[str] = frozenset(
+    {
+        "abs",
+        "aiter",
+        "all",
+        "anext",
+        "any",
+        "ascii",
+        "bin",
+        "bool",
+        "breakpoint",
+        "bytearray",
+        "bytes",
+        "callable",
+        "chr",
+        "classmethod",
+        "compile",
+        "complex",
+        "delattr",
+        "dict",
+        "dir",
+        "divmod",
+        "enumerate",
+        "eval",
+        "exec",
+        "float",
+        "format",
+        "frozenset",
+        "getattr",
+        "globals",
+        "hasattr",
+        "hash",
+        "help",
+        "hex",
+        "id",
+        "input",
+        "int",
+        "isinstance",
+        "issubclass",
+        "iter",
+        "len",
+        "list",
+        "locals",
+        "max",
+        "memoryview",
+        "min",
+        "next",
+        "object",
+        "oct",
+        "open",
+        "ord",
+        "pow",
+        "print",
+        "property",
+        "range",
+        "repr",
+        "reversed",
+        "round",
+        "set",
+        "setattr",
+        "slice",
+        "sorted",
+        "staticmethod",
+        "str",
+        "sum",
+        "super",
+        "tuple",
+        "type",
+        "vars",
+        "zip",
+    }
+)
+
 
 def _union(sets: set[frozenset[str]]) -> frozenset[str]:
     result: frozenset[str] = frozenset()
@@ -139,11 +214,35 @@ class Analyzer:
             return info.qname.split(":", 1)[-1]
 
         bare_names = [name for name in names if not is_dotted(name)]
+        # Builtin shadowing: a bare call to a Python builtin name
+        # (``next(...)``, ``set(...)``, ``id(...)``) binds to the
+        # builtin unless the caller's own file defines that name
+        # at module level.  Resolving it to same-named methods in
+        # unrelated files (``GroupLightingManager.next`` for the
+        # iterator builtin) manufactures cross-module edges.
+        # Module-level same-file definitions still win; anything
+        # else falls through to dotted-only resolution.
+        non_builtin_bare = [
+            name for name in bare_names if name not in _BUILTIN_NAMES
+        ]
+        builtin_bare = [name for name in bare_names if name in _BUILTIN_NAMES]
         local_all: dict[str, FunctionInfo] = {}
         for name in bare_names:
             for info in self._by_name.get(name, ()):
                 if info.path == caller.path:
                     local_all[info.qname] = info
+        if builtin_bare and not any(
+            "." not in qual_of(info) for info in local_all.values()
+        ):
+            # No module-level definition shadows the builtin in
+            # this file: drop builtin bare names entirely.  Any
+            # remaining dotted names still resolve below.
+            bare_names = non_builtin_bare
+            local_all = {
+                qname: info
+                for qname, info in local_all.items()
+                if info.name not in _BUILTIN_NAMES
+            }
         local: dict[str, FunctionInfo] = {}
         if local_all:
             # Tier 1: module-level functions (qual has no dot).
@@ -166,7 +265,10 @@ class Analyzer:
                         local[info.qname] = info
             merged = [local[key] for key in sorted(local)]
             return merged if len(merged) <= _MAX_RESOLVE_FANOUT else []
-        return self._resolve(names)
+        dotted_names = tuple(name for name in names if is_dotted(name)) + tuple(
+            bare_names
+        )
+        return self._resolve(dotted_names)
 
     def _direct_resolve(self, names: tuple[str, ...]) -> list[FunctionInfo]:
         """Uncapped resolution for the checks that need every callee."""
@@ -1003,8 +1105,14 @@ class Analyzer:
         functions = list(collected.functions.values())
         for info in functions:
             info.lock_hold_class = {}
+            # Non-import slow ops only: a callee whose sole slow
+            # work is a lazy ``import`` must not taint transitive
+            # ASYNC_CALLS_SLOW_OP / lock-slow upgrades.  Direct
+            # import slowops in async bodies still report via
+            # ASYNC_SLOW_OP (imports can take seconds).
             info.has_slow_op = any(
-                event.kind == "slowop" for event in info.events
+                event.kind == "slowop" and event.callee_label != "import"
+                for event in info.events
             )
             info.has_async_hazard = any(
                 event.kind in {"await", "bridge"} for event in info.events

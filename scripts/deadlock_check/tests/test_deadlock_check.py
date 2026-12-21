@@ -1550,6 +1550,182 @@ async def entry():
     assert _by_code(findings, "ASYNC_SLOW_OP") == []
 
 
+def test_builtin_next_does_not_resolve_to_method(tmp_path: Path) -> None:
+    # Regression (bluez.py:675): ``next((a for a in adapters ...))``
+    # is the iterator builtin, not GroupLightingManager.next().
+    # Bare builtin names must not resolve to same-named methods in
+    # unrelated files.
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+lock = threading.Lock()
+
+
+class GroupLightingManager:
+    def next(self):
+        with lock:
+            pass
+
+
+async def _refresh_locked(adapters):
+    primary = next((a for a in adapters if a.get("powered")), None)
+    return primary
+""",
+    )
+    assert _by_code(findings, "ASYNC_CALLS_SYNC_LOCK") == []
+    assert _by_code(findings, "ASYNC_CALLS_SLOW_SYNC_LOCK") == []
+    assert _by_code(findings, "ASYNC_CALLS_UNSAFE_SYNC_LOCK") == []
+
+
+def test_module_level_builtin_shadow_still_resolves(
+    tmp_path: Path,
+) -> None:
+    # A module-level def in the caller's own file shadows the
+    # builtin: bare next() then means that function.
+    findings = _findings(
+        tmp_path,
+        """
+import threading
+lock = threading.Lock()
+
+
+def next():
+    with lock:
+        pass
+
+
+async def entry():
+    next()
+""",
+    )
+    assert _by_code(findings, "ASYNC_CALLS_SYNC_LOCK")
+
+
+def test_import_in_async_body_is_direct_slow_op(tmp_path: Path) -> None:
+    # Imports can take seconds: a direct import in an async body
+    # stays a warning even though import-only callees do not taint
+    # transitive checks.
+    findings = _findings(
+        tmp_path,
+        """
+async def entry():
+    from kaithem.src.chandler.global_actions import get_sc_codes
+    return get_sc_codes
+""",
+    )
+    slow = _by_code(findings, "ASYNC_SLOW_OP")
+    assert slow
+    assert slow[0].severity == "warning"
+    assert "import" in slow[0].message
+
+
+def test_import_only_callee_does_not_taint_transitive(
+    tmp_path: Path,
+) -> None:
+    # Callee whose only slow work is a lazy import: async caller is
+    # clean (no per-request blocking work), direct import site in
+    # the callee is sync so nothing reports at all.
+    findings = _findings(
+        tmp_path,
+        """
+def helper():
+    import mimetypes
+    return mimetypes.guess_type("x.png")
+
+
+async def entry():
+    helper()
+""",
+    )
+    assert _by_code(findings, "ASYNC_CALLS_SLOW_OP") == []
+    assert _by_code(findings, "ASYNC_SLOW_OP") == []
+
+
+def test_niquests_async_session_is_not_slow_op(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import niquests
+
+async def fetch(f):
+    async with niquests.AsyncSession() as s:
+        r = await s.get(f)
+    return r.content
+""",
+    )
+    assert _by_code(findings, "ASYNC_SLOW_OP") == []
+    assert _by_code(findings, "ASYNC_CALLS_SLOW_OP") == []
+
+
+def test_niquests_sync_session_is_slow_op(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+import niquests
+
+async def fetch(f):
+    return niquests.Session().get(f).content
+""",
+    )
+    slow = _by_code(findings, "ASYNC_SLOW_OP")
+    assert slow
+    assert "niquests" in slow[0].message
+
+
+def test_render_jinja_template_is_slow_op(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+async def entry():
+    return render_jinja_template("index.j2.html")
+""",
+    )
+    slow = _by_code(findings, "ASYNC_SLOW_OP")
+    assert slow
+    assert "render_jinja_template" in slow[0].message
+
+
+def test_pages_get_template_is_slow_op(tmp_path: Path) -> None:
+    findings = _findings(
+        tmp_path,
+        """
+async def entry(pages):
+    return pages.get_template("help.html").render()
+""",
+    )
+    slow = _by_code(findings, "ASYNC_SLOW_OP")
+    assert slow
+    assert "get_template" in slow[0].message
+
+
+def test_pyproject_extra_slow_op_patterns(tmp_path: Path) -> None:
+    # [tool.deadlock_check] extra_slow_op_patterns in pyproject.toml
+    # adds project slow functions without code changes.  Slow
+    # patterns are applied at walk time, so the index must be built
+    # with the configured Config (as the CLI does via
+    # find_project_config).
+    from deadlock_check.config import find_project_config
+
+    (tmp_path / "pyproject.toml").write_text(
+        "[tool.deadlock_check]\n"
+        'extra_slow_op_patterns = ["myproject.slow_thing"]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "app.py").write_text(
+        "async def entry():\n    myproject.slow_thing()\n",
+        encoding="utf-8",
+    )
+    config = find_project_config(tmp_path)
+    assert config is not None
+    assert config.is_slow_op("myproject.slow_thing")
+    collected, sources = build_index([tmp_path / "app.py"], config)
+    findings = Analyzer(config).analyze(collected, sources)
+    slow = _by_code(findings, "ASYNC_SLOW_OP")
+    assert slow
+    assert "myproject.slow_thing" in slow[0].message
+
+
 def test_sync_function_slow_op_is_clean(tmp_path: Path) -> None:
     findings = _findings(
         tmp_path,
