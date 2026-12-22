@@ -736,7 +736,10 @@ class ProjectionEditor extends LitElement {
 
       sourcesContainer.append(window_);
       this.previewWindows[sourceData.id] = window_;
-      sourceAdapter.applyTransforms(window_);
+      // applyTransforms only sets position/size/opacity; the perspective
+      // matrix must be applied too, or a newly created/loaded source
+      // renders untransformed until something else triggers an update.
+      this.updatePreviewTransform(sourceData);
     }
 
     // Auto-select first source if none selected

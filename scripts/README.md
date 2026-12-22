@@ -78,6 +78,47 @@ Expect some false positives for unusual auth shapes in a new
 codebase; fix the route or extend `Tables` rather than annotating
 blindly.
 
+## Direct file write checks
+
+`check_direct_file_writes.py` is a thin CLI over the stdlib-only
+`direct_file_write_check` package in this directory. It flags
+direct writes to constant file paths — `DIRECT_CONSTANT_WRITE`:
+
+- Sinks: `open()`/`io.open()`/`Path.open()` with a non-append
+  writable mode (`w`, `x`, `+`; modes containing `a` are excluded),
+  `Path.write_text()`/`write_bytes()`, and `os.open()` with
+  `O_WRONLY`/`O_RDWR`/`O_TRUNC` and no `O_APPEND`. The mode/flags
+  must be a literal or stable constant; unknown ones are skipped.
+- Constant-at-runtime paths: literals and stable constructions
+  (`os.path.join`, `Path(...) / "name"`, f-strings, ...); module
+  globals/class attributes only ever assigned stable values; locals
+  whose assignments are all stable; and `self.*` attributes whose
+  every assignment is in `__init__` (`__init__` parameters count,
+  so `self.path = os.path.join(foo, "boottime")` is flagged).
+  Parameters elsewhere, call results (incl. `tempfile`), and
+  `os.environ` are not constant.
+- Not flagged: append writes, temp-file writes later passed to
+  `os.replace`/`os.rename`/`Path.replace`/`shutil.move` in the same
+  function, and test code (`test_*.py`, `conftest.py`, `*/tests/*`
+  are excluded from directory scans; explicitly passed files are
+  always scanned).
+
+Such writes are not atomic — a crash mid-write leaves a partial
+file. Write a temporary file in the same directory and
+`os.replace()` it over the destination instead. To waive a line,
+add `# pragma: allow-direct-constant-file-write` on the line, the
+preceding line, or the closing line of a multi-line call.
+
+Run it directly:
+
+    scripts/check_direct_file_writes.py [--format text|json] [paths...]
+
+Defaults to `kaithem/src` and `kaithem/api`. Exit status is 1 when
+findings are present. Limitations: same-file name resolution
+(imported names count as stable atoms), flow-insensitive within a
+scope, and `shutil.copy*`/archive/third-party writers are out of
+scope.
+
 The exception is `render-compose-override.sh`, which is also designed to run
 directly. It regenerates `docker/docker-compose.override.yaml` so that the
 host's audio/video/etc. group GIDs are inlined as a proper YAML list. Use it

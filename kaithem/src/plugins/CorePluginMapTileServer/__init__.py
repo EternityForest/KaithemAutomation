@@ -4,6 +4,7 @@ import io
 import json
 import os
 import random
+import tempfile
 import threading
 import time
 
@@ -105,10 +106,26 @@ def get_layers_config() -> dict:
                 exc_info=True,
             )
 
-    # Create default config if it doesn't exist
-    os.makedirs(os.path.dirname(config_path), exist_ok=True)
-    with open(config_path, "w") as f:
-        json.dump(DEFAULT_LAYERS, f, indent=2)
+    # Create default config if it doesn't exist. Write beside the
+    # destination and rename, so a crash mid-write cannot leave a
+    # partial file that looks like a valid config.
+    directory = os.path.dirname(config_path)
+    os.makedirs(directory, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(
+        dir=directory, prefix=".layers-", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            json.dump(DEFAULT_LAYERS, file, indent=2)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, config_path)
+    except Exception:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
 
     return DEFAULT_LAYERS
 

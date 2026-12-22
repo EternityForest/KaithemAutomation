@@ -267,11 +267,20 @@ name = "Reset multiarch builder completely"
 category = "Clean"
 description = "Prune ALL buildx cache on the default builder (--force: no prompt in a pipe session), remove and recreate the multiarch builder (ckbridge actions/clean/reset-multiarch-builder-completely). Does NOT remove the local bake cache — see Delete local bake cache"
 cmd = """
-BUILDX_BUILDER= docker buildx prune --all --force
+BUILDX_BUILDER=kaithem-multiarch-builder docker buildx prune --all --force
 docker buildx rm kaithem-multiarch-builder || true
 docker buildx create --name kaithem-multiarch-builder --driver docker-container
 docker buildx inspect kaithem-multiarch-builder --bootstrap
 """
+
+[[actions]]
+name = "Prune mutiarch old cache"
+category = "Clean"
+description = ""
+cmd = """
+BUILDX_BUILDER=kaithem-multiarch-builder docker builder prune -a -f --filter "until=72h"
+"""
+
 
 [[actions]]
 name = "Delete local bake cache"

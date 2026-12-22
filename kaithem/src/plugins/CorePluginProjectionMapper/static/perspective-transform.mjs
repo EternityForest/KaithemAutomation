@@ -1,9 +1,73 @@
 /**
- * Perspective Transform - ES Module wrapper around numeric.js
- * Computes perspective transformation matrix for 4-point mapping
+ * Perspective Transform - Computes perspective transformation matrix for 4-point mapping
+ *
+ * Self-contained: the small matrix operations this needs (transpose,
+ * matrix multiply, inverse) are implemented below instead of using
+ * numeric.js. numeric.js generates functions (including `clone`, which
+ * `inv` relies on) via `new Function(...)` whose bodies reference a bare
+ * global `numeric`; that global only exists under Node, so in the
+ * browser bundle every such call throws "numeric is not defined".
  */
 
-import numeric from 'numeric';
+function transpose(matA) {
+  return matA[0].map((_, col) => matA.map((row) => row[col]));
+}
+
+function multiplyMatrices(matA, matB) {
+  return matA.map((row) =>
+    matB[0].map((_, col) =>
+      row.reduce((sum, value, k) => sum + value * matB[k][col], 0)
+    )
+  );
+}
+
+// Gauss-Jordan inverse with partial pivoting. Throws on singular input.
+function invertMatrix(matrix) {
+  const n = matrix.length;
+  const aug = matrix.map((row, i) => [
+    ...row,
+    ...Array.from({ length: n }, (_, j) => (i === j ? 1 : 0)),
+  ]);
+
+  for (let col = 0; col < n; col++) {
+    let pivotRow = col;
+    let pivotAbs = Math.abs(aug[col][col]);
+    for (let row = col + 1; row < n; row++) {
+      const value = Math.abs(aug[row][col]);
+      if (value > pivotAbs) {
+        pivotAbs = value;
+        pivotRow = row;
+      }
+    }
+    if (pivotAbs < 1e-12) {
+      throw new Error('Singular matrix');
+    }
+    if (pivotRow !== col) {
+      [aug[col], aug[pivotRow]] = [aug[pivotRow], aug[col]];
+    }
+
+    const pivot = aug[col][col];
+    for (let j = 0; j < 2 * n; j++) {
+      aug[col][j] /= pivot;
+    }
+    for (let row = 0; row < n; row++) {
+      if (row === col) continue;
+      const factor = aug[row][col];
+      if (factor === 0) continue;
+      for (let j = 0; j < 2 * n; j++) {
+        aug[row][j] -= factor * aug[col][j];
+      }
+    }
+  }
+
+  return aug.map((row) => row.slice(n));
+}
+
+function multiplyMatrixVector(matrix, vector) {
+  return matrix.map((row) =>
+    row.reduce((sum, value, k) => sum + value * vector[k], 0)
+  );
+}
 
 /**
  * Calculate perspective transformation coefficients
@@ -30,11 +94,11 @@ function getNormalizationCoefficients(sourcePoints, destinationPoints, isInverse
   const matB = destinationPoints;
 
   try {
-    const matAT = numeric.transpose(matA);
-    const matATA = numeric.dotMMsmall(matAT, matA);
-    const matC = numeric.inv(matATA);
-    const matD = numeric.dotMMsmall(matC, matAT);
-    const matX = numeric.dotMV(matD, matB);
+    const matAT = transpose(matA);
+    const matATA = multiplyMatrices(matAT, matA);
+    const matC = invertMatrix(matATA);
+    const matD = multiplyMatrices(matC, matAT);
+    const matX = multiplyMatrixVector(matD, matB);
 
     for (let i = 0; i < matX.length; i++) {
       matX[i] = Math.round(matX[i] * 10_000_000_000) / 10_000_000_000;

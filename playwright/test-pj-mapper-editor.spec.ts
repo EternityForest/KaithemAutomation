@@ -143,7 +143,23 @@ async function testCommonSourceProperties(page: Page, sourceName: string) {
 
   await sleep(150);
 
-  
+  // The applied element transform is what actually renders the source.
+  // Default corners are the full 1280x720 window at (0,0); only tl moved
+  // to (100,150), the rest are unchanged. Element is positioned at tl.
+  await expectSourceTransformMapsCorners(
+    page,
+    sourceName,
+    1280,
+    720,
+    {
+      tl: { x: 100, y: 150 },
+      tr: { x: 1280, y: 0 },
+      bl: { x: 0, y: 720 },
+      br: { x: 1280, y: 720 },
+    },
+    []
+  );
+
   // Save and verify persistence (saving reloads the editor itself)
   await saveAndWaitForRefresh(page);
 
@@ -156,6 +172,22 @@ async function testCommonSourceProperties(page: Page, sourceName: string) {
   await expect(page.getByTestId("rotation")).toHaveValue("45");
   await expect(page.getByTestId("corner-x-tl")).toHaveValue("100");
   await expect(page.getByTestId("corner-y-tl")).toHaveValue("150");
+
+  // Editor reloaded from saved data: transform must still map correctly,
+  // not fall back to identity.
+  await expectSourceTransformMapsCorners(
+    page,
+    sourceName,
+    1280,
+    720,
+    {
+      tl: { x: 100, y: 150 },
+      tr: { x: 1280, y: 0 },
+      bl: { x: 0, y: 720 },
+      br: { x: 1280, y: 720 },
+    },
+    []
+  );
 }
 
 /**
@@ -196,6 +228,155 @@ async function fillIframeConfig(page: Page, url: string) {
   await cropY.fill("180");
   await cropY.press("Enter");
   await waitForTasks(page);
+}
+
+type CornerName = "tl" | "tr" | "bl" | "br";
+type Point = { x: number; y: number };
+
+/**
+ * Set one corner position via its sidebar inputs. The editor listens on
+ * `change`, which Playwright's fill+Enter (blur) triggers.
+ */
+async function setCorner(page: Page, corner: CornerName, x: number, y: number) {
+  const xInput = page.getByTestId(`corner-x-${corner}`);
+  await xInput.fill(String(x));
+  await xInput.press("Enter");
+  await xInput.blur();
+  await waitForTasks(page);
+
+  const yInput = page.getByTestId(`corner-y-${corner}`);
+  await yInput.fill(String(y));
+  await yInput.press("Enter");
+  await yInput.blur();
+  await waitForTasks(page);
+}
+
+async function setAllCorners(
+  page: Page,
+  corners: Record<CornerName, Point>
+) {
+  for (const corner of ["tl", "tr", "bl", "br"] as CornerName[]) {
+    await setCorner(page, corner, corners[corner].x, corners[corner].y);
+  }
+}
+
+/**
+ * Read the inline `transform` style of the source preview window.
+ * getByTestId pierces the projection-editor shadow DOM.
+ * Returns null until the editor has applied a transform.
+ */
+async function getSourceWindowTransform(
+  page: Page,
+  sourceName: string
+): Promise<string | null> {
+  return page
+    .getByTestId(`source-window-${sourceName}`)
+    .evaluate((el) => (el as HTMLElement).style.transform || null);
+}
+
+/**
+ * Parse a CSS matrix3d(...) value (column-major, 16 numbers) and map a
+ * point through it with the homogeneous divide.
+ */
+function applyMatrix3d(matrix: number[], x: number, y: number): Point {
+  const w = matrix[3] * x + matrix[7] * y + matrix[15];
+  return {
+    x: (matrix[0] * x + matrix[4] * y + matrix[12]) / w,
+    y: (matrix[1] * x + matrix[5] * y + matrix[13]) / w,
+  };
+}
+
+/**
+ * Assert the element's applied transform actually maps the source window
+ * rectangle onto the destination corners (relative to the tl corner,
+ * which is handled by the element's left/top position).
+ *
+ * This is the check that would have caught the numeric.js failure: when
+ * PerspT threw, getNormalizationCoefficients caught the error and silently
+ * fell back to the identity matrix, while every input-value assertion
+ * in this suite still passed.
+ */
+async function expectSourceTransformMapsCorners(
+  page: Page,
+  sourceName: string,
+  windowWidth: number,
+  windowHeight: number,
+  corners: Record<CornerName, Point>,
+  consoleErrors: string[]
+) {
+  // Retry until the editor has (re)applied the transform after the
+  // last corner change / reload.
+  await expect(async () => {
+    const transform = await getSourceWindowTransform(page, sourceName);
+    expect(transform, "source window has no transform applied").toBeTruthy();
+    expect(transform).toMatch(/^matrix3d\(/);
+
+    const matrix = transform!
+      .slice("matrix3d(".length, -1)
+      .split(",")
+      .map((value) => Number.parseFloat(value));
+    expect(matrix).toHaveLength(16);
+    for (const value of matrix) {
+      expect(Number.isFinite(value)).toBe(true);
+    }
+
+    // Identity means the perspective computation fell back (see above).
+    const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    expect(matrix).not.toEqual(identity);
+
+    const sources: Record<CornerName, Point> = {
+      tl: { x: 0, y: 0 },
+      tr: { x: windowWidth, y: 0 },
+      bl: { x: 0, y: windowHeight },
+      br: { x: windowWidth, y: windowHeight },
+    };
+    for (const corner of ["tl", "tr", "bl", "br"] as CornerName[]) {
+      const mapped = applyMatrix3d(
+        matrix,
+        sources[corner].x,
+        sources[corner].y
+      );
+      const expected = {
+        x: corners[corner].x - corners.tl.x,
+        y: corners[corner].y - corners.tl.y,
+      };
+      expect(
+        Math.abs(mapped.x - expected.x),
+        `${corner}.x: mapped ${mapped.x}, expected ${expected.x} (transform: ${transform})`
+      ).toBeLessThanOrEqual(2);
+      expect(
+        Math.abs(mapped.y - expected.y),
+        `${corner}.y: mapped ${mapped.y}, expected ${expected.y} (transform: ${transform})`
+      ).toBeLessThanOrEqual(2);
+    }
+  }).toPass({ intervals: [100, 250, 500], timeout: 10_000 });
+
+  const perspectiveErrors = consoleErrors.filter((message) =>
+    /Perspective transform error|numeric is not defined/i.test(message)
+  );
+  expect(
+    perspectiveErrors,
+    `perspective transform failed in console: ${perspectiveErrors.join(" | ")}`
+  ).toEqual([]);
+}
+
+/**
+ * Attach a console listener collecting error messages. Call before
+ * navigating to the editor; detach with the returned function.
+ */
+function collectConsoleErrors(page: Page): {
+  errors: string[];
+  stop: () => void;
+} {
+  const errors: string[] = [];
+  const handler = (msg: { type(): string; text(): string }) => {
+    if (msg.type() === "error") errors.push(msg.text());
+  };
+  page.on("console", handler);
+  return {
+    errors,
+    stop: () => page.off("console", handler),
+  };
 }
 
 /**
@@ -315,6 +496,10 @@ test.describe("Projection Mapper Editor", () => {
   test("Test iframe source specific properties", async ({ page }) => {
     test.setTimeout(60_000);
 
+    // The bug this guards against surfaces only as a console error with
+    // a silently-identity transform; collect errors from the start.
+    const consoleErrors = collectConsoleErrors(page);
+
     await login(page);
     await createProjectionMapper(page, "TestProjectionMapper", "testmapper1");
     await openProjectionMapperEditor(
@@ -348,6 +533,39 @@ test.describe("Projection Mapper Editor", () => {
     await expect(page.getByTestId("iframe-crop-x")).toHaveValue("320");
     await expect(page.getByTestId("iframe-crop-y")).toHaveValue("180");
 
+    // Known trapezoid: the applied matrix3d on the source window must
+    // map the 1280x720 window corners onto these (relative to tl).
+    const trapezoid: Record<CornerName, Point> = {
+      tl: { x: 200, y: 100 },
+      tr: { x: 1100, y: 100 },
+      bl: { x: 0, y: 700 },
+      br: { x: 1300, y: 650 },
+    };
+    await setAllCorners(page, trapezoid);
+    await expectSourceTransformMapsCorners(
+      page,
+      "IframeTestSource",
+      1280,
+      720,
+      trapezoid,
+      consoleErrors.errors
+    );
+
+    // Moving one corner must change the applied transform accordingly.
+    const moved: Record<CornerName, Point> = {
+      ...trapezoid,
+      br: { x: 1200, y: 700 },
+    };
+    await setCorner(page, "br", moved.br.x, moved.br.y);
+    await expectSourceTransformMapsCorners(
+      page,
+      "IframeTestSource",
+      1280,
+      720,
+      moved,
+      consoleErrors.errors
+    );
+
     // Save and refresh (saving reloads the editor itself)
     await saveAndWaitForRefresh(page);
 
@@ -360,6 +578,17 @@ test.describe("Projection Mapper Editor", () => {
     );
     await expect(page.getByTestId("iframe-window-width")).toHaveValue("1280");
 
+    // Transform must survive reload-from-saved-data, not just live edits.
+    await expectSourceTransformMapsCorners(
+      page,
+      "IframeTestSource",
+      1280,
+      720,
+      moved,
+      consoleErrors.errors
+    );
+
+    consoleErrors.stop();
     await logout(page);
   });
 
