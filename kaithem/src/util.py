@@ -199,7 +199,7 @@ def chmod_private_try(p: str, execute: bool = True) -> None:
 
 def open_private_text_write(p):
     try:
-        x = os.open("/path/to/file", os.O_RDWR | os.O_CREAT, 0o0600)
+        x = os.open(p, os.O_RDWR | os.O_CREAT, 0o0600)
         return os.fdopen(x, "w")
     except Exception:
         try:
