@@ -148,8 +148,8 @@ def delete_tag(base: str, repo: str, tag: str) -> bool:
         print(f"Deleted {repo}:{tag} ({digest}).")
         print(
             "Note: blobs are untagged, not freed, until the registry "
-            "garbage-collects (docker exec local-registry registry "
-            "garbage-collect /var/lib/registry/config.yml). Push the "
+            "garbage-collects (ckbridge action "
+            "actions/registry/garbage-collect-local-registry). Push the "
             "image again to restore the tag if it is still local."
         )
         return True

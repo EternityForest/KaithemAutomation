@@ -126,17 +126,21 @@ async function testCommonSourceProperties(page: Page, sourceName: string) {
   await waitForTasks(page);
   await expect(rotation).toHaveValue("45");
 
-  // Test corner positions
+  // Test corner positions. Set all four corners explicitly: the
+  // default corners are snapshotted from the 1920x1080 default config
+  // at source creation (getDefaultConfig/getDefaultCorners), not from
+  // the 1280x720 window size fillIframeConfig sets afterwards, so
+  // only moving tl would leave the other corners at 1920x1080.
   const cornerXTl = page.getByTestId("corner-x-tl");
   const cornerYTl = page.getByTestId("corner-y-tl");
 
-  await cornerXTl.fill("100");
-  await cornerXTl.press("Enter");
-  await waitForTasks(page);
-
-  await cornerYTl.fill("150");
-  await cornerYTl.press("Enter");
-  await waitForTasks(page);
+  const expectedCorners: Record<CornerName, Point> = {
+    tl: { x: 100, y: 150 },
+    tr: { x: 1400, y: 100 },
+    bl: { x: 0, y: 750 },
+    br: { x: 1450, y: 800 },
+  };
+  await setAllCorners(page, expectedCorners);
 
   await expect(cornerXTl).toHaveValue("100");
   await expect(cornerYTl).toHaveValue("150");
@@ -144,19 +148,13 @@ async function testCommonSourceProperties(page: Page, sourceName: string) {
   await sleep(150);
 
   // The applied element transform is what actually renders the source.
-  // Default corners are the full 1280x720 window at (0,0); only tl moved
-  // to (100,150), the rest are unchanged. Element is positioned at tl.
+  // Element is positioned at tl, so corners are checked relative to it.
   await expectSourceTransformMapsCorners(
     page,
     sourceName,
     1280,
     720,
-    {
-      tl: { x: 100, y: 150 },
-      tr: { x: 1280, y: 0 },
-      bl: { x: 0, y: 720 },
-      br: { x: 1280, y: 720 },
-    },
+    expectedCorners,
     []
   );
 
@@ -180,12 +178,7 @@ async function testCommonSourceProperties(page: Page, sourceName: string) {
     sourceName,
     1280,
     720,
-    {
-      tl: { x: 100, y: 150 },
-      tr: { x: 1280, y: 0 },
-      bl: { x: 0, y: 720 },
-      br: { x: 1280, y: 720 },
-    },
+    expectedCorners,
     []
   );
 }
@@ -689,7 +682,11 @@ test.describe("Projection Mapper Editor", () => {
     const context2 = await browser.newContext();
     const page2 = await context2.newPage();
 
-    // await login(page2);
+    // page2 must be logged in too: the sync WebSocket endpoint requires
+    // system_admin, unlike api/data (unauthenticated). A guest page2 loads
+    // the editor and inputs fine but its socket is rejected, so it never
+    // receives transform sync and corner inputs stay at defaults.
+    await login(page2);
 
     
 
@@ -728,6 +725,8 @@ test.describe("Projection Mapper Editor", () => {
     const cornerXTl1 = page1.getByTestId("corner-x-tl");
     await cornerXTl1.fill("250");
     await cornerXTl1.press("Enter");
+    // Editor listens on `change`; blur guarantees it fires (as in setCorner).
+    await cornerXTl1.blur();
     await waitForTasks(page1);
 
     // Verify sync in page2 with retry for websocket latency
@@ -735,6 +734,23 @@ test.describe("Projection Mapper Editor", () => {
       const value = await page2.getByTestId("corner-x-tl").inputValue();
       expect(value).toBe("250");
     }).toPass({ intervals: [100, 250, 500], timeout: 5000 });
+
+    // Synced corners must also reach page2's preview element transform,
+    // not just its sidebar inputs. Page1 only moved tl; tr/bl/br are still
+    // the 1920x1080 creation defaults, window is 1280x720 (fillIframeConfig).
+    await expectSourceTransformMapsCorners(
+      page2,
+      "SyncTestSource",
+      1280,
+      720,
+      {
+        tl: { x: 250, y: 0 },
+        tr: { x: 1920, y: 0 },
+        bl: { x: 0, y: 1080 },
+        br: { x: 1920, y: 1080 },
+      },
+      []
+    );
 
 
     await context1.close();

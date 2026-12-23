@@ -316,6 +316,36 @@ cmd = "python3 scripts/local_registry.py"
 interactive = true
 depends = "registry"
 
+[[actions]]
+name = "Garbage-collect local registry"
+category = "Registry"
+description = "Reclaim untagged blobs/manifests: stops local-registry, runs registry garbage-collect -m (/etc/docker/registry/config.yml, not /var/lib/registry/) on the kaithem-local-registry-data volume via an ephemeral registry:2 container, then restarts it (ckbridge actions/registry/garbage-collect-local-registry)"
+depends = "registry"
+cmd = """
+set -e
+restart_registry() {
+  docker start local-registry >/dev/null 2>&1 || true
+  for _ in $(seq 1 30); do
+    curl -fsS http://localhost:5000/v2/ >/dev/null 2>&1 && return 0
+    sleep 1
+  done
+  curl -fsS http://localhost:5000/v2/ >/dev/null
+}
+trap restart_registry EXIT
+echo "Registry size before GC:"
+docker exec local-registry du -sh /var/lib/registry
+docker stop local-registry >/dev/null 2>&1 || true
+echo "Garbage-collecting (deleting untagged manifests and unreferenced blobs)..."
+docker run --rm -v kaithem-local-registry-data:/var/lib/registry registry:2 registry garbage-collect -m /etc/docker/registry/config.yml
+trap - EXIT
+restart_registry
+trap restart_registry EXIT
+echo "Registry size after GC:"
+docker exec local-registry du -sh /var/lib/registry
+trap - EXIT
+echo "Registry is back up on http://localhost:5000/v2/"
+"""
+
 # ---------------------------------------------------------------- pages
 # Help pages in the sidebar tree. `page` is only the shortcut label
 # path; `path` is the real file/dir. Markdown links resolve against
