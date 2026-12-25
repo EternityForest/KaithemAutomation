@@ -44,7 +44,7 @@ Replacing it is the brand new debugger, a true DAP debugger that can debug the k
 * [developer] New test runner tool cooperskeep-bridge replaces makefiles for project build tasks with a TUI.  Run with ./scripts/cooperskeep-bridge.
 * [developer] cooperskeep-bridge gains the `ckbridge` CLI: `ckbridge tests/pytest`, `ckbridge actions/build/docker/create-buildx-builder`, `ckbridge fixtures/<name>` (and `ckbridge --stop fixtures/<name>`) run one node non-interactively, exit code reporting pass/fail. The TUI inspector shows the CLI equivalent for the selected node.
 * [bug] Duplicate log entries.
-
+* BREAKING kaithem-host-services socket path has changed, update and rerun the kaithm-scripts installer.
 
 
 ### 0.98.0

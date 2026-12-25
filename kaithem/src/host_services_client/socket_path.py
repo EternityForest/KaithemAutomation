@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-DEFAULT_SOCKET_NAME = "kaithem-host-services.sock"
+DEFAULT_SOCKET_NAME = "kaithem-host-services/kaithem-host-services.sock"
 
 
 def default_socket_path() -> Path:
@@ -18,4 +18,6 @@ def default_socket_path() -> Path:
     runtime = os.environ.get("XDG_RUNTIME_DIR")
     if runtime:
         return Path(runtime) / DEFAULT_SOCKET_NAME
-    return Path(f"/tmp/kaithem-host-services-{os.getuid()}.sock")
+    return Path(
+        f"/tmp/kaithem-host-services/kaithem-host-services-{os.getuid()}.sock"
+    )
