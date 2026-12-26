@@ -9,7 +9,8 @@ a same-process thread speaking just enough HTTP/1.1 over a Unix socket in
 
 A same-process server is important: the client refuses unless the socket
 file is ``0o600``/owned by our uid *and* ``SO_PEERCRED`` reports our own
-uid/pid, which a thread in this process satisfies naturally.
+uid, which a thread in this process satisfies naturally. (The peer pid is
+not checked: across PID namespaces it is reported as 0.)
 
 Login then goes through the real path: ``auth.userLogin`` -> Linux system
 auth plugin -> ``host_services_client`` -> fake server.
@@ -21,6 +22,7 @@ import json
 import os
 import pwd
 import socket
+import struct
 import sys
 import threading
 import types
@@ -192,3 +194,33 @@ def test_host_services_login_succeeds(linux_plugin_token: str):
 
 def test_host_services_login_fails_with_wrong_password(linux_plugin_token: str):
     assert auth.userLogin(FAKE_USER, "wrong-password") == "failure"
+
+
+def test_verify_peercred_accepts_pid_zero_when_uid_matches():
+    # Across a PID-namespace boundary (host daemon seen from a container)
+    # the kernel reports pid=0 in SO_PEERCRED; the uid must still pass.
+    host_services_client._verify_peercred(
+        (0, os.getuid(), os.getgid()), os.getuid()
+    )
+    host_services_client._verify_peercred(
+        struct.pack("<iii", 0, os.getuid(), os.getgid()), os.getuid()
+    )
+
+
+def test_verify_peercred_accepts_positive_pid_when_uid_matches():
+    host_services_client._verify_peercred(
+        (os.getpid(), os.getuid(), os.getgid()), os.getuid()
+    )
+
+
+def test_verify_peercred_rejects_uid_mismatch_regardless_of_pid():
+    other_uid = os.getuid() + 1
+    with pytest.raises(host_services_client.InsecureConnectionError):
+        host_services_client._verify_peercred(
+            (0, other_uid, os.getgid()), os.getuid()
+        )
+    with pytest.raises(host_services_client.InsecureConnectionError):
+        host_services_client._verify_peercred(
+            struct.pack("<iii", os.getpid(), other_uid, os.getgid()),
+            os.getuid(),
+        )

@@ -34,6 +34,26 @@ class AuthServerUnavailable(RuntimeError):
 
 # We speak HTTP/1.1 by hand here so we can fully control the AF_UNIX connect
 # (and run SO_PEERCRED checks) before sending any credential.
+def _verify_peercred(creds: Any, expected_uid: int) -> None:
+    """Raise InsecureConnectionError unless SO_PEERCRED reports expected_uid.
+
+    The peer pid is deliberately not checked: it is 0 when the peer lives
+    in a different PID namespace than the caller (e.g. a host-side daemon
+    seen from inside a container), and the pid was never used for any
+    trust decision. The uid is supplied by the kernel at connect time and
+    cannot be forged by the peer, so it is the authoritative check.
+    """
+    if isinstance(creds, tuple):
+        uid = creds[1]
+    else:
+        uid = int.from_bytes(creds[4:8], "little", signed=False)
+
+    if uid != expected_uid:
+        raise InsecureConnectionError(
+            f"socket peer uid={uid} does not match expected uid={expected_uid}"
+        )
+
+
 class UDSClient:
     def __init__(self, socket_path: Path, expected_uid: int, timeout: float):
         self.socket_path = socket_path
@@ -59,22 +79,11 @@ class UDSClient:
             s.close()
             raise InsecureConnectionError(f"could not read SO_PEERCRED: {e!r}")
 
-        if isinstance(creds, tuple):
-            pid, uid, _gid = creds[0], creds[1], creds[2]
-        else:
-            pid = int.from_bytes(creds[0:4], "little", signed=True)
-            uid = int.from_bytes(creds[4:8], "little", signed=False)
-
-        if uid != self.expected_uid:
+        try:
+            _verify_peercred(creds, self.expected_uid)
+        except InsecureConnectionError:
             s.close()
-            raise InsecureConnectionError(
-                f"socket peer uid={uid} does not match expected uid={self.expected_uid}"
-            )
-        if pid <= 0:
-            s.close()
-            raise InsecureConnectionError(
-                f"socket peer pid={pid} looks invalid"
-            )
+            raise
         return s
 
     def post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -139,7 +148,7 @@ def _verify_socket_file(path: Path, expected_uid: int) -> None:
     # Reject any group/other permissions — the socket must be 0o600.
     if st.st_mode & 0o077:
         raise InsecureConnectionError(
-            f"{path} has group/other permissions (mode={oct(st.st_mode & 0o777)}); refusing"
+            f"{path} has group/other permissions (mode={oct(st.st_mode & 0o777)}); refusing"  # noqa: E501
         )
 
     # Refuse if it's a hardlink or symlink that could be redirected mid-flight.
@@ -157,7 +166,8 @@ def check_password(
     socket_path: Path | None = None,
     timeout: float = 5.0,
 ) -> bool:
-    """Return True if ``username``/``password`` authenticates against PAM on the host.
+    """Return True if ``username``/``password``
+    authenticates against PAM on the host.
 
     Raises:
         InsecureConnectionError: the socket failed a safety check.
