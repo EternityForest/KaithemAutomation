@@ -428,6 +428,11 @@ wheels = [
 ]
 
 [[package]]
+name = "audio-graph"
+version = "0.1.0"
+source = { editable = "crates/audio-graph" }
+
+[[package]]
 name = "babel"
 version = "2.18.0"
 source = { registry = "https://pypi.org/simple" }
@@ -2024,6 +2029,7 @@ dependencies = [
     { name = "argon2-cffi" },
     { name = "asgiref" },
     { name = "attrs" },
+    { name = "audio-graph" },
     { name = "cactus-compute", extra = ["mic"] },
     { name = "colorzero" },
     { name = "dbus-fast", marker = "sys_platform == 'linux'" },
@@ -2129,6 +2135,7 @@ requires-dist = [
     { name = "argon2-cffi" },
     { name = "asgiref" },
     { name = "attrs", specifier = ">=23.2.0" },
+    { name = "audio-graph", editable = "crates/audio-graph" },
     { name = "cactus-compute", extras = ["mic"], specifier = ">=4.0.0" },
     { name = "colorzero" },
     { name = "dbus-fast", marker = "sys_platform == 'linux'", specifier = ">=5.0.0" },

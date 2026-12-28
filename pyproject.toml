@@ -105,6 +105,7 @@ dependencies = [
     "scipy-stubs",
     "jsonpatch>=1.38",
     "dbus-fast>=5.0.0; sys_platform == 'linux'",
+    "audio-graph",
 ]
 
 [build-system]
@@ -125,6 +126,9 @@ required-environments=[
     "sys_platform == 'linux' and platform_machine == 'x86_64'",
     "sys_platform == 'linux' and platform_machine == 'aarch64'",
     ]
+
+[tool.uv.sources]
+audio-graph = { path = "crates/audio-graph", editable = true }
 
 [project.scripts]
 "kaithem" = "kaithem:__main__"

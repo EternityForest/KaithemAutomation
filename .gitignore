@@ -53,3 +53,6 @@ docker/docker-compose.override.yaml
 
 docker/.buildx-cache
 docker/cwd:/
+# Rust audio-graph build artifacts
+crates/audio-graph/target/
+crates/audio-graph/python/audio_graph/*.so

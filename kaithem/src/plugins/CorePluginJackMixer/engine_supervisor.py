@@ -1,0 +1,1068 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Rust engine supervisor: one audio-graph subprocess per mixing board.
+
+The engine (crates/audio-graph) exposes REST over a Unix socket and
+pushes realtime telemetry (levels/meters/monitor Opus) as TLV frames
+over a second Unix socket. This module owns the subprocess lifecycle,
+proxies legacy board commands to engine REST calls, mirrors levels
+into TagPoints (with the legacy beat detector), and presents the
+same surface the old GStreamer MixingBoard had (api sends, channels
+dict, resourcedata presets) so routes and the legacy UI keep working
+during migration.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+
+import structlog
+from scullery import workers
+
+from kaithem.src import modules_state, tagpoints, widgets
+from kaithem.src.plugins.CorePluginJackMixer import legacy_translate
+
+log = structlog.get_logger("system.mixer.engine")
+
+TLV_LEVEL = 1
+TLV_METER = 2
+TLV_EVENT = 3
+
+
+class UdsRestClient:
+    """Minimal HTTP/1.1 client over a Unix domain socket."""
+
+    def __init__(self, path: str, timeout: float = 30.0):
+        self.path = path
+        self.timeout = timeout
+
+    def request(
+        self, method: str, path: str, obj: Any = None
+    ) -> tuple[int, Any]:
+        body = b"" if obj is None else json.dumps(obj).encode()
+        req = (
+            f"{method} {path} HTTP/1.1\r\nHost: engine\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode() + body
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(self.timeout)
+            s.connect(self.path)
+            s.sendall(req)
+            data = b""
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+        head, _, payload = data.partition(b"\r\n\r\n")
+        status = int(head.decode(errors="replace").split()[1])
+        if not payload:
+            return status, None
+        try:
+            return status, json.loads(payload)
+        except json.JSONDecodeError:
+            return status, payload.decode(errors="replace")
+
+    def get(self, path: str) -> tuple[int, Any]:
+        return self.request("GET", path)
+
+    def post(self, path: str, obj: Any = None) -> tuple[int, Any]:
+        return self.request("POST", path, obj)
+
+    def delete(self, path: str) -> tuple[int, Any]:
+        return self.request("DELETE", path)
+
+
+def parse_tlv_stream(buf: bytes) -> tuple[list[tuple[int, bytes]], bytes]:
+    """Parse complete TLV frames ([type:u8][len:u16le][payload]).
+
+    Returns (frames, remainder)."""
+    frames: list[tuple[int, bytes]] = []
+    while len(buf) >= 3:
+        ln = int.from_bytes(buf[1:3], "little")
+        if len(buf) < 3 + ln:
+            break
+        frames.append((buf[0], buf[3 : 3 + ln]))
+        buf = buf[3 + ln :]
+    return frames, buf
+
+
+class BeatDetector:
+    """Legacy beat detector (rms dB -> beats tag), behavior-compatible."""
+
+    def __init__(self, name: str):
+        self.last_beat = time.time()
+        self.peaks: float = 0
+        self.avg: float = 0
+        self.tc = 1 / 20
+        self.sens = 0.75
+        self.sens_fast = 0.83
+        self.tag = tagpoints.Tag(f"/jackmixer/channels/{name}.beats")
+
+    def update(self, db: float):
+        now = time.time()
+        x = now - self.last_beat
+        if x > 0.05:
+            self.peaks = max(db, self.peaks * (1 - (x * self.tc)))
+            self.avg = db * (1 - (x * self.tc)) + self.avg * (x * self.tc)
+            if (
+                db > (self.avg + (self.peaks - self.avg) * self.sens)
+                and x > 0.16
+            ):
+                self.last_beat = now
+                self.tag.value = now
+
+
+class ChannelTags:
+    """TagPoints for one channel (level mirror, writable fader, beats)."""
+
+    def __init__(self, board: RustMixingBoard, name: str):
+        self.board = board
+        self.name = name
+        safe = name
+        self.level = tagpoints.Tag(f"/jackmixer/channels/{safe}.level")
+        self.level.min = -90
+        self.level.max = 3
+        self.level.hi = -3
+        self.level.unit = "dB"
+        self.level.writable = False
+        self.level.expose("view_status")
+        self.level.value = -90
+
+        self.fader = tagpoints.Tag(f"/jackmixer/channels/{safe}.fader")
+        self.fader.max = 20
+        self.fader.min = -60
+        self.fader.lo = -59
+        self.fader.hi = 3
+        self.fader.unit = "dB"
+        self.fader.expose("view_status")
+        self.fader.subscribe(self._on_fader)
+
+        self.beats = BeatDetector(safe)
+        self._subscribed = True
+
+    def _on_fader(self, level, t, a):
+        try:
+            self.board.set_fader_db(self.name, float(level))
+        except Exception:
+            log.exception("fader tag handler failed")
+
+    def close(self):
+        try:
+            self.fader.unsubscribe(self._on_fader)
+        except Exception:
+            pass
+
+
+class RustMixingBoard:
+    """Supervisor + legacy-compatible board facade over one engine."""
+
+    def __init__(self, module: str, resource: str, data=None, **kwargs):
+        self.module = module
+        self.resource = resource
+        self.key = f"{module}:{resource}"
+        self.resourcedata: modules_state.ResourceDictType = data or {
+            "presets": {}
+        }
+        modules_state.mutable_copy_resource(self.resourcedata)
+        if "presets" not in self.resourcedata:
+            self.resourcedata["presets"] = {}
+
+        self.api = widgets.APIWidget()
+        self.api.require("system_admin")
+
+        # Legacy-visible channel dicts (new-format preset channels plus
+        # Python-only side keys: soundFuse, label_image).
+        self.channels: dict[str, dict[str, Any]] = {}
+        self.channel_tags: dict[str, ChannelTags] = {}
+        self.channel_status: dict[str, str] = {}
+        self.loaded_preset = "default"
+        self.running = True
+        self.lock = threading.RLock()
+
+        digest = hashlib.sha256(self.key.encode()).hexdigest()[:12]
+        from kaithem.src import directories
+
+        sock_dir = os.path.join(directories.vardir, "mixer-engines")
+        os.makedirs(sock_dir, exist_ok=True)
+        self.rest_path = os.path.join(sock_dir, f"{digest}-rest.sock")
+        self.tlm_path = os.path.join(sock_dir, f"{digest}-tlm.sock")
+        self.client = UdsRestClient(self.rest_path)
+
+        self.proc: subprocess.Popen | None = None
+        self.tlm_server: socket.socket | None = None
+        self.tlm_thread: threading.Thread | None = None
+        self.restart_count = 0
+        self._monitor_latest: dict[int, bytes] = {}
+        self._monitor_lock = threading.Lock()
+
+        self.api.attach(self.f)
+
+        workers.do(self._start_async)
+
+    # -- lifecycle -----------------------------------------------------
+
+    def _engine_cmd(self) -> list[str]:
+        board_jack_name = (
+            "".join(
+                c if (c.isalnum() or c in "_-") else "_" for c in self.resource
+            )
+            or "mixer"
+        )
+        inner = [
+            sys.executable,
+            "-c",
+            "import audio_graph,sys; audio_graph.serve(sys.argv[1],sys.argv[2],sys.argv[3])",
+            board_jack_name,
+            self.rest_path,
+            self.tlm_path,
+        ]
+        if (
+            os.environ.get("KAITHEM_AUDIO_API", "pipewire").lower()
+            == "pipewire"
+        ):
+            return ["pw-jack", *inner]
+        return inner
+
+    def _start_async(self):
+        with self.lock:
+            if not self.running:
+                return
+            try:
+                self._start_locked()
+            except Exception:
+                log.exception("mixer engine start failed")
+                self._push_status_all("engine failed to start")
+                self._schedule_restart()
+
+    def _start_locked(self):
+        # Telemetry listener (engine connects to us).
+        try:
+            os.unlink(self.tlm_path)
+        except FileNotFoundError:
+            pass
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(self.tlm_path)
+        srv.listen(1)
+        srv.settimeout(0.5)
+        self.tlm_server = srv
+
+        try:
+            os.unlink(self.rest_path)
+        except FileNotFoundError:
+            pass
+        self.proc = subprocess.Popen(
+            self._engine_cmd(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        # Wait for health (catalog load can take seconds).
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError(
+                    f"engine exited early rc={self.proc.returncode}"
+                )
+            try:
+                code, _ = self.client.get("/health")
+                if code == 200:
+                    break
+            except OSError:
+                time.sleep(0.25)
+        else:
+            raise RuntimeError("engine health timeout")
+
+        code, _ = self.client.post("/realtime-uds", {"path": self.tlm_path})
+        if code != 200:
+            log.warning("telemetry connect failed", code=code)
+
+        self.tlm_thread = threading.Thread(
+            target=self._tlm_loop,
+            name=f"mixer-tlm-{self.resource}",
+            daemon=True,
+        )
+        self.tlm_thread.start()
+
+        # Load current channels (translated if legacy resourcedata).
+        preset = self._initial_preset()
+        self._apply_preset(preset)
+        self.restart_count = 0
+        for name in self.channels:
+            self._push_status(name, "running")
+        self.send_state()
+        log.info("mixer engine started", board=self.key)
+
+    def _schedule_restart(self):
+        if not self.running:
+            return
+        self.restart_count += 1
+        delay = min(30, 2 ** min(self.restart_count, 5))
+        log.warning("mixer engine restarting", board=self.key, delay=delay)
+
+        def later():
+            time.sleep(delay)
+            with self.lock:
+                if self.running:
+                    try:
+                        self._start_locked()
+                    except Exception:
+                        log.exception("mixer engine restart failed")
+                        self._schedule_restart()
+
+        threading.Thread(target=later, daemon=True).start()
+
+    def _initial_preset(self) -> dict:
+        """Preset from resourcedata: new-format stored presets pass
+        through; legacy channel dicts are translated."""
+        presets = self.resourcedata.get("presets", {})
+        raw = presets.get("default") if isinstance(presets, dict) else None
+        if raw and self._looks_legacy(raw):
+            new, report = legacy_translate.translate_preset(raw)
+            if report:
+                log.warning(
+                    "legacy preset translation dropped effects", report=report
+                )
+            self._absorb_side_data(raw)
+            return new
+        if raw and isinstance(raw, dict) and "channels" in raw:
+            return raw
+        return {"channels": {}}
+
+    @staticmethod
+    def _looks_legacy(raw: dict) -> bool:
+        chans = raw.get("channels", raw)
+        if not isinstance(chans, dict):
+            return False
+        for ch in chans.values():
+            if isinstance(ch, dict) and ("type" in ch or "fader" in ch):
+                return True
+            if isinstance(ch, dict) and "fader_db" not in ch:
+                return True
+        return False
+
+    # -- preset / channel state ----------------------------------------
+
+    def _absorb_side_data(self, legacy_channels: dict):
+        for name, ch in (legacy_channels or {}).items():
+            self._side.setdefault(name, {})
+            if isinstance(ch, dict):
+                if "soundFuse" in ch:
+                    self._side[name]["soundFuse"] = ch["soundFuse"]
+                if "label_image" in ch:
+                    self._side[name]["label_image"] = ch["label_image"]
+
+    @property
+    def _side(self) -> dict[str, dict[str, Any]]:
+        if not hasattr(self, "_side_data"):
+            self._side_data: dict[str, dict[str, Any]] = {}
+        return self._side_data
+
+    def _apply_preset(self, preset: dict):
+        code, body = self.client.post("/preset", preset)
+        if code != 200:
+            raise RuntimeError(f"engine rejected preset: {code} {body}")
+        self._sync_channel_dicts(preset)
+
+    def _sync_channel_dicts(self, preset: dict):
+        new_channels = preset.get("channels", {})
+        for name in list(self.channels):
+            if name not in new_channels:
+                self._drop_tags(name)
+                del self.channels[name]
+        for name, ch in new_channels.items():
+            merged = dict(ch)
+            side = self._side.get(name, {})
+            merged.setdefault("soundFuse", float(side.get("soundFuse", 3)))
+            if "label_image" in side:
+                merged["label_image"] = side["label_image"]
+            self.channels[name] = merged
+            if name not in self.channel_tags:
+                self.channel_tags[name] = ChannelTags(self, name)
+            # Fader tag initial value from preset (without firing handler loops:
+            # handler only writes to engine, which is idempotent).
+            try:
+                self.channel_tags[name].fader.value = float(
+                    ch.get("fader_db", -60)
+                )
+            except Exception:
+                pass
+
+    def _drop_tags(self, name: str):
+        tags = self.channel_tags.pop(name, None)
+        if tags:
+            tags.close()
+
+    def _channel_ids(self) -> dict[int, str]:
+        # Engine assigns ids by sorted channel-name order (BTreeMap).
+        return {i: name for i, name in enumerate(sorted(self.channels))}
+
+    def set_fader_db(self, channel: str, db: float):
+        if not self.running or channel not in self.channels:
+            return
+        with self.lock:
+            code, _ = self.client.post(
+                "/params", {f"channel/{channel}/output": db}
+            )
+            if code == 200 and channel in self.channels:
+                self.channels[channel]["fader_db"] = db
+
+    # -- telemetry -------------------------------------------------------
+
+    def _tlm_loop(self):
+        srv = self.tlm_server
+        if srv is None:
+            return
+        conn = None
+        while self.running:
+            try:
+                conn, _ = srv.accept()
+                break
+            except TimeoutError:
+                if self.proc and self.proc.poll() is not None:
+                    return
+                continue
+            except OSError:
+                return
+        if conn is None:
+            return
+        conn.settimeout(0.5)
+        buf = b""
+        while self.running:
+            try:
+                data = conn.recv(65536)
+            except TimeoutError:
+                if self.proc and self.proc.poll() is not None:
+                    break
+                continue
+            except OSError:
+                break
+            if not data:
+                break
+            buf += data
+            frames, buf = parse_tlv_stream(buf)
+            for ftype, payload in frames:
+                self._handle_tlv(ftype, payload)
+        # Engine died or socket closed: respawn if we still want to run.
+        if self.running and self.proc and self.proc.poll() is not None:
+            log.warning(
+                "mixer engine died", board=self.key, rc=self.proc.returncode
+            )
+            self._push_status_all("engine died, restarting")
+            with self.lock:
+                self._schedule_restart()
+
+    def _handle_tlv(self, ftype: int, payload: bytes):
+        if ftype == TLV_LEVEL and len(payload) >= 12:
+            cid = int.from_bytes(payload[0:4], "little")
+            peak_db, rms_db = struct.unpack_from("<ff", payload, 4)
+            name = self._channel_ids().get(cid)
+            if name is None:
+                return
+            tags = self.channel_tags.get(name)
+            if tags is not None:
+                tags.level.value = max(round(peak_db, 2), -99)
+                tags.beats.update(rms_db)
+            self.api.send(["lv", name, max(round(peak_db, 2), -99)])
+        elif ftype == TLV_METER and len(payload) >= 10:
+            eff_hash = int.from_bytes(payload[0:4], "little")
+            slot = int.from_bytes(payload[4:6], "little")
+            (value,) = struct.unpack_from("<f", payload, 6)
+            self.api.send(["meter", eff_hash, slot, value])
+        elif ftype >= 128:
+            with self._monitor_lock:
+                self._monitor_latest[ftype] = payload
+            self.api.send(
+                ["monitor", ftype, base64.b64encode(payload).decode()]
+            )
+
+    # -- state pushes (legacy APIWidget shapes) --------------------------
+
+    def _push_status(self, cn: str, s: str | None = None):
+        if s:
+            self.channel_status[cn] = s
+        else:
+            s = self.channel_status.get(cn, "not running")
+        self.api.send(["status", cn, s])
+
+    def _push_status_all(self, s: str):
+        for name in list(self.channels):
+            self._push_status(name, s)
+
+    def send_channels(self):
+        view = {
+            name: self._legacy_channel_view(name, ch)
+            for name, ch in self.channels.items()
+        }
+        self.api.send(["channels", view])
+
+    def _legacy_channel_view(self, name: str, ch: dict) -> dict:
+        """New-format channel -> legacy-shaped dict for the old UI."""
+        effects = []
+        for fx in ch.get("effects", []):
+            effects.append(self._legacy_effect_view(fx))
+        out = {
+            "type": "audio",
+            "channels": ch.get("channels", 2),
+            "effects": effects,
+            "input": (ch.get("input") or "").removeprefix("jack/"),
+            "output": ",".join(
+                o.removeprefix("jack/") for o in ch.get("outputs", [])
+            ),
+            "fader": ch.get("fader_db", -60),
+            "soundFuse": ch.get("soundFuse", 3),
+            "level": -99,
+        }
+        if "label_image" in ch:
+            out["label_image"] = ch["label_image"]
+        return out
+
+    def _legacy_effect_view(self, fx: dict) -> dict:
+        uri = fx.get("uri", "")
+        params = fx.get("params", {})
+        if uri == "builtin:fader":
+            return {"id": fx["id"], "type": "fader", "params": {}}
+        if uri == "builtin:send":
+            return {
+                "id": fx["id"],
+                "type": "send",
+                "params": {
+                    "*db_volume": {"value": params.get("level_db", -60)},
+                    "*destination": {"value": fx.get("destination", "")},
+                },
+            }
+        if uri == "builtin:volume":
+            lin = 10 ** (params.get("level_db", 0.0) / 20)
+            return {
+                "id": fx["id"],
+                "type": "volume",
+                "params": {"volume": {"value": lin}},
+            }
+        return {
+            "id": fx["id"],
+            "type": uri,
+            "params": {k: {"value": v} for k, v in params.items()},
+        }
+
+    def send_presets(self):
+        self.api.send(
+            ["presets", list(self.resourcedata.get("presets", {}).keys())]
+        )
+
+    def send_state(self):
+        if not self.running:
+            return
+        try:
+            code, ports = self.client.get("/ports")
+        except OSError:
+            ports = {"inputs": [], "outputs": []}
+        if code != 200 or not isinstance(ports, dict):
+            ports = {"inputs": [], "outputs": []}
+        inports = [p for p in ports.get("inputs", []) if self._is_audio_port(p)]
+        outports = [
+            p for p in ports.get("outputs", []) if self._is_audio_port(p)
+        ]
+        self.api.send(["inports", {p: {} for p in inports}])
+        self.api.send(["outports", {p: {} for p in outports}])
+        self.api.send(["midiinports", {}])
+        self.api.send(["midioutports", {}])
+        self.api.send(["effectTypes", self._legacy_effect_types()])
+        self.send_channels()
+        for name in self.channels:
+            self._push_status(name)
+        self.api.send(["loadedPreset", self.loaded_preset])
+        self.send_presets()
+        self.api.send(["recordingStatus", "off"])
+        self.api.send(["ui_ready"])
+
+    @staticmethod
+    def _is_audio_port(name: str) -> bool:
+        low = name.lower()
+        return "midi" not in low and "alsa" not in low
+
+    def _legacy_effect_types(self) -> dict:
+        """Manifest-derived templates in the legacy shape for the old UI."""
+        templates: dict[str, Any] = {
+            "fader": {
+                "type": "fader",
+                "displayType": "Fader",
+                "help": "The main fader for the channel",
+                "params": {},
+            },
+            "send": {
+                "type": "send",
+                "displayType": "Send",
+                "help": "mono/stereo send",
+                "params": {
+                    "*db_volume": {
+                        "type": "float",
+                        "displayName": "Level",
+                        "sort": 0,
+                        "min": -60,
+                        "max": 10,
+                        "value": -60,
+                        "step": 0.25,
+                    },
+                    "*destination": {
+                        "type": "JackInput",
+                        "displayName": "Dest",
+                        "value": "",
+                        "sort": 1,
+                    },
+                },
+            },
+            "volume": {
+                "type": "volume",
+                "displayType": "Volume",
+                "help": "",
+                "params": {
+                    "volume": {
+                        "type": "float",
+                        "displayName": "Volume",
+                        "sort": 0,
+                        "min": 0,
+                        "max": 2,
+                        "value": 1,
+                        "step": 0.05,
+                    }
+                },
+            },
+        }
+        try:
+            code, body = self.client.get("/effects")
+        except OSError:
+            return templates
+        if code != 200 or not isinstance(body, dict):
+            return templates
+        for eff in body.get("effects", []):
+            uri = eff.get("uri", "")
+            if uri in ("builtin:fader", "builtin:send", "builtin:volume"):
+                continue
+            params = {}
+            for i, c in enumerate(eff.get("controls", [])):
+                sym = c.get("symbol", "")
+                if sym == "mix":
+                    continue
+                entry: dict[str, Any] = {
+                    "type": "float",
+                    "displayName": c.get("label", sym),
+                    "value": c.get("default", 0.0),
+                    "sort": i,
+                }
+                if "min" in c:
+                    entry["min"] = c["min"]
+                if "max" in c:
+                    entry["max"] = c["max"]
+                if c.get("widget") == "select" and c.get("options"):
+                    entry["type"] = "enum"
+                    entry["options"] = [
+                        [o.get("label", ""), o.get("value", 0)]
+                        for o in c["options"]
+                    ]
+                params[sym] = entry
+            templates[uri] = {
+                "type": uri,
+                "displayType": eff.get("name", uri),
+                "help": "",
+                "params": params,
+            }
+        return templates
+
+    # -- legacy APIWidget commands ---------------------------------------
+
+    def f(self, user, data):
+        def f2():
+            try:
+                self._dispatch(data)
+            except Exception:
+                log.exception("mixer command failed", data=data)
+
+        workers.do(f2)
+
+    def _dispatch(self, data):
+        cmd = data[0] if data else None
+        with self.lock:
+            if cmd == "refresh":
+                self.send_state()
+
+            elif cmd == "addChannel":
+                name, channels_n = data[1], int(data[2])
+                if not name or name in self.channels:
+                    return
+                from kaithem.src import util as _util
+
+                _util.disallowSpecialChars(name)
+                self._structural_change(
+                    lambda p: self._add_channel(p, name, channels_n)
+                )
+
+            elif cmd == "rmChannel":
+                name = data[1]
+
+                def mutate(p):
+                    p.get("channels", {}).pop(name, None)
+
+                self._structural_change(mutate)
+
+            elif cmd == "setEffects":
+                # Old UI sets whole effects array (legacy shape).
+                name = data[1]
+                legacy_fxs = data[2]
+                ch = self.channels.get(name)
+                if ch is None:
+                    return
+                preset = self._current_preset()
+                new_fxs = []
+                for fx in legacy_fxs:
+                    t = legacy_translate.translate_effect(
+                        fx, float(ch.get("fader_db", -60))
+                    )
+                    if t is not None:
+                        new_fxs.append(t)
+                preset["channels"][name]["effects"] = new_fxs
+                self._apply_preset(preset)
+                self.send_channels()
+
+            elif cmd == "setFader":
+                self.set_fader_db(data[1], float(data[2]))
+
+            elif cmd == "setParam":
+                _, chan, fx_id, pname, value = data
+                code, body = self.client.post(
+                    "/params",
+                    {f"channel/{chan}/effect/{fx_id}/{pname}": float(value)},
+                )
+                if code == 200:
+                    ch = self.channels.get(chan)
+                    if ch:
+                        for fx in ch.get("effects", []):
+                            if fx.get("id") == fx_id:
+                                fx.setdefault("params", {})[pname] = float(
+                                    value
+                                )
+                    self.api.send(["param", chan, fx_id, pname, value])
+
+            elif cmd == "addEffect":
+                # Legacy: addEffect(channel, type)
+                chan, ftype = data[1], data[2]
+                uri = self._typed_uri(ftype)
+                code, body = self.client.post(
+                    f"/channels/{chan}/effects", {"uri": uri}
+                )
+                if code == 200:
+                    self._refresh_from_engine()
+                    self.send_channels()
+                else:
+                    log.warning(
+                        "addEffect failed", chan=chan, uri=uri, body=body
+                    )
+
+            elif cmd == "setInput":
+                chan, val = data[1], data[2]
+                self._preset_mutation(
+                    lambda p: p["channels"][chan].update(
+                        {"input": f"jack/{val}" if val else None}
+                    )
+                )
+
+            elif cmd == "setOutput":
+                chan, val = data[1], data[2]
+                outs = [
+                    f"jack/{p.strip()}"
+                    for p in str(val).split(",")
+                    if p.strip()
+                ]
+                self._preset_mutation(
+                    lambda p: p["channels"][chan].update({"outputs": outs})
+                )
+
+            elif cmd == "setMute":
+                chan, muted = data[1], bool(data[2])
+                if muted:
+                    cur = float(
+                        self.channels.get(chan, {}).get("fader_db", -60)
+                    )
+                    if cur > -60:
+                        self._side.setdefault(chan, {})["unmuted_fader_db"] = (
+                            cur
+                        )
+                    self.set_fader_db(chan, -999.0)
+                else:
+                    restore = float(
+                        self._side.get(chan, {}).get(
+                            "unmuted_fader_db",
+                            self.channels.get(chan, {}).get("fader_db", -60),
+                        )
+                    )
+                    self.set_fader_db(chan, restore)
+
+            elif cmd == "setFuse":
+                chan, val = data[1], float(data[2])
+                self._side.setdefault(chan, {})["soundFuse"] = val
+                if chan in self.channels:
+                    self.channels[chan]["soundFuse"] = val
+
+            elif cmd == "refreshChannel":
+                self._refresh_from_engine()
+
+            elif cmd == "savePreset":
+                self.save_preset(data[1])
+
+            elif cmd == "loadPreset":
+                self.load_preset(data[1])
+
+            elif cmd == "deletePreset":
+                self.delete_preset(data[1])
+
+            elif cmd == "record":
+                self._legacy_record_start(data[1], int(data[2]))
+
+            elif cmd == "stopRecord":
+                self._legacy_record_stop()
+
+            elif cmd == "set_label_image":
+                chan, fn = data[1], data[2]
+                self._side.setdefault(chan, {})["label_image"] = fn
+                if chan in self.channels:
+                    self.channels[chan]["label_image"] = fn
+                self.send_channels()
+
+            elif cmd == "test":
+                pass  # legacy test-tone; Phase 7 UI replaces
+
+            else:
+                raise ValueError(f"Unknown command: {cmd}")
+
+    def _typed_uri(self, ftype: str) -> str:
+        mapping = {
+            "fader": "builtin:fader",
+            "send": "builtin:send",
+            "volume": "builtin:volume",
+        }
+        return mapping.get(ftype, ftype)
+
+    def _add_channel(self, preset: dict, name: str, channels_n: int):
+        preset.setdefault("channels", {})[name] = {
+            "channels": channels_n,
+            "input": None,
+            "outputs": [],
+            "effects": [
+                {
+                    "id": "fader",
+                    "uri": "builtin:fader",
+                    "inputs": [],
+                    "params": {"level_db": -60.0, "mix": 1.0},
+                }
+            ],
+            "fader_db": -60.0,
+        }
+
+    def _preset_mutation(self, mutate):
+        preset = self._current_preset()
+        mutate(preset)
+        self._apply_preset(preset)
+        self.send_channels()
+
+    def _structural_change(self, mutate):
+        """Channel add/remove changes app IO counts: restart engine."""
+        preset = self._current_preset()
+        mutate(preset)
+        self._restart_with_preset(preset)
+
+    def _restart_with_preset(self, preset: dict):
+        self._stop_process()
+        self._apply_preset_after_start(preset)
+
+    def _apply_preset_after_start(self, preset: dict):
+        with self.lock:
+            try:
+                self._start_locked()
+                # _start_locked applied initial preset; re-apply ours.
+                self._apply_preset(preset)
+                self.send_state()
+            except Exception:
+                log.exception("engine restart failed")
+                self._schedule_restart()
+
+    def _current_preset(self) -> dict:
+        try:
+            code, body = self.client.get("/preset")
+            if code == 200 and isinstance(body, dict):
+                return body
+        except OSError:
+            pass
+        return {
+            "channels": {
+                n: self._strip_side(c) for n, c in self.channels.items()
+            }
+        }
+
+    @staticmethod
+    def _strip_side(ch: dict) -> dict:
+        return {
+            k: v
+            for k, v in ch.items()
+            if k not in ("soundFuse", "label_image", "level")
+        }
+
+    def _refresh_from_engine(self):
+        preset = self._current_preset()
+        self._sync_channel_dicts(preset)
+        self.send_channels()
+        for name in self.channels:
+            self._push_status(name)
+
+    # -- recorder BC ------------------------------------------------------
+
+    def _find_recorder(self) -> tuple[str, str] | None:
+        for name, ch in self.channels.items():
+            for fx in ch.get("effects", []):
+                if fx.get("uri") == "builtin:recorder":
+                    return name, fx["id"]
+        return None
+
+    def _legacy_record_start(self, pattern: str, channels_n: int):
+        found = self._find_recorder()
+        if found is None:
+            if not self.channels:
+                self.api.send(["recordingStatus", "no channels"])
+                return
+            chan = sorted(self.channels)[0]
+            code, _ = self.client.post(
+                f"/channels/{chan}/effects", {"uri": "builtin:recorder"}
+            )
+            if code != 200:
+                self.api.send(["recordingStatus", "recorder add failed"])
+                return
+            self._refresh_from_engine()
+            found = self._find_recorder()
+            if found is None:
+                return
+        chan, fx_id = found
+        from kaithem.src import directories
+
+        rec_dir = os.path.join(directories.vardir, "recordings", "mixer")
+        os.makedirs(rec_dir, exist_ok=True)
+        ts = time.strftime("%Y%m%d-%H%M%S")
+        path = os.path.join(rec_dir, f"{pattern}{ts}.wav")
+        code, body = self.client.post(
+            f"/channels/{chan}/effects/{fx_id}/action",
+            {"action": "record-start", "path": path},
+        )
+        if code == 200:
+            self.api.send(["recordingStatus", "recording"])
+        else:
+            self.api.send(["recordingStatus", str(body)])
+
+    def _legacy_record_stop(self):
+        found = self._find_recorder()
+        if found:
+            chan, fx_id = found
+            self.client.post(
+                f"/channels/{chan}/effects/{fx_id}/action",
+                {"action": "record-stop"},
+            )
+        self.api.send(["recordingStatus", "off"])
+
+    # -- presets -----------------------------------------------------------
+
+    def save_preset(self, name: str):
+        if not name:
+            raise ValueError("Empty preset name")
+        from kaithem.src import util as _util
+
+        _util.disallowSpecialChars(name)
+        with modules_state.modulesLock:
+            with self.lock:
+                self.resourcedata["presets"][name] = self._current_preset()
+                modules_state.raw_insert_resource(
+                    self.module, self.resource, self.resourcedata
+                )
+                self.loaded_preset = name
+                self.api.send(["loadedPreset", name])
+                self.send_presets()
+
+    def delete_preset(self, name: str):
+        if name not in self.resourcedata.get("presets", {}):
+            raise ValueError("No such preset")
+        with modules_state.modulesLock:
+            with self.lock:
+                del self.resourcedata["presets"][name]
+                modules_state.raw_insert_resource(
+                    self.module, self.resource, self.resourcedata
+                )
+                self.send_presets()
+
+    def load_preset(self, name: str):
+        with self.lock:
+            raw = self.resourcedata.get("presets", {}).get(name)
+            if raw is None:
+                log.error(f"No such preset {name}")
+                return
+            if self._looks_legacy(raw):
+                preset, report = legacy_translate.translate_preset(raw)
+                self._absorb_side_data(raw)
+                if report:
+                    log.warning(
+                        "preset translation dropped effects",
+                        preset=name,
+                        report=report,
+                    )
+            else:
+                preset = raw
+            # Channel-count changes need an engine restart to re-register
+            # JACK ports; effect-only changes apply in-process.
+            if self._channel_shape(preset) != self._channel_shape(
+                self._current_preset()
+            ):
+                self._restart_with_preset(preset)
+            else:
+                self._apply_preset(preset)
+            self.loaded_preset = name
+            self.api.send(["loadedPreset", name])
+            self.send_state()
+
+    @staticmethod
+    def _channel_shape(preset: dict) -> dict[str, int]:
+        return {
+            n: int(c.get("channels", 2))
+            for n, c in (preset.get("channels") or {}).items()
+        }
+
+    # -- shutdown -----------------------------------------------------------
+
+    def _stop_process(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=5)
+            except Exception:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+        self.proc = None
+        if self.tlm_server is not None:
+            try:
+                self.tlm_server.close()
+            except Exception:
+                pass
+            self.tlm_server = None
+
+    def stop(self):
+        with self.lock:
+            self.running = False
+            for tags in list(self.channel_tags.values()):
+                tags.close()
+            self.channel_tags.clear()
+            self._stop_process()

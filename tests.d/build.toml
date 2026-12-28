@@ -41,6 +41,31 @@ description = "Build the builtin kegs (ckbridge actions/build/build-builtin-kegs
 cmd = "bash scripts/build-builtin-kegs.sh"
 
 [[actions]]
+name = "Build audio-graph DSP (Faust)"
+category = "Build"
+description = "Generate Rust DSP for builtin mixer effects from crates/audio-graph/dsp/*.dsp with faust -lang rust (ckbridge actions/build/build-audio-graph-dsp)"
+cmd = """
+set -e
+command -v faust >/dev/null || { echo "faust not found: apt install faust"; exit 1; }
+mkdir -p crates/audio-graph/src/faustgen
+for f in crates/audio-graph/dsp/*.dsp; do
+  [ -e "$f" ] || continue
+  out="crates/audio-graph/src/faustgen/$(basename "${f%.dsp}").rs"
+  faust -lang rust "$f" -o "$out"
+done
+"""
+
+[[actions]]
+name = "Build audio-graph engine"
+category = "Build"
+description = "Build/install the Rust mixer engine into the dev venv with maturin (ckbridge actions/build/build-audio-graph-engine)"
+cmd = """
+set -e
+cd crates/audio-graph
+maturin develop --manifest-path Cargo.toml
+"""
+
+[[actions]]
 name = "Build Vite"
 category = "Build"
 description = "Frontend bundle, npm run build (ckbridge actions/build/build-vite)"

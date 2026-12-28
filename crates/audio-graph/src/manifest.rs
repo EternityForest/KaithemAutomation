@@ -1,0 +1,261 @@
+//! Effect manifests: the frontend's single source of truth for how
+//! to render controls. Native builtins, Faust builtins (Phase 4),
+//! and external LV2 plugins all share this shape.
+//!
+//! Shape:
+//! {
+//!   "uri": "...", "name": "...",
+//!   "controls": [
+//!     {"index": n, "symbol": "...", "label": "...", "widget": "slider"|"select"|"toggle"|"button",
+//!      "min": f, "max": f, "default": f, "unit": "...", "curve": "logarithmic"?,
+//!      "options": [{"label": "...", "value": f}]?}
+//!   ],
+//!   "meters": [{"index": n, "symbol": "...", "label": "...", "min": f, "max": f, "unit": "..."}]
+//! }
+
+use crate::lv2host::{catalog, PluginInfo};
+use crate::state::{URI_FADER, URI_PAN, URI_SEND, URI_VOLUME};
+use serde_json::{json, Value};
+
+fn mix_control() -> Value {
+    json!({
+        "index": 900,
+        "symbol": "mix",
+        "label": "Mix",
+        "widget": "slider",
+        "min": 0.0,
+        "max": 1.0,
+        "default": 1.0
+    })
+}
+
+pub fn lv2_manifest(info: &PluginInfo) -> Value {
+    let mut controls: Vec<Value> = Vec::new();
+    for port in &info.ports {
+        if port.is_latency {
+            continue;
+        }
+        if port.is_control && port.is_input {
+            let mut c = json!({
+                "index": port.index,
+                "symbol": port.symbol,
+                "label": if port.name.is_empty() { port.symbol.clone() } else { port.name.clone() },
+                "min": port.min,
+                "max": port.max,
+                "default": port.default,
+            });
+            if port.enumeration || !port.scale_points.is_empty() {
+                c["widget"] = json!("select");
+                let mut opts: Vec<Value> = port.scale_points.iter()
+                    .map(|sp| json!({"label": sp.label, "value": sp.value}))
+                    .collect();
+                if opts.is_empty() {
+                    // Enumeration without scale points: integer range.
+                    opts.push(json!({"label": format!("{}", port.default as i32), "value": port.default}));
+                }
+                c["options"] = json!(opts);
+            } else if port.integer && (port.max - port.min) <= 1.0 {
+                c["widget"] = json!("toggle");
+            } else {
+                c["widget"] = json!("slider");
+                if port.logarithmic {
+                    c["curve"] = json!("logarithmic");
+                }
+                if port.integer {
+                    c["integer"] = json!(true);
+                }
+            }
+            if port.symbol == "mix" {
+                // Framework `mix` (index 900) owns this address; the
+                // plugin's own mix stays at its default.
+                c["frameworkShadowed"] = json!(true);
+            }
+            controls.push(c);
+        }
+    }
+    controls.push(mix_control());
+    let meters: Vec<Value> = info.control_out_ports.iter().enumerate().filter_map(|(slot, pi)| {
+        let p = info.ports.iter().find(|p| p.index == *pi)?;
+        if p.is_latency {
+            return None;
+        }
+        Some(json!({
+            "index": slot,
+            "symbol": p.symbol,
+            "label": if p.name.is_empty() { p.symbol.clone() } else { p.name.clone() },
+            "min": p.min,
+            "max": p.max,
+            "unit": "dB"
+        }))
+    }).collect();
+    json!({
+        "uri": info.uri,
+        "name": info.name,
+        "source": "lv2",
+        "audioIn": info.audio_in_ports.len(),
+        "audioOut": info.audio_out_ports.len(),
+        "latencyPort": info.latency_port,
+        "supported": info.supported,
+        "unsupportedReason": info.unsupported_reason,
+        "controls": controls,
+        "meters": meters,
+    })
+}
+
+pub fn faust_manifest(spec: &crate::faustfx::FaustSpec) -> Value {
+    use crate::faust_shim::WidgetKind;
+    let mut controls: Vec<Value> = Vec::new();
+    for c in &spec.controls {
+        let mut m = json!({
+            "index": c.index,
+            "symbol": c.label,
+            "label": c.label,
+            "min": c.min,
+            "max": c.max,
+            "default": c.init,
+        });
+        match c.kind {
+            WidgetKind::Button => {
+                m["widget"] = json!("button");
+            }
+            WidgetKind::CheckButton => {
+                m["widget"] = json!("toggle");
+            }
+            _ => {
+                m["widget"] = json!("slider");
+                if crate::faustfx::is_log_symbol(&c.label) {
+                    m["curve"] = json!("logarithmic");
+                }
+                if c.step >= 1.0 && c.min.fract() == 0.0 && c.max.fract() == 0.0 {
+                    m["integer"] = json!(true);
+                }
+            }
+        }
+        if c.label == "mix" {
+            m["frameworkShadowed"] = json!(true);
+        }
+        controls.push(m);
+    }
+    controls.push(mix_control());
+    let meters: Vec<Value> = spec.meters.iter().enumerate().map(|(slot, m)| {
+        json!({
+            "index": slot,
+            "symbol": m.label,
+            "label": m.label,
+            "min": m.min,
+            "max": m.max,
+            "unit": "dB"
+        })
+    }).collect();
+    json!({
+        "uri": spec.uri,
+        "name": spec.name,
+        "source": "faust",
+        "audioIn": spec.dsp_inputs,
+        "audioOut": spec.dsp_outputs,
+        "controls": controls,
+        "meters": meters,
+    })
+}
+
+pub fn manifest_for(uri: &str) -> Option<Value> {
+    let mix_control = mix_control();
+    match uri {
+        URI_VOLUME => Some(json!({
+            "uri": uri, "name": "Volume", "source": "native",
+            "controls": [
+                {"index": 0, "symbol": "level_db", "label": "Level", "widget": "slider",
+                 "min": -60.0, "max": 12.0, "default": 0.0, "unit": "dB"},
+                mix_control
+            ],
+            "meters": []
+        })),
+        URI_FADER => Some(json!({
+            "uri": uri, "name": "Fader", "source": "native",
+            "controls": [
+                {"index": 0, "symbol": "level_db", "label": "Fader", "widget": "slider",
+                 "min": -60.0, "max": 12.0, "default": 0.0, "unit": "dB"},
+                mix_control
+            ],
+            "meters": []
+        })),
+        URI_PAN => Some(json!({
+            "uri": uri, "name": "Pan", "source": "native",
+            "controls": [
+                {"index": 0, "symbol": "balance", "label": "Balance", "widget": "slider",
+                 "min": -1.0, "max": 1.0, "default": 0.0},
+                mix_control
+            ],
+            "meters": []
+        })),
+        URI_SEND => Some(json!({
+            "uri": uri, "name": "Send", "source": "native",
+            "controls": [
+                {"index": 0, "symbol": "level_db", "label": "Send Level", "widget": "slider",
+                 "min": -60.0, "max": 12.0, "default": -60.0, "unit": "dB"},
+                {"index": 1, "symbol": "destination", "label": "Destination", "widget": "jackdest",
+                 "default": ""}
+            ],
+            "meters": []
+        })),
+        crate::state::URI_RECORDER => Some(json!({
+            "uri": uri, "name": "Recorder", "source": "native",
+            "controls": [
+                {"index": 0, "symbol": "record", "label": "Record", "widget": "button",
+                 "default": 0.0},
+                mix_control
+            ],
+            "meters": [
+                {"index": 0, "symbol": "frames", "label": "Frames Written", "min": 0.0, "max": 0.0}
+            ],
+            "actions": ["record-start", "record-stop"]
+        })),
+        crate::bungee::URI_PITCH => Some(json!({
+            "uri": uri, "name": "Pitch Shifter (Bungee)", "source": "native",
+            "controls": [
+                {"index": 0, "symbol": "semitones", "label": "Pitch", "widget": "slider",
+                 "min": -24.0, "max": 24.0, "default": 0.0, "unit": "st"},
+                mix_control
+            ],
+            "meters": []
+        })),
+        _ => {
+            if let Some(spec) = crate::faustfx::spec_for(uri) {
+                return Some(faust_manifest(spec));
+            }
+            let cat = catalog()?;
+            let info = cat.info(uri)?;
+            Some(lv2_manifest(&info))
+        }
+    }
+}
+
+pub fn list_effects_json() -> String {
+    let uris = [
+        URI_VOLUME,
+        URI_FADER,
+        URI_PAN,
+        URI_SEND,
+        crate::state::URI_RECORDER,
+        crate::bungee::URI_PITCH,
+    ];
+    let mut manifests: Vec<Value> = uris.iter().filter_map(|u| manifest_for(u)).collect();
+    for spec in crate::faustfx::all_specs() {
+        manifests.push(faust_manifest(spec));
+    }
+    if let Some(cat) = catalog() {
+        for info in cat.all_infos() {
+            if info.supported {
+                manifests.push(lv2_manifest(&info));
+            }
+        }
+    }
+    serde_json::to_string(&json!({"effects": manifests})).unwrap_or_else(|_| "{}".into())
+}
+
+pub fn manifest_json(uri: &str) -> String {
+    match manifest_for(uri) {
+        Some(m) => serde_json::to_string(&m).unwrap_or_else(|_| "{}".into()),
+        None => "{}".to_string(),
+    }
+}

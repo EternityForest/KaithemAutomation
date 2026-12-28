@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[build-system]
+requires = ["maturin>=1.8,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "audio-graph"
+version = "0.1.0"
+description = "Kaithem mixer engine (Rust): Leyline graph, LV2 hosting, JACK"
+readme = "README.md"
+license = { text = "GPL-3.0-or-later" }
+requires-python = ">=3.12"
+classifiers = ["License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)"]
+
+[tool.maturin]
+module-name = "audio_graph._audio_graph"
+bindings = "pyo3"
+manifest-path = "Cargo.toml"
+features = ["python"]
+python-source = "python"
