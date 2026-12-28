@@ -236,6 +236,12 @@ async def _run_node_action(engine: Engine, args: argparse.Namespace) -> int:
     try:
         while session.ended_at is None:
             await asyncio.sleep(0.05)
+    except KeyboardInterrupt:
+        # Ctrl-C: stop the session tree instead of abandoning the
+        # runner task (and its background grandchildren) to leak.
+        await engine.stop_session(session.session_id)
+        await engine.shutdown()
+        return EXIT_STOPPED
     finally:
         if forward is not None:
             forward.cancel()

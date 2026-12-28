@@ -3039,6 +3039,112 @@ cmd = "echo never-force"
         await engine.shutdown()
 
 
+def _pid_running(pid: int) -> bool:
+    """True if pid exists and is not a zombie awaiting reaping."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return False
+    close = stat.rfind(")")
+    if close < 0:
+        return True
+    tail = stat[close + 2 :].split()
+    return not tail or tail[0] != "Z"
+
+
+async def _wait_log_line(engine: Engine, session_id: str, needle: str) -> None:
+    for _ in range(200):
+        if needle in engine.nodes[session_id].log:
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"{needle!r} never logged for {session_id}")
+
+
+@pytest.mark.asyncio
+async def test_stop_prevents_later_steps_when_step_exits_zero_on_term(
+    tmp_path: Path,
+) -> None:
+    """A step exiting 0 after SIGTERM must not fall through to the
+    next include/cmd: stop settles STOPPED and later steps never run
+    (the 'stop only stops one step' leak)."""
+    import signal
+
+    from cooperskeep_bridge.engine import Status
+
+    config = _write(
+        tmp_path,
+        """
+[[actions]]
+name = "Step One"
+cmd = "trap 'exit 0' TERM; echo step1-ready; while true; do sleep 0.05; done"
+
+[[actions]]
+name = "Main"
+includes = ["Step One"]
+cmd = "touch marker-main; echo main-ran"
+""",
+    )
+    engine = Engine(config)
+    try:
+        session = await engine.launch_action("action:Main")
+        await _wait_log_line(engine, session.session_id, "step1-ready")
+        assert await engine.stop_session(session.session_id) is True
+        await _wait_session_ended(session, timeout=10)
+        assert session.exit_code == -signal.SIGTERM
+        assert engine.nodes[session.session_id].status is Status.STOPPED
+        assert not (tmp_path / "marker-main").exists()
+        assert "main-ran" not in engine.nodes[session.session_id].log
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_stop_kills_background_grandchildren(tmp_path: Path) -> None:
+    """Stop kills grandchildren that ignore TERM and outlive their
+    leader -- same-group ones and setsid escapes alike -- instead
+    of orphaning them in the background."""
+    config = _write(
+        tmp_path,
+        r"""
+[[actions]]
+name = "Leaky"
+cmd = "(trap '' TERM; sleep 30) & echo $! > bg.pid; trap 'exit 0' TERM; echo leaky-ready; while true; do sleep 0.05; done"
+
+[[actions]]
+name = "Setsid Leaky"
+cmd = "setsid bash -c 'trap \"\" TERM; sleep 30' & echo $! > bg.pid; trap 'exit 0' TERM; echo setsid-ready; while true; do sleep 0.05; done"
+""",
+    )
+    engine = Engine(config)
+    bg_pid: int | None = None
+    try:
+        for action, ready in (
+            ("Leaky", "leaky-ready"),
+            ("Setsid Leaky", "setsid-ready"),
+        ):
+            bg_pid = None
+            (tmp_path / "bg.pid").unlink(missing_ok=True)
+            session = await engine.launch_action(f"action:{action}")
+            await _wait_log_line(engine, session.session_id, ready)
+            bg_pid = int((tmp_path / "bg.pid").read_text().strip())
+            assert _pid_running(bg_pid)
+            assert await engine.stop_session(session.session_id) is True
+            await _wait_session_ended(session, timeout=10)
+            assert session.exit_code is not None and session.exit_code < 0
+            for _ in range(100):
+                if not _pid_running(bg_pid):
+                    break
+                await asyncio.sleep(0.05)
+            assert not _pid_running(bg_pid), (
+                f"background grandchild {bg_pid} leaked past stop"
+            )
+            bg_pid = None
+    finally:
+        if bg_pid is not None and _pid_running(bg_pid):
+            os.kill(bg_pid, 9)
+        await engine.shutdown()
+
+
 @pytest.mark.asyncio
 async def test_tui_composite_action_summary(tmp_path: Path) -> None:
     """Inspector handles cmd-less composites and lists their refs."""

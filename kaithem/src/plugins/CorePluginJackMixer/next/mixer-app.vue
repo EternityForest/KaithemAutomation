@@ -32,13 +32,13 @@
           <option v-for="i in sortedConnectables(inports)" :key="i">
             {{ i }}
           </option>
+          <option>{{ recorderPortName }}</option>
         </datalist>
 
         <datalist id="outports">
           <option v-for="i in sortedConnectables(outports)" :key="i">
             {{ i }}
           </option>
-          <option>{{ recorderPortName }}</option>
         </datalist>
 
         <datalist id="presets">
@@ -657,7 +657,9 @@ const loadedPreset = ref("");
 const midiinports = ref<Record<string, string>>({});
 const midioutports = ref<Record<string, string>>({});
 const recorderPortName = ref(
-  properties.boardname.replace(":", "_").replace("/", "_")
+  "recorder_" +
+    properties.boardname.replace(":", "_").replace("/", "_") +
+    "_in"
 );
 const recordName = ref(
   properties.boardname.replace(":", "_").replace("/", "_") + "_"

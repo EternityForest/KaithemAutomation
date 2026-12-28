@@ -215,7 +215,9 @@ def start_dummy_sink_if_needed():
 
 def onPortAdd(t, m):
     # Not everty tiny sound effects needs to mess up the UI
-    if not m.clientName.startswith("kplayer"):
+    # Only audio ports belong in the mixer datalists (matching sendState);
+    # forwarding MIDI ports would pollute the audio in/out lists.
+    if m.is_audio and not m.clientName.startswith("kplayer"):
         global_api.send(["newport", m.name, {}, m.is_input])
 
 

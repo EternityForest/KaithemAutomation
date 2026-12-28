@@ -134,6 +134,11 @@ class ActionSession:
     # master_fd instead and leave both empty.
     task: asyncio.Task[None] | None = None
     procs: set[asyncio.subprocess.Process] = field(default_factory=set)
+    # Every descendant/group pid seen under a step root while it
+    # ran. Snapshotted live (leaders reparent children when they
+    # die, and setsid escapes leave the group), then SIGKILLed on
+    # stop/cancel so no background grandchild leaks past the stop.
+    tree_pids: set[int] = field(default_factory=set)
     cancel_code: int = -signal.SIGTERM  # exit code when cancelled
     master_fd: int | None = None
     started_at: float = 0.0  # monotonic
@@ -319,6 +324,29 @@ def _read_proc_pids() -> dict[int, int]:
         except ValueError:
             continue
     return parents
+
+
+def _group_pids(pgid: int) -> set[int]:
+    """Every pid currently in process group ``pgid`` (via /proc)."""
+    members: set[int] = set()
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text()
+        except OSError:
+            continue
+        close = stat.rfind(")")
+        if close < 0:
+            continue
+        # Tail fields start at state: [0]=state, [1]=ppid, [2]=pgrp.
+        tail = stat[close + 2 :].split()
+        try:
+            if int(tail[2]) == pgid:
+                members.add(int(entry.name))
+        except (IndexError, ValueError):
+            continue
+    return members
 
 
 def _descendants_from(parents: dict[int, int], root_pid: int) -> set[int]:
@@ -907,12 +935,56 @@ class Engine:
 
     @staticmethod
     def _signal_group(pid: int, sig: signal.Signals) -> bool:
-        """Signal a process group by root pid. False if gone."""
+        """Signal the process group rooted at pid. False if gone.
+
+        Spawns run in a new session (``start_new_session``/PTY
+        ``setsid``), so pgid == pid by construction. Signalling
+        group ``pid`` directly still reaches group survivors
+        after the leader died, where ``getpgid(dead_pid)`` raises
+        and would orphan them. Fall back to ``getpgid`` for pids
+        that are not group leaders.
+        """
+        try:
+            os.killpg(pid, sig)
+            return True
+        except PermissionError:
+            return False
+        except ProcessLookupError:
+            pass
         try:
             os.killpg(os.getpgid(pid), sig)
         except (ProcessLookupError, PermissionError, OSError):
             return False
         return True
+
+    def _signal_tree(
+        self,
+        root_pid: int,
+        sig: signal.Signals,
+        known: set[int] | None = None,
+    ) -> tuple[bool, set[int]]:
+        """Signal root's group plus every known descendant pid.
+
+        Group signalling alone misses job-control pgrps and
+        ``setsid`` escapes; descendant signalling alone misses
+        grandchildren reparented when the leader died. Snapshot
+        both (children walk + /proc group scan), signal the
+        group, then each pid. Returns (sent, full pid set) so
+        callers can remember escapes for the final sweep.
+        """
+        tree = set(known) if known else set()
+        tree |= descendant_pids(root_pid)
+        tree |= _group_pids(root_pid)
+        sent = self._signal_group(root_pid, sig)
+        for pid in tree:
+            if pid == root_pid:
+                continue
+            try:
+                os.kill(pid, sig)
+            except (ProcessLookupError, PermissionError, OSError):
+                continue
+            sent = True
+        return sent, tree
 
     def _clear_queued(self, node: NodeState) -> None:
         """Drop a queue marker that no longer applies."""
@@ -1498,19 +1570,23 @@ class Engine:
         proc: asyncio.subprocess.Process,
         immediate: bool = False,
     ) -> None:
-        if proc.returncode is not None:
-            return
+        """TERM/SIGKILL the proc's whole tree+group, leader or not.
+
+        A leader that already exited (or dies on TERM) can leave
+        group/descendant stragglers behind; they are swept with
+        SIGKILL instead of being orphaned untracked.
+        """
         first = signal.SIGKILL if immediate else signal.SIGTERM
-        try:
-            os.killpg(os.getpgid(proc.pid), first)
-        except (ProcessLookupError, PermissionError):
+        self._signal_tree(proc.pid, first)
+        if proc.returncode is None:
+            if await self._wait_for_exit(proc, STOP_GRACE) is not None:
+                self._signal_tree(proc.pid, signal.SIGKILL)
+                return
+            self._signal_tree(proc.pid, signal.SIGKILL)
             return
-        if await self._wait_for_exit(proc, STOP_GRACE) is not None:
-            return
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+        if not immediate:
+            await asyncio.sleep(0.2)
+        self._signal_tree(proc.pid, signal.SIGKILL)
 
     async def stop(self) -> None:
         """Stop the currently running foreground command, if any."""
@@ -1587,7 +1663,8 @@ class Engine:
                 asyncio.ensure_future(
                     self._force_remove_container(container_name)
                 )
-        return self._signal_group(pid, sig)
+        sent, _tree = self._signal_tree(pid, sig)
+        return sent
 
     def _signal_session(
         self,
@@ -1631,7 +1708,9 @@ class Engine:
         self._mark_stopping(node, f"{verb} ({sig.name} sent)")
         sent = False
         for pid in pids:
-            sent = self._signal_group(pid, sig) or sent
+            ok, tree = self._signal_tree(pid, sig, session.tree_pids)
+            session.tree_pids |= tree
+            sent = ok or sent
         self._emit(
             "line",
             node_id,
@@ -2943,11 +3022,25 @@ class Engine:
             code = 1
         finally:
             # Steps clean up their own procs; sweep any stragglers
-            # (e.g. a sibling cancelled mid-gather) by pid group.
-            for proc in list(session.procs):
-                if proc.returncode is None:
-                    self._signal_group(proc.pid, signal.SIGKILL)
+            # (e.g. a sibling cancelled mid-gather, a grandchild
+            # that outlived its leader's group) by tree pid and
+            # by stored group id, which survives the leader.
+            roots = {proc.pid for proc in session.procs}
+            if session.proc is not None:
+                roots.add(session.proc.pid)
+            for root_pid in roots:
+                _sent, found = self._signal_tree(
+                    root_pid, signal.SIGKILL, session.tree_pids
+                )
+                session.tree_pids |= found
+            for pid in list(session.tree_pids):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
             session.procs.clear()
+        if session.session_id in self._stop_requested:
+            code = session.cancel_code
         self._finish_session(session, code)
         session.task = None
 
@@ -2972,6 +3065,12 @@ class Engine:
             else:
                 self._emit("line", session.session_id, line)
 
+        # A stop requested between steps (or during a step that
+        # exits 0 on TERM, e.g. a tool trapping SIGTERM) must not
+        # fall through to the next precondition/include/cmd.
+        if session.session_id in self._stop_requested:
+            return session.cancel_code
+
         preconditions = self._resolved_refs(
             action, "preconditions", dedupe=True
         )
@@ -2994,6 +3093,8 @@ class Engine:
             results = await asyncio.gather(
                 *(run_one(target) for target in preconditions)
             )
+            if session.session_id in self._stop_requested:
+                return session.cancel_code
             failed = [r for r in results if r[1] != 0]
             if failed:
                 for target, code, captured in failed:
@@ -3020,6 +3121,8 @@ class Engine:
         (preconditions) collect lines and stay silent unless the
         caller merges them in after a failure.
         """
+        if session.session_id in self._stop_requested:
+            return session.cancel_code
         command = action.get("cmd")
         if command is None:
             return 0
@@ -3070,7 +3173,26 @@ class Engine:
             # Poll returncode instead of waiting for pipe EOF: a
             # background grandchild holding stdout would otherwise
             # mask this process's death indefinitely.
+            stop_signalled = False
             while proc.returncode is None:
+                # Snapshot the live tree while the leader can still
+                # vouch for its children (after it dies they are
+                # reparented and only the group scan can find the
+                # same-group ones; setsid escapes need this record).
+                walked = _tree_pids(proc.pid)
+                if walked is not None:
+                    session.tree_pids |= walked
+                if (
+                    not stop_signalled
+                    and session.session_id in self._stop_requested
+                ):
+                    # Stop landed after stop_session snapshot the
+                    # (then empty) proc set, e.g. between steps.
+                    stop_signalled = True
+                    _sent, found = self._signal_tree(
+                        proc.pid, signal.SIGTERM, session.tree_pids
+                    )
+                    session.tree_pids |= found
                 await asyncio.sleep(0.05)
             code = proc.returncode
             try:
@@ -3078,19 +3200,35 @@ class Engine:
             except TimeoutError:
                 drain.cancel()
         except asyncio.CancelledError:
-            if proc.returncode is None:
-                self._signal_group(proc.pid, signal.SIGKILL)
+            _sent, found = self._signal_tree(
+                proc.pid, signal.SIGKILL, session.tree_pids
+            )
+            session.tree_pids |= found
             raise
         finally:
             if drain is not None and not drain.done():
                 drain.cancel()
             session.procs.discard(proc)
+            # Sweep stragglers the leader left behind: on stop/
+            # cancel the whole snapshotted tree gets SIGKILL
+            # (grandchildren that ignored TERM or escaped the
+            # group); on normal exit only same-group stragglers
+            # are killed, so a deliberate setsid daemon survives.
+            if session.session_id in self._stop_requested:
+                _sent, found = self._signal_tree(
+                    proc.pid, signal.SIGKILL, session.tree_pids
+                )
+                session.tree_pids |= found
+            else:
+                self._signal_group(proc.pid, signal.SIGKILL)
             if processed is not None:
                 try:
                     await self._release_container(processed.name)
                 except Exception:  # noqa: BLE001 - shutdown sweeps any leak
                     pass
         assert code is not None
+        if session.session_id in self._stop_requested:
+            return session.cancel_code
         return code
 
     async def launch_action(
@@ -3346,15 +3484,17 @@ class Engine:
         if session.master_fd is not None:
             pid = self._pty_procs.get(session_id)
             if pid is not None:
-                try:
-                    os.killpg(os.getpgid(pid), signal.SIGTERM)
-                except (ProcessLookupError, PermissionError, OSError):
-                    pass
+                # Tree, not just group: job-control shells put
+                # each job in its own pgrp under the leader.
+                _sent, found = self._signal_tree(
+                    pid, signal.SIGTERM, session.tree_pids
+                )
+                session.tree_pids |= found
                 await asyncio.sleep(0.3)
-                try:
-                    os.killpg(os.getpgid(pid), signal.SIGKILL)
-                except (ProcessLookupError, PermissionError, OSError):
-                    pass
+                _sent, found = self._signal_tree(
+                    pid, signal.SIGKILL, session.tree_pids
+                )
+                session.tree_pids |= found
             waiter = self._pty_waiters.pop(session_id, None)
             code = -signal.SIGTERM
             if waiter is not None:
@@ -3367,6 +3507,11 @@ class Engine:
             reader = self._session_readers.pop(session_id, None)
             if reader is not None:
                 reader.cancel()
+            for tree_pid in list(session.tree_pids):
+                try:
+                    os.kill(tree_pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
             if session.master_fd is not None:
                 try:
                     os.close(session.master_fd)
@@ -3376,12 +3521,15 @@ class Engine:
             self._finish_session(session, code)
             return True
         if session.task is not None:
-            # Composite/pipe runner: TERM every live step group,
-            # let the runner settle; escalate to KILL + task
-            # cancellation if a step ignores TERM.
+            # Composite/pipe runner: TERM every live step tree,
+            # let the runner settle (it checks the stop flag
+            # between steps); escalate to KILL + task cancellation
+            # if a step ignores TERM.
             for proc in list(session.procs):
-                if proc.returncode is None:
-                    self._signal_group(proc.pid, signal.SIGTERM)
+                _sent, found = self._signal_tree(
+                    proc.pid, signal.SIGTERM, session.tree_pids
+                )
+                session.tree_pids |= found
             task = session.task
             try:
                 await asyncio.wait_for(
@@ -3389,8 +3537,15 @@ class Engine:
                 )
             except (TimeoutError, asyncio.CancelledError):
                 for proc in list(session.procs):
-                    if proc.returncode is None:
-                        self._signal_group(proc.pid, signal.SIGKILL)
+                    _sent, found = self._signal_tree(
+                        proc.pid, signal.SIGKILL, session.tree_pids
+                    )
+                    session.tree_pids |= found
+                for tree_pid in list(session.tree_pids):
+                    try:
+                        os.kill(tree_pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        pass
                 task.cancel()
                 try:
                     await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
