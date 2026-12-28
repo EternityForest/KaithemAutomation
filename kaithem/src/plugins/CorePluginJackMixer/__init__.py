@@ -79,16 +79,19 @@ elif audio_api == "jack":
     SINK_ELEMENT = "jackaudiosink"
 
     SOURCE_ELEMENT_PARAMS = {
-        "blocksize": 64,
+        "blocksize": 1024,
         "connect": 0,
-        "buffer_time": 1500000,
+        "buffer_time": 42666,  # 2x quantum (~42.6 ms)
+        "latency_time": 21333,  # 1x quantum (~21.3 ms)
         "slave_method": 0,
     }
+
     SINK_ELEMENT_PARAMS = {
-        "blocksize": 64,
+        "blocksize": 1024,
         "connect": 0,
-        "buffer_time": 1000,
-        "async": True,
+        "buffer_time": 42666,
+        "latency_time": 21333,
+        "async": False,  # Avoid async state/clock stalls on live JACK sinks
         "slave_method": 0,
     }
 else:
