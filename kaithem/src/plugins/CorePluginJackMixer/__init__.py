@@ -1345,7 +1345,7 @@ class MixingBoard:
                 auto_ack=True,
             )
 
-        for i in range(3):
+        for i in range(8):
             try:
                 self._createChannelAttempt(name, data, wait=(10))
                 self.channelAlerts[name].release()
@@ -1355,7 +1355,7 @@ class MixingBoard:
                 self.channelAlerts[name].trip("Failed to load channel")
                 log.exception("Failed to create channel, retrying")
                 self.pushStatus(name, f"failed {str(e)}")
-                time.sleep(1 + i)
+                time.sleep(2**i)
 
     def _createChannelAttempt(self, name, data=channelTemplate, wait=3):
         if not self.running:

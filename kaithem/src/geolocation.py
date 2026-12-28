@@ -8,7 +8,7 @@ from scullery import persist
 from . import config, directories
 
 
-def nominatim_geolocate(location):
+def nominatim_geolocate(location: str):
     """Search for a place by name using OpenStreetMap's Nominatim service.
 
     Returns the most likely (first) match as a dict using the same keys as
@@ -19,8 +19,8 @@ def nominatim_geolocate(location):
         params={
             "q": location,
             "format": "json",
-            "addressdetails": 1,
-            "limit": 1,
+            "addressdetails": "1",
+            "limit": "1",
         },
         # Nominatim's usage policy requires an identifying User-Agent.
         headers={"User-Agent": "Kaithem (home automation system)"},
