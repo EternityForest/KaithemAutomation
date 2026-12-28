@@ -58,6 +58,21 @@ def validate_keg_structure(root: Path):
                 f"{plugin_name}: metadata.toml name does not match keg.toml"
             )
 
+        if "parameters" in entry:
+            try:
+                from .packages import validate_parameter_definitions
+            except ImportError:
+                # Direct script execution (python wasm_kegs/sdk.py),
+                # where the package directory itself is on sys.path.
+                from packages import (  # ty: ignore[import-not-found]
+                    validate_parameter_definitions,
+                )
+
+            try:
+                validate_parameter_definitions(entry["parameters"])
+            except ValueError as e:
+                raise KegBuildError(f"{plugin_name}: {e}") from e
+
         # Optional schema.toml
         schema_name = metadata.get("schema")
         if schema_name:

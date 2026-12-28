@@ -1,0 +1,16 @@
+[package]
+name = "kaithem-flicker-generator"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+extism-pdk = "1.4.1"
+picojson = "0.2.1"
+wasm-kegs-sdk = { path = "../../../../../../../../../wasm_kegs/rust_sdk" }
+
+[lib]
+crate-type = ["cdylib"]
+
+
+[profile.release]
+lto = true

@@ -145,45 +145,77 @@ pub unsafe fn process(input: Vec<u8>) -> FnResult<Vec<u8>> {
     let start: u64 = keg_payload.read_i64().try_into().unwrap();
     let len: usize = keg_payload.read_i64().try_into().unwrap();
 
-    let _time_us = keg_payload.read_i64();
+    let time_us = keg_payload.read_i64();
 
-    let mut ptr = start;
     let end_ptr: u64 = start + len as u64;
 
-    let time_pos: f64 = _time_us as f64 / 1000000.0;
+    let mut keg_payload_out: KegsPayload = KegsPayload::preallocated(len * 8);
+    let mut alphas: Vec<f32> = Vec::with_capacity(len);
 
-    let mut keg_payload_out: KegsPayload = KegsPayload::new();
+    // Output is always N values followed by N alphas, one pair per
+    // input channel (see generator_plugins.Loader.process):
+    // - explicit input: passed through unchanged, alpha 1
+    // - missing input with an expression for its channel type:
+    //   the expression value, alpha 1
+    // - missing input without a usable expression: transparent
+    //   (value 0, alpha 0) so lower layers show through
+    let ctx: Option<Rc<EvalContext>> = CONTEXT.as_ref().map(|c| {
+        let clone = c.clone();
+        if let Some(mutable) = Rc::get_mut(
+            CONTEXT.as_mut().unwrap(),
+        ) {
+            mutable.set_parameter(
+                "time",
+                time_us as f64 / 1000000.0,
+            );
+        }
+        clone
+    });
 
+    let empty_channels: FcHashMap<i64, AstExpr, 64> =
+        FcHashMap::<i64, AstExpr, 64>::new();
+    let by_channel = EXPR_BY_CHANNEL.as_ref().unwrap_or(&empty_channels);
 
-    Rc::get_mut(CONTEXT.as_mut().unwrap())
-        .unwrap()
-        .set_parameter("time", time_pos);
-
-    let mut ctx: Rc<EvalContext> = CONTEXT.as_ref().unwrap().clone();
-
-    let by_channel = EXPR_BY_CHANNEL.as_ref().unwrap();
-
+    let mut ptr = start;
     while ptr < end_ptr {
-        let ptr_fix_id = METADATA[ptr as usize].fixture_id;
+        let value = INPUT_DATA[ptr as usize];
+
+        if value != -1000_001.0 {
+            keg_payload_out.write_f32(value);
+            alphas.push(1.0);
+            ptr += 1;
+            continue;
+        }
+
         let ptr_typecode = METADATA[ptr as usize].typecode;
+        let expr: Option<&AstExpr> = by_channel.get(&ptr_typecode);
 
-        if INPUT_DATA[ptr as usize] == -1000_001.0 {
-            let expr: Option<&AstExpr> = by_channel.get(&ptr_typecode);
-
-            if expr.is_none() {
-                keg_payload_out.write_f32(0.0);
-            } else {
-                let value = eval_ast(expr.unwrap(), Some(ctx.clone()));
-
-                if (value.is_err()) {
-                    keg_payload_out.write_f32(0.0);
-                } else {
-                    keg_payload_out.write_f32(value.unwrap() as f32);
+        let evaluated: Option<f32> = match (expr, &ctx) {
+            (Some(expr), Some(ctx)) => {
+                match eval_ast(expr, Some(ctx.clone())) {
+                    Ok(result) => Some(result as f32),
+                    Err(_) => None,
                 }
+            }
+            _ => None,
+        };
+
+        match evaluated {
+            Some(result) => {
+                keg_payload_out.write_f32(result);
+                alphas.push(1.0);
+            }
+            None => {
+                keg_payload_out.write_f32(0.0);
+                alphas.push(0.0);
             }
         }
 
         ptr += 1;
+    }
+
+    for alpha in alphas {
+        keg_payload_out.write_f32(alpha);
     }
 
     Ok(keg_payload_out.into_bytes())

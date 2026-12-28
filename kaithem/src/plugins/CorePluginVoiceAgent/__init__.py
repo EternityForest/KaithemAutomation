@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""VoiceAgent plugin: Cactus Compute speech-to-text integration.
+"""VoiceAgent plugin: Moonshine v2 streaming speech recognition.
 
-A ``voice_agent`` resource turns a microphone into a stream of utterances
-and routes them through a small state machine:
+A ``voice_agent`` resource turns a JACK audio source into a stream of
+utterances and routes them through a small state machine:
 
 - A wake phrase opens a short command session.  The phrase is stripped
   from the utterance that carries it, and the session stays open for
@@ -13,15 +13,15 @@ and routes them through a small state machine:
 - With no wake phrase the session is always open, so every utterance is
   processed.
 
-Audio is captured with PortAudio (through ``sounddevice``), opened at the
-device's native sample rate and resampled to the 16 kHz mono float samples
-Cactus wants.  By default a Silero VAD model (via sherpa-onnx) detects
-utterance boundaries; each complete utterance is then transcribed in one
-shot by ``cactus.transcribe()``, avoiding the slow incremental-overlap
-approach.  The legacy ``cactus.stream`` backend is also available.  This
-module is the web layer: a REST API for devices and settings, one
-WebSocket per open console, the redirect to the Vite page, and the runtime
-registry keyed by ``(module, resource)``.
+Recognition runs in a supervised subprocess (``moonshine-stt``, a maturin
+wheel in ``crates/`` wrapping moonshine-rs) that exposes a JACK input
+port, optionally auto-connecting to a configured source port with
+reconnect, and speaks JSON lines over stdio.  Model files are fetched
+through the web resource cache and handed to the engine by path; the
+wake phrase and keyword phrases are passed as Moonshine keyterm bias.
+This module is the web layer: a REST API for JACK ports and settings,
+one WebSocket per open console, the redirect to the Vite page, and the
+runtime registry keyed by ``(module, resource)``.
 """
 
 from __future__ import annotations
@@ -30,9 +30,11 @@ import asyncio
 import json
 import os
 import queue
+import subprocess
+import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, override
 from urllib.parse import quote
@@ -50,21 +52,23 @@ logger = structlog.get_logger(__name__)
 
 RESOURCE_TYPE = "voice_agent"
 
-#: Silero VAD model URL for utterance boundary detection.
-_SILERO_VAD_MODEL_URL = (
-    "https://github.com/k2-fsa/sherpa-onnx/releases/"
-    "download/asr-models/silero_vad.onnx"
-)
+#: Moonshine streaming architectures offered in the UI.  Keys are the
+#: engine CLI slugs; values are the display labels.  Must match the
+#: ``ARCHES`` table in crates/moonshine-stt/src/lib.rs (the engine
+#: rejects unknown names).  "base-streaming" exists upstream but is not
+#: published in the English catalog, so it is not offered.
+MOONSHINE_MODELS: dict[str, str] = {
+    "tiny-streaming": "Tiny Streaming (fastest)",
+    "small-streaming": "Small Streaming (balanced)",
+    "medium-streaming": "Medium Streaming (most accurate)",
+}
 
-#: Pinned Cactus Whistle model snapshot, cached through the web resource
-#: cache into the module's ``hf_models`` directory.
-_CACTUS_WHISTLE_MODEL_URL = (
-    "hf://Cactus-Compute/whistle@88cb00eeb8928ddbcd410b491584f938ba030b07"
-)
-_CACTUS_WHISTLE_WEIGHTS_NAME = "whistle.cact"
+#: Default Moonshine architecture when a resource names none.
+DEFAULT_MOONSHINE_MODEL = "small-streaming"
 
-#: Recognition backends offered in the UI.
-BACKENDS: tuple[str, ...] = ("cactus-vad",)
+#: Keyterm bias strength handed to the engine (upstream default 2.0;
+#: keep at or below 4.0).
+KEYTERM_BOOST = 2.5
 
 DEFAULT_WAKE_TIMEOUT = 3.0
 DEFAULT_OUTPUT_TOKENS = 240
@@ -72,10 +76,6 @@ MIN_WAKE_TIMEOUT = 1.0
 MAX_WAKE_TIMEOUT = 60.0
 MIN_OUTPUT_TOKENS = 16
 MAX_OUTPUT_TOKENS = 4096
-
-#: Cactus transcribes 16 kHz mono audio; chunks are accumulated to roughly
-#: one second before they are handed to ``cactus.stream``.
-SAMPLE_RATE = 16000
 
 _API_PREFIX = "/voice-agent/api"
 _VITE_PAGE = "/static/vite/kaithem/src/plugins/CorePluginVoiceAgent/index.html"
@@ -121,14 +121,14 @@ def _coerce_int(value: Any, low: int, high: int, default: int) -> int:
     return min(max(number, low), high)
 
 
-def _coerce_backend(value: Any) -> str:
-    """A valid backend name, or the default when none is given."""
-    backend = str(value or "").strip()
-    if not backend:
-        return BACKENDS[0]
-    if backend not in BACKENDS:
-        raise ValueError(f"Unknown recognition backend: {backend!r}")
-    return backend
+def _coerce_moonshine_model(value: Any) -> str:
+    """A valid Moonshine model slug, or the default when none is given."""
+    model = str(value or "").strip()
+    if not model:
+        return DEFAULT_MOONSHINE_MODEL
+    if model not in MOONSHINE_MODELS:
+        raise ValueError(f"Unknown Moonshine model: {model!r}")
+    return model
 
 
 def _parse_keywords(value: Any) -> list[dict[str, str]]:
@@ -169,8 +169,8 @@ class VoiceConfig:
     """The persisted, typed settings of one voice agent resource."""
 
     title: str = ""
-    device_name: str = ""
-    backend: str = "cactus-vad"
+    jack_input: str = ""
+    moonshine_model: str = DEFAULT_MOONSHINE_MODEL
     wake_phrase: str = ""
     wake_timeout: float = DEFAULT_WAKE_TIMEOUT
     agent_id: str = ""
@@ -184,8 +184,10 @@ class VoiceConfig:
         """Build a validated config from a resource ``data`` dict."""
         return cls(
             title=str(raw.get("title") or "").strip(),
-            device_name=str(raw.get("device_name") or "").strip(),
-            backend=_coerce_backend(raw.get("backend")),
+            jack_input=str(raw.get("jack_input") or "").strip(),
+            moonshine_model=_coerce_moonshine_model(
+                raw.get("moonshine_model")
+            ),
             wake_phrase=str(raw.get("wake_phrase") or "").strip(),
             wake_timeout=_coerce_float(
                 raw.get("wake_timeout"),
@@ -206,7 +208,7 @@ class VoiceConfig:
         )
 
     def recognition_keywords(self) -> list[str]:
-        """Wake phrase plus keyword phrases, for Cactus recognition hints."""
+        """Wake phrase plus keyword phrases, for Moonshine keyterm bias."""
         hints = [self.wake_phrase]
         hints.extend(mapping["keyword"] for mapping in self.keywords)
         return [hint.strip() for hint in hints if hint.strip()]
@@ -224,10 +226,12 @@ def _apply_partial(
     data = dict(raw)
     if "title" in partial:
         data["title"] = str(partial["title"] or "").strip()
-    if "device_name" in partial:
-        data["device_name"] = str(partial["device_name"] or "").strip()
-    if "backend" in partial:
-        data["backend"] = _coerce_backend(partial["backend"])
+    if "jack_input" in partial:
+        data["jack_input"] = str(partial["jack_input"] or "").strip()
+    if "moonshine_model" in partial:
+        data["moonshine_model"] = _coerce_moonshine_model(
+            partial["moonshine_model"]
+        )
     if "wake_phrase" in partial:
         data["wake_phrase"] = str(partial["wake_phrase"] or "").strip()
     if "wake_timeout" in partial:
@@ -256,13 +260,13 @@ def _apply_partial(
 
 
 def _stt_restart_needed(old: VoiceConfig, new: VoiceConfig) -> bool:
-    """Whether a config change must rebuild the recognition stream."""
-    return (
-        old.device_name != new.device_name
-        or old.backend != new.backend
-        or old.wake_phrase != new.wake_phrase
-        or old.keywords != new.keywords
-    )
+    """Whether a config change must rebuild the recognition engine.
+
+    Only the Moonshine model requires a restart: the JACK connection and
+    the keyterm bias (wake phrase, keywords) are pushed to the running
+    engine over stdin.
+    """
+    return old.moonshine_model != new.moonshine_model
 
 
 # -- utterance routing ------------------------------------------------------
@@ -387,15 +391,6 @@ def _list_portaudio_devices(channel_key: str) -> list[dict[str, str]]:
     return devices
 
 
-def list_portaudio_devices() -> list[dict[str, str]]:
-    """PortAudio input devices as ``[{"index", "name", "default_samplerate"}]``.
-
-    ``name`` is the stable identifier the console stores and looks up, so
-    the settings survive PortAudio renumbering devices between reboots.
-    """
-    return _list_portaudio_devices("max_input_channels")
-
-
 def list_portaudio_output_devices() -> list[dict[str, str]]:
     """PortAudio output devices as
     ``[{"index", "name", "default_samplerate"}]``.
@@ -417,315 +412,185 @@ def list_tts_models() -> list[dict[str, Any]]:
         return []
 
 
-def _find_input_device(device_name: str) -> int | None:
-    """Resolve a stored device name to a PortAudio input device index.
+def list_jack_input_ports() -> list[dict[str, str]]:
+    """JACK source (output) audio ports as ``[{"name"}]``.
 
-    Matching is exact first, then case-insensitive substring, so a device
-    keeps working when PortAudio appends an index to its name.  An empty
-    ``device_name`` means the system default and yields ``None``.  Raises
-    ``RuntimeError`` when a non-empty name matches no input device, rather
-    than silently falling back to the wrong microphone.
+    These are the full ``client:port`` names the engine's auto-reconnect
+    matches against.  Returns a warning and an empty list when JACK is
+    unavailable so the console still loads with no audio server.
     """
-    name = device_name.strip()
-    if not name:
-        return None
     try:
-        import sounddevice as sd
-    except Exception as error:
-        raise RuntimeError(
-            "sounddevice is not installed; cannot open an audio device"
-        ) from error
-    devices = list(sd.query_devices())
-    inputs = [
-        (index, str(device.get("name", "")))
-        for index, device in enumerate(devices)
-        if device.get("max_input_channels", 0) > 0
+        from kaithem.src import jackmanager
+
+        ports = jackmanager.get_ports(is_audio=True, is_output=True)
+    except Exception:
+        logger.warning("Could not list JACK ports; no audio sources listed")
+        return []
+    return [{"name": str(port.name)} for port in ports]
+
+
+# -- Moonshine STT supervisor -----------------------------------------------
+
+
+def _moonshine_engine_cmd(
+    model_dir: str,
+    arch: str,
+    jack_client_name: str,
+    jack_connect: str,
+    keyterms_csv: str,
+) -> list[str]:
+    """Command to run the Moonshine engine subprocess (pyo3 ``serve()``).
+
+    Mirrors the mixer supervisor: the engine runs in-process via pyo3
+    under ``pw-jack`` when PipeWire provides JACK.
+    """
+    inner = [
+        sys.executable,
+        "-c",
+        "import moonshine_stt,sys; "
+        "moonshine_stt.serve(sys.argv[1],sys.argv[2],sys.argv[3],"
+        "sys.argv[4],sys.argv[5],float(sys.argv[6]))",
+        model_dir,
+        arch,
+        jack_client_name,
+        jack_connect,
+        keyterms_csv,
+        repr(KEYTERM_BOOST),
     ]
-    for index, candidate in inputs:
-        if candidate == name:
-            return index
-    lowered = name.lower()
-    for index, candidate in inputs:
-        if lowered in candidate.lower():
-            return index
-    raise RuntimeError(f"no audio input device matches {name!r}")
+    if os.environ.get("KAITHEM_AUDIO_API", "pipewire").lower() == "pipewire":
+        return ["pw-jack", *inner]
+    return inner
 
 
-# -- Silero VAD model download ----------------------------------------------
-
-_silero_model_path: str | None = None
-_silero_model_lock = threading.Lock()
+_moonshine_model_paths: dict[str, str] = {}
+_moonshine_model_lock = threading.Lock()
 
 
-def _ensure_silero_model() -> str:
-    """Download (once) the Silero VAD ONNX model into the module's filedata.
+def _ensure_moonshine_model(arch: str) -> str:
+    """Fetch the model files for ``arch``; return their directory.
 
-    Returns the absolute path to ``silero_vad.onnx``.
+    The file list and URLs come from the engine's own manifest
+    (``moonshine_stt.manifest_for_arch``); each file is downloaded once
+    through the web resource cache under
+    ``moonshine/<arch>/<file>`` in this plugin's module storage.
+    Downloads run on a private event loop so this is safe before the
+    server loop exists and from any thread.
     """
-    global _silero_model_path
-    with _silero_model_lock:
-        if _silero_model_path is not None:
-            return _silero_model_path
-        from kaithem.api import web_resources
+    with _moonshine_model_lock:
+        cached = _moonshine_model_paths.get(arch)
+    if cached is not None:
+        return cached
 
-        try:
-            # Run the download on a private loop in this thread.  The web
-            # resource cache holds no loop-bound state, so this works even
-            # at boot, before the server's event loop exists.
-            _silero_model_path = asyncio.run(
-                web_resources.get_web_resource(
-                    _SILERO_VAD_MODEL_URL,
-                    name="sherpa-onnx/silero_vad.onnx",
-                    module="CorePluginVoiceAgent",
-                )
+    import moonshine_stt
+
+    manifest = json.loads(moonshine_stt.manifest_for_arch(arch))
+    groups = manifest.get("groups") or []
+    files = [file for group in groups for file in (group.get("files") or [])]
+    if not files:
+        raise ValueError(f"Moonshine manifest for {arch!r} lists no files")
+
+    from kaithem.api import web_resources
+
+    async def fetch_all() -> dict[str, str]:
+        paths: dict[str, str] = {}
+        for file in files:
+            filename = str(file["name"])
+            paths[filename] = await web_resources.get_web_resource(
+                str(file["url"]),
+                name=f"moonshine/{arch}/{filename}",
+                module="CorePluginVoiceAgent",
             )
-        except Exception:
-            logger.exception("Failed to download Silero VAD model")
-            raise
-        return _silero_model_path
+        return paths
 
-
-# -- Cactus Whistle model download ------------------------------------------
-
-_cactus_model_path: str | None = None
-_cactus_model_lock = threading.Lock()
-
-
-def _ensure_cactus_model() -> str:
-    """Download (once) the pinned Cactus Whistle snapshot into filedata.
-
-    Returns the absolute path to ``whistle.cact``.
-    """
-    global _cactus_model_path
-    with _cactus_model_lock:
-        if _cactus_model_path is not None:
-            return _cactus_model_path
-        from kaithem.api import web_resources
-
-        try:
-            # Fetch on a private loop so this works even at boot, before
-            # the server's event loop exists.
-            snapshot_dir = asyncio.run(
-                web_resources.get_web_resource(
-                    _CACTUS_WHISTLE_MODEL_URL,
-                    module="CorePluginVoiceAgent",
-                    ensure_also_at_global=True,
-                )
+    paths = asyncio.run(fetch_all())
+    model_dir = os.path.dirname(next(iter(paths.values())))
+    for filename, path in paths.items():
+        if not os.path.isfile(path):
+            raise FileNotFoundError(
+                f"Moonshine model file missing after fetch: {path}"
             )
-            weights = os.path.join(snapshot_dir, _CACTUS_WHISTLE_WEIGHTS_NAME)
-            if not os.path.isfile(weights):
-                raise FileNotFoundError(
-                    f"Cactus Whistle weights missing: {weights}"
-                )
-            _cactus_model_path = weights
-        except Exception:
-            logger.exception("Failed to download Cactus Whistle model")
-            raise
-        return _cactus_model_path
+        expected = os.path.join(model_dir, filename)
+        if os.path.abspath(path) != os.path.abspath(expected):
+            raise ValueError(
+                f"Moonshine manifest files are not in one directory: "
+                f"{filename} at {path}"
+            )
+    with _moonshine_model_lock:
+        _moonshine_model_paths[arch] = model_dir
+    return model_dir
 
 
-# -- VAD-based utterance accumulation ---------------------------------------
+def _handle_engine_event(
+    event: dict[str, Any],
+    on_utterance: Callable[[str], None],
+    on_error: Callable[[str], None],
+) -> None:
+    """Dispatch one engine stdout JSON line to the supervisor callbacks.
 
-
-class CactusSTTVAD:
-    """VAD-aware transcription using sherpa-onnx + cactus.transcribe().
-
-    A daemon thread opens a PortAudio input stream, resamples to 16 kHz,
-    feeds 32 ms windows to a Silero VAD detector, accumulates speech
-    segments, and calls ``cactus.transcribe()`` on each complete utterance.
-    This avoids the slow incremental-overlap approach of
-    :class:`CactusSTT`.
+    Partials are dropped for now; they exist so a future UI can show
+    live captions without an engine change.
     """
-
-    #: Window size for the VAD model (Silero VAD uses 512 samples at 16 kHz).
-    _VAD_WINDOW_SIZE = 512
-
-    def __init__(
-        self,
-        config: VoiceConfig,
-        on_utterance: Callable[[str], None],
-        on_error: Callable[[str], None],
-    ) -> None:
-        self._config = config
-        self._on_utterance = on_utterance
-        self._on_error = on_error
-        self._running = False
-        self._muted = False
-        self._thread: threading.Thread | None = None
-        self._vad: Any = None
-
-    def start(self) -> None:
-        if self._running:
-            return
-        self._running = True
-        self._thread = threading.Thread(
-            target=self._run, name="cactus-stt-vad", daemon=True
+    kind = event.get("type")
+    if kind == "final":
+        text = str(event.get("text") or "").strip()
+        if text:
+            on_utterance(text)
+    elif kind == "error":
+        message = str(
+            event.get("message") or event.get("text") or "engine error"
         )
-        self._thread.start()
+        on_error(message)
 
-    def stop(self) -> None:
-        self._running = False
-        thread = self._thread
-        self._thread = None
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=5.0)
 
-    def update_config(self, config: VoiceConfig) -> None:
-        self._config = config
-
-    def set_muted(self, muted: bool) -> None:
-        self._muted = muted
-
-    def _run(self) -> None:
-        try:
-            vad_model_path = _ensure_silero_model()
-            whistle_weights = _ensure_cactus_model()
-            self._setup_sherpa(vad_model_path)
-            self._stream_loop(whistle_weights)
-        except Exception as exc:
-            logger.exception("Cactus VAD speech recognition failed")
-            self._on_error(str(exc))
-
-    def _setup_sherpa(self, vad_model_path: str) -> None:
-        """Create the VAD detector with Silero model."""
-        import sherpa_onnx
-
-        vad_cfg = sherpa_onnx.VadModelConfig()
-        vad_cfg.silero_vad.model = vad_model_path
-        vad_cfg.silero_vad.min_silence_duration = 0.25
-        vad_cfg.sample_rate = SAMPLE_RATE
-        vad_cfg.num_threads = 1
-        vad_cfg.debug = False
-        self._vad = sherpa_onnx.VoiceActivityDetector(
-            vad_cfg, buffer_size_in_seconds=60
-        )
-
-    def _stream_loop(self, whistle_weights: str) -> None:
-        """Open PortAudio, feed VAD, transcribe completed utterances."""
-        import cactus
-        import numpy as np
-        import sounddevice as sd
-
-        device = self._resolve_device()
-        native_rate = self._native_rate(sd, device)
-        resample = self._resample(native_rate)
-
-        # VAD window size in samples (Silero VAD uses 512 at 16 kHz).
-        window_size = self._VAD_WINDOW_SIZE
-
-        # Buffer for leftover samples < window_size between callbacks.
-        pending: list[np.ndarray] = []
-        pending_lock = threading.Lock()
-
-        def callback(indata: Any, frames: int, time_info: Any, status: Any):
-            if status:
-                logger.warning("PortAudio status: %s", status)
-            samples = indata[:, 0]
+def _read_engine_output(
+    proc: subprocess.Popen[str],
+    on_utterance: Callable[[str], None],
+    on_error: Callable[[str], None],
+) -> None:
+    """Reader thread body: forward engine JSON lines until EOF."""
+    assert proc.stdout is not None
+    try:
+        for line in proc.stdout:
+            line = line.strip()
+            if not line:
+                continue
             try:
-                resampled = resample(samples)
-                with pending_lock:
-                    # Prepend leftover from previous callback
-                    if pending:
-                        resampled = np.concatenate(
-                            [np.concatenate(pending), resampled]
-                        )
-                        pending.clear()
-                    # Feed complete windows to VAD
-                    offset = 0
-                    while offset + window_size <= len(resampled):
-                        chunk = resampled[offset : offset + window_size]
-                        self._vad.accept_waveform(chunk.tolist())
-                        offset += window_size
-                    # Keep remainder for next callback
-                    if offset < len(resampled):
-                        pending.append(resampled[offset:])
-            except Exception:
-                logger.exception("VAD accept_waveform failed")
-
-        with sd.InputStream(
-            device=device,
-            channels=1,
-            samplerate=native_rate,
-            dtype="float32",
-            callback=callback,
-        ):
-            while self._running:
-                # VAD only queues complete utterances; wait for one.
-                if self._vad.empty():
-                    time.sleep(0.02)
-                    continue
-                segment = self._vad.front
-                # ``segment.samples`` is the entire detected utterance.  The
-                # ``pending`` buffer is only for window alignment, not content.
-                utterance_samples = np.asarray(
-                    segment.samples, dtype=np.float32
+                event = json.loads(line)
+            except ValueError:
+                logger.debug("moonshine-stt (non-JSON): %s", line)
+                continue
+            if not isinstance(event, dict):
+                continue
+            if event.get("type") == "ready":
+                logger.info(
+                    "moonshine-stt ready jack_client=%s port=%s rate=%s",
+                    event.get("jack_client"),
+                    event.get("jack_port"),
+                    event.get("sample_rate"),
                 )
-                self._vad.pop()
-                if len(utterance_samples) == 0:
-                    continue
-                try:
-                    result = cactus.transcribe(
-                        utterance_samples,
-                        keywords=self._config.recognition_keywords(),
-                        weights=whistle_weights,
-                    )
-                    text = str(result.get("text") or "").strip()
-                    if text:
-                        self._on_utterance(text)
-                except Exception:
-                    logger.exception("Utterance transcription failed")
-
-            # Drain any segment the VAD was holding when we stopped.
-            self._vad.flush()
-
-    def _resolve_device(self) -> int | None:
-        """The configured PortAudio input device index, or the default."""
-        return _find_input_device(self._config.device_name)
-
-    @staticmethod
-    def _native_rate(sd: Any, device: int | None) -> int:
-        """The device's default sample rate, in Hz."""
-        info = (
-            sd.query_devices(device, kind="input")
-            if device is not None
-            else sd.query_devices(kind="input")
-        )
-        return int(info["default_samplerate"])
-
-    @staticmethod
-    def _resample(native_rate: int) -> Callable[[Any], Any]:
-        """A stream resampler from ``native_rate`` to 16 kHz, or identity."""
-        if native_rate == SAMPLE_RATE:
-            return lambda samples: samples
-        import soxr
-
-        stream = soxr.ResampleStream(
-            native_rate, SAMPLE_RATE, 1, dtype="float32", quality="HQ"
-        )
-        return stream.resample_chunk
-
-    @staticmethod
-    def _join(blocks: list[Any]) -> Any:
-        import numpy
-
-        return numpy.concatenate(blocks)
-
-    @staticmethod
-    def _silence(count: int) -> Any:
-        import numpy
-
-        return numpy.zeros(count, numpy.float32)
+                continue
+            _handle_engine_event(event, on_utterance, on_error)
+    except (OSError, ValueError):
+        logger.exception("moonshine-stt output reader failed")
+    finally:
+        if proc.poll() is None:
+            logger.warning(
+                "moonshine-stt engine exited unexpectedly rc=%s",
+                proc.returncode,
+            )
 
 
-class CactusSTT:
-    """Streams microphone audio through Cactus Compute for transcription.
+class MoonshineSTT:
+    """Supervises the Moonshine engine subprocess for one voice agent.
 
-    A daemon thread opens a PortAudio input stream at the device's native
-    sample rate -- the one thing Cactus cannot compensate for -- and
-    resamples it to the 16 kHz mono float samples ``cactus.stream`` wants,
-    using the same streaming soxr resampler Cactus's own microphone code
-    uses.  Committed text is handed to ``on_utterance``.  While muted,
-    silence is fed instead so the model stays warm but produces nothing.
+    The engine is a JACK client; it auto-connects (with reconnect) to
+    ``config.jack_input`` when set.  Mute, keyterm bias, and the JACK
+    connection are pushed live over the engine's stdin JSON lines; the
+    Moonshine model is fixed at launch, so a model change restarts the
+    engine (see :func:`_stt_restart_needed`).
+
+    Callbacks: ``on_utterance(text)`` for each final transcript,
+    ``on_error(message)`` for engine errors.
     """
 
     def __init__(
@@ -737,137 +602,121 @@ class CactusSTT:
         self._config = config
         self._on_utterance = on_utterance
         self._on_error = on_error
-        self._running = False
+        self._proc: subprocess.Popen[str] | None = None
+        self._reader: threading.Thread | None = None
+        self._write_lock = threading.Lock()
         self._muted = False
-        self._thread: threading.Thread | None = None
+        self._stopped = False
+
+    # -- lifecycle --------------------------------------------------------
 
     def start(self) -> None:
-        if self._running:
+        """Fetch the model and launch the engine in a background thread."""
+        threading.Thread(
+            target=self._launch, daemon=True, name="moonshine-stt-launch"
+        ).start()
+
+    def _launch(self) -> None:
+        try:
+            model_dir = _ensure_moonshine_model(self._config.moonshine_model)
+        except Exception as exc:
+            logger.exception(
+                "Could not fetch Moonshine model %s",
+                self._config.moonshine_model,
+            )
+            self._on_error(f"Moonshine model download failed: {exc}")
             return
-        self._running = True
-        self._thread = threading.Thread(
-            target=self._run, name="cactus-stt", daemon=True
+        if self._stopped:
+            return
+        cmd = _moonshine_engine_cmd(
+            model_dir,
+            self._config.moonshine_model,
+            "kaithem-voice",
+            self._config.jack_input,
+            ",".join(self._config.recognition_keywords()),
         )
-        self._thread.start()
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+        except Exception as exc:
+            logger.exception("Could not launch moonshine-stt engine")
+            self._on_error(f"Moonshine engine failed to start: {exc}")
+            return
+        with self._write_lock:
+            self._proc = proc
+        if self._stopped:
+            self._terminate(proc)
+            return
+        reader = threading.Thread(
+            target=_read_engine_output,
+            args=(proc, self._on_utterance, self._on_error),
+            daemon=True,
+            name="moonshine-stt-reader",
+        )
+        self._reader = reader
+        reader.start()
+        self._send({"type": "set_muted", "muted": self._muted})
 
     def stop(self) -> None:
-        self._running = False
-        thread = self._thread
-        self._thread = None
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=5.0)
+        self._stopped = True
+        with self._write_lock:
+            proc = self._proc
+            self._proc = None
+        if proc is None:
+            return
+        self._send_to(proc, {"type": "shutdown"})
+        self._terminate(proc)
 
-    def update_config(self, config: VoiceConfig) -> None:
-        self._config = config
+    def _terminate(self, proc: subprocess.Popen[str]) -> None:
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                logger.warning("moonshine-stt engine did not exit; killing")
+                proc.kill()
+
+    # -- live updates -------------------------------------------------------
 
     def set_muted(self, muted: bool) -> None:
-        self._muted = muted
+        self._muted = bool(muted)
+        self._send({"type": "set_muted", "muted": self._muted})
 
-    def _run(self) -> None:
+    def update_config(self, config: VoiceConfig) -> None:
+        """Push keyterm bias and the JACK connection to the running engine."""
+        self._config = config
+        self._send(
+            {"type": "set_keyterms", "keyterms": config.recognition_keywords()}
+        )
+        self._send({"type": "set_jack_connect", "port": config.jack_input})
+
+    def _send(self, payload: dict[str, Any]) -> None:
+        with self._write_lock:
+            proc = self._proc
+        if proc is not None:
+            self._send_to(proc, payload)
+
+    @staticmethod
+    def _send_to(proc: subprocess.Popen[str], payload: dict[str, Any]) -> None:
+        if proc.stdin is None:
+            return
         try:
-            import cactus
-
-            weights = _ensure_cactus_model()
-            for result in cactus.stream(
-                self._chunks(),
-                keywords=self._config.recognition_keywords(),
-                weights=weights,
-            ):
-                text = str(result.get("text") or "").strip()
-                if text:
-                    self._on_utterance(text)
-        except Exception as exc:
-            logger.exception("Cactus speech recognition failed")
-            self._on_error(str(exc))
-
-    def _chunks(self) -> Iterator[Any]:
-        """Yield ~1s of 16 kHz mono samples until stopped.
-
-        Audio arrives from PortAudio at whatever rate the device natively
-        runs at; ``_resample`` converts it to the 16 kHz Cactus expects,
-        accumulating roughly one second per yielded chunk.
-        """
-        import sounddevice as sd
-
-        device = self._resolve_device()
-        native_rate = self._native_rate(sd, device)
-        resample = self._resample(native_rate)
-        audio: queue.Queue[Any] = queue.Queue(maxsize=64)
-
-        def callback(indata: Any, frames: int, time_info: Any, status: Any):
-            if status:
-                logger.warning("PortAudio status: %s", status)
-            samples = indata[:, 0]
-            try:
-                audio.put_nowait(resample(samples))
-            except queue.Full:
-                # Drop the block rather than grow latency without bound.
-                pass
-
-        pending: list[Any] = []
-        held = 0
-        with sd.InputStream(
-            device=device,
-            channels=1,
-            samplerate=native_rate,
-            dtype="float32",
-            callback=callback,
-        ):
-            while self._running:
-                try:
-                    block = audio.get(timeout=0.5)
-                except queue.Empty:
-                    continue
-                pending.append(block)
-                held += len(block)
-                if held < SAMPLE_RATE:
-                    continue
-                if self._muted:
-                    yield self._silence(held)
-                else:
-                    yield self._join(pending)
-                pending, held = [], 0
-
-    def _resolve_device(self) -> int | None:
-        """The configured PortAudio input device index, or the default."""
-        return _find_input_device(self._config.device_name)
-
-    @staticmethod
-    def _native_rate(sd: Any, device: int | None) -> int:
-        """The device's default sample rate, in Hz."""
-        info = (
-            sd.query_devices(device, kind="input")
-            if device is not None
-            else sd.query_devices(kind="input")
-        )
-        return int(info["default_samplerate"])
-
-    @staticmethod
-    def _resample(native_rate: int) -> Callable[[Any], Any]:
-        """A stream resampler from ``native_rate`` to 16 kHz, or identity."""
-        if native_rate == SAMPLE_RATE:
-            return lambda samples: samples
-        import soxr
-
-        stream = soxr.ResampleStream(
-            native_rate, SAMPLE_RATE, 1, dtype="float32", quality="HQ"
-        )
-        return stream.resample_chunk
-
-    @staticmethod
-    def _join(blocks: list[Any]) -> Any:
-        import numpy
-
-        return numpy.concatenate(blocks)
-
-    @staticmethod
-    def _silence(count: int) -> Any:
-        import numpy
-
-        return numpy.zeros(count, numpy.float32)
-
-
-# -- runtime ----------------------------------------------------------------
+            proc.stdin.write(json.dumps(payload) + "\n")
+            proc.stdin.flush()
+        except (OSError, ValueError):
+            logger.warning("moonshine-stt engine stdin closed", exc_info=True)
 
 
 class VoiceAgentRuntime(resource_types.ResourceTypeRuntimeObject):
@@ -883,7 +732,7 @@ class VoiceAgentRuntime(resource_types.ResourceTypeRuntimeObject):
         self._listeners: set[Callable[[dict[str, Any]], None]] = set()
         self._listeners_lock = threading.Lock()
 
-        self._stt: CactusSTT | CactusSTTVAD | None = None
+        self._stt: MoonshineSTT | None = None
         self._agent_session: Any = None
         self._agent_queue: queue.Queue[Any] = queue.Queue()
         self._tts_engine: Any = None
@@ -949,21 +798,11 @@ class VoiceAgentRuntime(resource_types.ResourceTypeRuntimeObject):
 
     def _start_stt(self) -> None:
         try:
-            if self.config.backend == "cactus":
-                self._stt = CactusSTT(
-                    config=self.config,
-                    on_utterance=self._on_utterance,
-                    on_error=self._on_error,
-                )
-            else:
-                # Default: VAD accumulation via sherpa-onnx +
-                # cactus.transcribe()
-                self._stt = CactusSTTVAD(
-                    config=self.config,
-                    on_utterance=self._on_utterance,
-                    on_error=self._on_error,
-                )
-            assert self._stt
+            self._stt = MoonshineSTT(
+                config=self.config,
+                on_utterance=self._on_utterance,
+                on_error=self._on_error,
+            )
             self._stt.set_muted(self._muted)
             self._stt.start()
         except Exception:
@@ -1111,8 +950,8 @@ class VoiceAgentRuntime(resource_types.ResourceTypeRuntimeObject):
     def snapshot(self) -> dict[str, Any]:
         return {
             "title": self.config.title or self.resource,
-            "device_name": self.config.device_name,
-            "backend": self.config.backend,
+            "jack_input": self.config.jack_input,
+            "moonshine_model": self.config.moonshine_model,
             "wake_phrase": self.config.wake_phrase,
             "wake_timeout": self.config.wake_timeout,
             "agent_id": self.config.agent_id,
@@ -1164,17 +1003,17 @@ VOICE_AGENT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "title": {"type": "string", "title": "Display Name"},
-        "device_name": {
+        "jack_input": {
             "type": "string",
-            "title": "Audio Input Device",
-            "description": "PortAudio device name; matched by name so "
-            "it survives device renumbering",
+            "title": "JACK Audio Source",
+            "description": "Full JACK source port name (client:port) the "
+            "engine auto-connects to; empty leaves it unconnected",
         },
-        "backend": {
+        "moonshine_model": {
             "type": "string",
-            "title": "Recognition Backend",
-            "enum": list(BACKENDS),
-            "default": BACKENDS[0],
+            "title": "Moonshine Model",
+            "enum": list(MOONSHINE_MODELS),
+            "default": DEFAULT_MOONSHINE_MODEL,
         },
         "wake_phrase": {
             "type": "string",
@@ -1219,7 +1058,7 @@ VOICE_AGENT_SCHEMA: dict[str, Any] = {
 }
 
 VOICE_AGENT_DEFAULT: dict[str, Any] = {
-    "backend": BACKENDS[0],
+    "moonshine_model": DEFAULT_MOONSHINE_MODEL,
     "wake_timeout": DEFAULT_WAKE_TIMEOUT,
     "output_tokens": DEFAULT_OUTPUT_TOKENS,
     "tts_model": "",
@@ -1249,8 +1088,10 @@ def _data_from_kwargs(
         # On create the display name defaults to the resource name.
         title = kwargs.get("name")
     raw["title"] = str(title or "").strip()
-    raw["device_name"] = str(submitted("device_name") or "").strip()
-    raw["backend"] = _coerce_backend(submitted("backend"))
+    raw["jack_input"] = str(submitted("jack_input") or "").strip()
+    raw["moonshine_model"] = _coerce_moonshine_model(
+        submitted("moonshine_model")
+    )
     raw["wake_phrase"] = str(submitted("wake_phrase") or "").strip()
     raw["wake_timeout"] = _coerce_float(
         submitted("wake_timeout"),
@@ -1318,10 +1159,10 @@ class VoiceAgentType(resource_types.ResourceType):
         parts = [
             '<div class="va-blurb">',
             '<span class="mdi mdi-microphone-message"></span> ',
-            f"Backend: {raw.get('backend', BACKENDS[0])}",
+            f"Moonshine: {raw.get('moonshine_model', DEFAULT_MOONSHINE_MODEL)}",
         ]
-        if raw.get("device_name"):
-            parts.append(f" | Device: {raw['device_name']}")
+        if raw.get("jack_input"):
+            parts.append(f" | Source: {raw['jack_input']}")
         if raw.get("agent_id"):
             parts.append(f" | Agent: {raw['agent_id']}")
         if raw.get("keywords"):
@@ -1334,9 +1175,9 @@ class VoiceAgentType(resource_types.ResourceType):
         return "".join(parts)
 
     def _device_suggestions(self) -> list[tuple[str, str]]:
-        devices = list_portaudio_devices()
-        suggestions = [(device["name"], device["name"]) for device in devices]
-        suggestions.insert(0, ("", "system default"))
+        ports = list_jack_input_ports()
+        suggestions = [(port["name"], port["name"]) for port in ports]
+        suggestions.insert(0, ("", "none (unconnected)"))
         return suggestions
 
     def _output_device_suggestions(self) -> list[tuple[str, str]]:
@@ -1362,11 +1203,16 @@ class VoiceAgentType(resource_types.ResourceType):
         d.text_input("name", title="Resource Name")
         d.text_input("title", title="Display Name")
         d.text_input(
-            "device_name",
-            title="Audio Input Device",
+            "jack_input",
+            title="JACK Audio Source",
             suggestions=self._device_suggestions(),
         )
-        d.selection("backend", options=list(BACKENDS), default=BACKENDS[0])
+        d.selection(
+            "moonshine_model",
+            options=list(MOONSHINE_MODELS),
+            default=DEFAULT_MOONSHINE_MODEL,
+            title="Moonshine Model",
+        )
         d.text_input("wake_phrase", title="Wake Phrase")
         d.text_input(
             "wake_timeout",
@@ -1407,15 +1253,16 @@ class VoiceAgentType(resource_types.ResourceType):
             default=str(raw.get("title") or ""),
         )
         d.text_input(
-            "device_name",
-            title="Audio Input Device",
-            default=str(raw.get("device_name") or ""),
+            "jack_input",
+            title="JACK Audio Source",
+            default=str(raw.get("jack_input") or ""),
             suggestions=self._device_suggestions(),
         )
         d.selection(
-            "backend",
-            options=list(BACKENDS),
-            default=str(raw.get("backend") or BACKENDS[0]),
+            "moonshine_model",
+            options=list(MOONSHINE_MODELS),
+            default=str(raw.get("moonshine_model") or DEFAULT_MOONSHINE_MODEL),
+            title="Moonshine Model",
         )
         d.text_input(
             "wake_phrase",
@@ -1514,8 +1361,8 @@ def _persist_settings(
 @api_bp.route("/devices", methods=["GET"])
 @web.admin_only_api()
 async def list_devices():
-    """Every PortAudio input device, for the console's datalist."""
-    devices = await asyncio.to_thread(list_portaudio_devices)
+    """Every JACK source audio port, for the console's datalist."""
+    devices = await asyncio.to_thread(list_jack_input_ports)
     return quart.jsonify({"status": "ok", "devices": devices})
 
 
@@ -1539,12 +1386,15 @@ def list_shortcuts():
 @api_bp.route("/meta", methods=["GET"])
 @web.admin_only_api()
 async def api_meta():
-    """Backends, limits, and TTS models, so the console has one source."""
+    """Moonshine models, limits, and TTS models, so the console has one source."""
     tts_models = await asyncio.to_thread(list_tts_models)
     return quart.jsonify(
         {
             "status": "ok",
-            "backends": list(BACKENDS),
+            "moonshine_models": [
+                {"slug": slug, "label": label}
+                for slug, label in MOONSHINE_MODELS.items()
+            ],
             "wake_timeout": {
                 "min": MIN_WAKE_TIMEOUT,
                 "max": MAX_WAKE_TIMEOUT,

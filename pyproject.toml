@@ -95,10 +95,8 @@ dependencies = [
     "sherpa-onnx==1.13.0",
     "sherpa-onnx-core==1.13.0",
     "soundfile>=0.13.1",
-    # On-device speech recognition for the VoiceAgent plugin.  The "mic"
-    # extra pulls soxr for resampling and sounddevice for live capture;
-    # sounddevice is also listed directly since we import it ourselves.
-    "cactus-compute[mic]>=4.0.0",
+    # On-device speech recognition for the VoiceAgent plugin: Moonshine
+    # streaming STT in crates/moonshine-stt (maturin path dependency).
     "sounddevice>=0.5.0",
     "textual-image",
     "urllib3-future",
@@ -106,6 +104,7 @@ dependencies = [
     "jsonpatch>=1.38",
     "dbus-fast>=5.0.0; sys_platform == 'linux'",
     "audio-graph",
+    "moonshine-stt",
 ]
 
 [build-system]
@@ -129,6 +128,7 @@ required-environments=[
 
 [tool.uv.sources]
 audio-graph = { path = "crates/audio-graph", editable = true }
+moonshine-stt = { path = "crates/moonshine-stt", editable = true }
 
 [project.scripts]
 "kaithem" = "kaithem:__main__"

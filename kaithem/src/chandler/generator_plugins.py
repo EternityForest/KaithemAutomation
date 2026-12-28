@@ -57,6 +57,22 @@ def get_plugin(name: str, config: dict[str, Any]) -> WASMPlugin:
     if not name or name == "direct":
         raise RuntimeError("No plugin specified")
 
+    # Fill in defaults and coerce to the string/number types declared
+    # as [[plugins.parameters]] in the plugin's keg.toml. A missing
+    # plugin keeps an empty parameter list here so that loading below
+    # raises the real not-found error.
+    try:
+        parameters = kegs.package_store.get_plugin_parameters(name)
+    except RuntimeError:
+        parameters = []
+
+    try:
+        config = wasm_kegs.packages.normalize_plugin_config(
+            config, parameters
+        )
+    except ValueError as e:
+        raise ValueError(f"Invalid config for generator {name}: {e}") from e
+
     found = None
     with wasm_plugin_pool_lock:
         for p in list(wasm_plugin_pool):
@@ -317,7 +333,19 @@ class WASMPlugin:
             self.corrupted = True
             raise
 
-    def process(self, t: float):
+    def process(
+        self, t: float
+    ) -> tuple[
+        numpy.typing.NDArray[numpy.float32],
+        numpy.typing.NDArray[numpy.float32],
+    ]:
+        """Return (values, alphas), one entry per mapped channel.
+
+        Plugins may return either N floats (values only; alphas are
+        treated as fully opaque, for legacy plugins) or 2N floats:
+        the N values, followed by the N alphas. Alpha 0 means the
+        channel is transparent and leaves lower layers unchanged.
+        """
         try:
             return self.plugin.process(0, len(self.channel_mapping), t)
         except Exception:
@@ -353,15 +381,36 @@ class WASMPlugin:
 class Loader(wasm_kegs.PluginLoader):
     plugin_type = "kaithem.chandler.lighting-generator"
 
-    def process(self, start: int, size: int, t: float):
+    def process(
+        self, start: int, size: int, t: float
+    ) -> tuple[
+        numpy.typing.NDArray[numpy.float32],
+        numpy.typing.NDArray[numpy.float32],
+    ]:
         pl = wasm_kegs.Payload(b"")
         pl.write_i64(start)
         pl.write_i64(size)
-        pl.write_i64(int(t / 10**6))
-        # Array of floats
+        # Callers pass seconds; plugins expect microseconds.
+        pl.write_i64(int(t * 10**6))
         x = self.call_plugin("process", pl.data)
 
-        return numpy.frombuffer(x, dtype=numpy.float32)
+        raw = numpy.frombuffer(x, dtype=numpy.float32)
+        if len(raw) == size:
+            # Legacy values-only plugin: fully opaque.
+            return raw, numpy.ones(size, dtype=numpy.float32)
+        if len(raw) == 2 * size:
+            # Values first, then alphas. Keeping values first means
+            # a legacy host reading only the first N floats still
+            # sees the correct values.
+            alphas = numpy.clip(
+                raw[size:], 0.0, 1.0
+            ).astype(numpy.float32, copy=False)
+            return raw[:size], alphas
+        raise RuntimeError(
+            f"Generator plugin {self.plugin_name} returned "
+            f"{len(raw)} floats for {size} channels; "
+            f"expected {size} values or {2 * size} values+alphas"
+        )
 
     def on_log(self, level: int, text: str):
         if level > 30:

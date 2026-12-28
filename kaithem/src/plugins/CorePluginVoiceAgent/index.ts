@@ -24,6 +24,7 @@ import {
   type AudioDevice,
   type ConfigEvent,
   type ErrorEvent,
+  type JackPort,
   type KeywordEvent,
   type KeywordMapping,
   type MuteEvent,
@@ -48,8 +49,8 @@ interface LogEntry {
 
 /** The editable copy of a resource's settings, before it is saved. */
 interface Form {
-  device_name: string;
-  backend: string;
+  jack_input: string;
+  moonshine_model: string;
   wake_phrase: string;
   wake_timeout: string;
   agent_id: string;
@@ -61,10 +62,12 @@ interface Form {
 
 const MAX_LOG_ENTRIES = 200;
 
+const DEFAULT_MOONSHINE_MODEL = "small-streaming";
+
 function blankForm(): Form {
   return {
-    device_name: "",
-    backend: "cactus-vad",
+    jack_input: "",
+    moonshine_model: DEFAULT_MOONSHINE_MODEL,
     wake_phrase: "",
     wake_timeout: "3",
     agent_id: "",
@@ -77,8 +80,8 @@ function blankForm(): Form {
 
 function formFromState(state: VoiceState): Form {
   return {
-    device_name: state.device_name,
-    backend: state.backend,
+    jack_input: state.jack_input,
+    moonshine_model: state.moonshine_model,
     wake_phrase: state.wake_phrase,
     wake_timeout: String(state.wake_timeout),
     agent_id: state.agent_id,
@@ -129,7 +132,7 @@ export class VoiceAgent extends LitElement {
   declare state: VoiceState | null;
   declare form: Form;
   declare meta: VoiceMeta | null;
-  declare devices: AudioDevice[];
+  declare devices: JackPort[];
   declare outputDevices: AudioDevice[];
   declare shortcuts: string[];
   declare logs: LogEntry[];
@@ -222,7 +225,11 @@ export class VoiceAgent extends LitElement {
       this.devices = devices;
       this.outputDevices = outputDevices;
       this.shortcuts = shortcuts;
-      this.form = { ...blankForm(), backend: meta.backends[0] ?? "cactus-vad" };
+      this.form = {
+        ...blankForm(),
+        moonshine_model:
+          meta.moonshine_models[0]?.slug ?? DEFAULT_MOONSHINE_MODEL,
+      };
 
       const state = await getState(this.module, this.resource);
       if (this.destroyed) {
@@ -330,8 +337,8 @@ export class VoiceAgent extends LitElement {
     this.notice = "";
     try {
       const patch: VoiceConfigPatch = {
-        device_name: this.form.device_name.trim(),
-        backend: this.form.backend,
+        jack_input: this.form.jack_input.trim(),
+        moonshine_model: this.form.moonshine_model,
         wake_phrase: this.form.wake_phrase.trim(),
         wake_timeout: this.form.wake_timeout.trim(),
         agent_id: this.form.agent_id.trim(),
@@ -488,42 +495,41 @@ export class VoiceAgent extends LitElement {
       <section class="va-section">
         <h2>Recognition</h2>
         <div class="va-field">
-          <label for="va-device">Audio input</label>
+          <label for="va-device">JACK audio source</label>
           <input
             id="va-device"
             class="w-full"
             list="${this.deviceListId}"
-            placeholder="System default"
-            .value="${this.form.device_name}"
+            placeholder="Unconnected (reconnects when it appears)"
+            .value="${this.form.jack_input}"
             @input="${(e: Event) =>
               this.editForm({
-                device_name: (e.target as HTMLInputElement).value,
+                jack_input: (e.target as HTMLInputElement).value,
               })}"
           >
           <datalist id="${this.deviceListId}">
             ${this.devices.map(
-              (device) =>
-                html`<option value="${device.name}">${device.name}</option>`,
+              (port) => html`<option value="${port.name}">${port.name}</option>`,
             )}
           </datalist>
         </div>
         <div class="va-field">
-          <label for="va-backend">Recognition backend</label>
+          <label for="va-backend">Moonshine model</label>
           <select
             id="va-backend"
             class="w-full"
             @change="${(e: Event) =>
               this.editForm({
-                backend: (e.target as HTMLSelectElement).value,
+                moonshine_model: (e.target as HTMLSelectElement).value,
               })}"
           >
-            ${(this.meta?.backends ?? ["cactus-vad"]).map(
-              (backend) =>
+            ${(this.meta?.moonshine_models ?? []).map(
+              (model) =>
                 html`<option
-                  value="${backend}"
-                  ?selected="${backend === this.form.backend}"
+                  value="${model.slug}"
+                  ?selected="${model.slug === this.form.moonshine_model}"
                 >
-                  ${backend}
+                  ${model.label}
                 </option>`,
             )}
           </select>

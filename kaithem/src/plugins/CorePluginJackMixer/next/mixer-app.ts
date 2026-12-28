@@ -204,25 +204,43 @@ export class MixerApp extends LitElement {
     }
   }
 
+  private refreshInFlight: Promise<void> | null = null;
+  private refreshQueued = false;
+
   private async refreshAll(): Promise<void> {
-    try {
-      const [preset, effects, ports] = await Promise.all([
-        this.rest<Preset>('GET', '/preset'),
-        this.rest<{ effects: Manifest[] }>('GET', '/effects'),
-        this.rest<{ inputs: string[]; outputs: string[] }>('GET', '/ports'),
-      ]);
-      this.preset = preset;
-      this.catalog = effects.effects ?? [];
-      for (const e of this.catalog) this.manifests.set(e.uri, e);
-      this.portsIn = (ports.inputs ?? []).filter((p) => !/midi/i.test(p));
-      this.portsOut = (ports.outputs ?? []).filter((p) => !/midi/i.test(p));
-      this.rebuildHashMap();
-      // Preset names via legacy api send round-trip is push-based; keep
-      // local list in sync from the channels push handler already.
-      this.requestUpdate();
-    } catch (e) {
-      console.error('mixer refresh failed', e);
+    if (this.refreshInFlight) {
+      this.refreshQueued = true;
+      return this.refreshInFlight;
     }
+    this.refreshInFlight = (async () => {
+      try {
+        // Catalog is static per engine process: fetch once.
+        const presetP = this.rest<Preset>('GET', '/preset');
+        const portsP = this.rest<{ inputs: string[]; outputs: string[] }>('GET', '/ports');
+        const effectsP = this.catalog.length
+          ? Promise.resolve({ effects: this.catalog })
+          : this.rest<{ effects: Manifest[] }>('GET', '/effects');
+        const [preset, effects, ports] = await Promise.all([presetP, effectsP, portsP]);
+        this.preset = preset;
+        if (!this.catalog.length) {
+          this.catalog = effects.effects ?? [];
+          for (const e of this.catalog) this.manifests.set(e.uri, e);
+        }
+        this.portsIn = (ports.inputs ?? []).filter((p) => !/midi/i.test(p));
+        this.portsOut = (ports.outputs ?? []).filter((p) => !/midi/i.test(p));
+        this.rebuildHashMap();
+        this.requestUpdate();
+      } catch (e) {
+        console.error('mixer refresh failed', e);
+      } finally {
+        this.refreshInFlight = null;
+        if (this.refreshQueued) {
+          this.refreshQueued = false;
+          void this.refreshAll();
+        }
+      }
+    })();
+    return this.refreshInFlight;
   }
 
   private rebuildHashMap(): void {
@@ -426,6 +444,8 @@ export class MixerApp extends LitElement {
     this.routeTarget = target;
     this.popoverOpen = true;
     this.requestUpdate();
+    // Ports may have changed since load; refresh before showing.
+    void this.refreshAll();
   }
 
   private async applyRouting(addresses: string[]): Promise<void> {
@@ -604,7 +624,7 @@ export class MixerApp extends LitElement {
     const chWidth = this.preset.channels[channel]?.channels ?? 2;
     return html`<div data-testid=${`effect-box-${fx.uri}`} class="mixer-effect">
       <details open>
-        <summary data-testid="effect-title-id">
+        <summary data-testid="effect-title-id" class="tool-bar">
           <span>${manifest?.name ?? fx.uri}</span>
           <span class="mixer-effect-id">${fx.id.slice(0, 8)}</span>
           <button
@@ -715,8 +735,8 @@ export class MixerApp extends LitElement {
     const level = this.levels.get(name) ?? -99;
     const status = this.statuses.get(name) ?? '';
     const monitoringOut = this.monitors.has(`channel/${name}/output`);
-    return html`<div data-testid=${`channel-box-${name}`} class="mixer-channel">
-      <div class="mixer-channel-head">
+    return html`<div data-testid=${`channel-box-${name}`} class="card mixer-channel">
+      <div class="mixer-channel-head tool-bar">
         <strong>${name}</strong>
         <small data-testid="channel-status" style="border: none">${status}</small>
         <button
@@ -753,7 +773,7 @@ export class MixerApp extends LitElement {
         ${ch.effects.map((fx, i) => this.renderEffect(name, fx, i, ch.effects.length))}
       </div>
 
-      <div class="mixer-channel-foot">
+      <div class="mixer-channel-foot tool-bar">
         <button
           data-testid="show-effects-menu"
           @click=${() => {
@@ -763,7 +783,6 @@ export class MixerApp extends LitElement {
         >
           Add effect…
         </button>
-        ${this.addFxFor === name ? this.renderAddEffectMenu(name) : nothing}
         <button
           data-testid="channel-output"
           title="Channel outputs"
@@ -797,14 +816,16 @@ export class MixerApp extends LitElement {
           ${level <= -90 ? '−∞' : `${level.toFixed(1)} dB`}
         </p>
       </div>
+      ${this.addFxFor === name ? this.renderAddEffectMenu(name) : nothing}
     </div>`;
   }
 
   private renderAddEffectMenu(channel: string): TemplateResult {
     const q = this.fxSearch.toLowerCase();
-    const list = this.catalog.filter(
+    const all = this.catalog.filter(
       (e) => !q || e.name.toLowerCase().includes(q) || e.uri.toLowerCase().includes(q),
     );
+    const list = all.slice(0, 60);
     return html`<div data-testid="effects-menu" class="mixer-effects-menu">
       <input
         type="search"
@@ -815,10 +836,12 @@ export class MixerApp extends LitElement {
           this.requestUpdate();
         }}
       />
+      ${all.length > 60 ? html`<div class="mixer-effects-note">Showing 60 of ${all.length} — refine search</div>` : nothing}
       <div class="mixer-effects-list">
         ${list.map(
           (e) => html`<button
             data-testid=${`add-effect-${e.uri}`}
+            title=${e.uri}
             @click=${async () => {
               try {
                 await this.rest('POST', `/channels/${encodeURIComponent(channel)}/effects`, {
@@ -831,7 +854,7 @@ export class MixerApp extends LitElement {
               }
             }}
           >
-            ${e.name} <code>${e.uri}</code>
+            ${e.name}
           </button>`,
         )}
       </div>
@@ -885,7 +908,9 @@ export class MixerApp extends LitElement {
           >
             Delete preset
           </button>
-          <span data-testid="recording-status">${this.recordStatus}</span>
+          ${this.recordStatus && this.recordStatus !== 'off'
+            ? html`<span data-testid="recording-status" class="mixer-rec-status">${this.recordStatus}</span>`
+            : nothing}
         </header>
 
         <div class="mixer-channels">

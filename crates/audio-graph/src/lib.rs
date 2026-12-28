@@ -29,6 +29,30 @@ mod python;
 
 use std::path::Path;
 
+/// Watchdog: exit when our parent *process* dies (we get reparented
+/// to init, ppid == 1). PR_SET_PDEATHSIG was considered and rejected:
+/// it fires when the parent *thread* exits, and supervisors that
+/// spawn from recycled worker threads would spuriously kill the
+/// engine. Polling getppid() has process-level semantics.
+fn watch_parent() {
+    #[cfg(target_os = "linux")]
+    std::thread::spawn(|| unsafe {
+        extern "C" {
+            fn getppid() -> i32;
+        }
+        let parent = getppid();
+        if parent <= 1 {
+            std::process::exit(0);
+        }
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            if getppid() != parent {
+                std::process::exit(0);
+            }
+        }
+    });
+}
+
 /// Run the engine in the current thread. Blocks until the process is
 /// asked to stop (SIGTERM) or `shutdown` is requested via REST.
 pub fn serve(
@@ -36,6 +60,7 @@ pub fn serve(
     rest_uds_path: &str,
     telemetry_uds_path: &str,
 ) -> Result<(), String> {
+    watch_parent();
     // Only the REST socket is engine-owned (we bind it). The
     // telemetry socket belongs to the host app, which binds it and
     // accepts our connection — never unlink it.

@@ -33,7 +33,7 @@ def test_plugin():
             pl = wasm_kegs.Payload(b"")
             pl.write_i64(i)  # ch num
             pl.write_f32(-1000_001)  # g
-            p.call_plugin("set_input_value", pl.data)
+            p.call_plugin("set_input_values", pl.data)
 
         pl = wasm_kegs.Payload(b"")
         pl.write_i64(10)  # ch num
@@ -45,12 +45,12 @@ def test_plugin():
         pl = wasm_kegs.Payload(b"")
         pl.write_i64(0)  # ch num
         pl.write_f32(100)  # g
-        p.call_plugin("set_input_value", pl.data)
+        p.call_plugin("set_input_values", pl.data)
 
         pl = wasm_kegs.Payload(b"")
         pl.write_i64(9)  # ch num
         pl.write_f32(200)  # g
-        p.call_plugin("set_input_value", pl.data)
+        p.call_plugin("set_input_values", pl.data)
 
         pl = wasm_kegs.Payload(b"")
         pl.write_i64(0)  # start

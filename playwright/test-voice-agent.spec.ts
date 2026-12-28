@@ -3,14 +3,14 @@
 // It covers three things the feature has to get right:
 //   1. Every parameter can be created and edited through the web UI.
 //   2. The values are persisted to the resource YAML on disk.
-//   3. The recognizer really works: the Kokoro sample is played into the
-//      live JACK port with mpv and the expected words come out the other
-//      side.
+//   3. The recognizer really works: the Kokoro sample is played with mpv
+//      and the Moonshine engine's JACK client (auto-reconnect keeps it
+//      connected to the mpv port) produces the expected words.
 //
 // The test shell (the Playwright container) has no JACK access, so it
 // drives the server through the stable /api/exec/python endpoint: that
-// runs inside the Kaithem process, where it can inspect PortAudio, call
-// jack_lsp/jack_connect, and spawn mpv.
+// runs inside the Kaithem process, where it can inspect JACK ports and
+// spawn mpv.
 
 import { expect, test } from '@playwright/test';
 import type { Page } from '@playwright/test';
@@ -34,7 +34,7 @@ const CREATE_KEYWORDS = [
 
 const CREATE_VALUES = {
   title: 'Test Voice Agent',
-  backend: 'cactus-vad',
+  moonshine_model: 'tiny-streaming',
   wake_phrase: 'hey test',
   wake_timeout: 7.5,
   agent_id: 'test:agent',
@@ -44,8 +44,8 @@ const CREATE_VALUES = {
 
 // The Kokoro sample says: "Friends fell out often because life was
 // changing so fast. The easiest thing in the world was to lose touch
-// with someone."  The VAD may split it into several utterances, so the
-// test accepts the distinctive fragments in any order.
+// with someone."  Moonshine streaming may segment it into several final
+// utterances, so the test accepts the distinctive fragments in any order.
 const EXPECTED_FRAGMENTS = [
   'friends fell out often',
   'life was changing so fast',
@@ -103,7 +103,7 @@ async function submitDialog(page: Page): Promise<void> {
   await page.getByRole('button', { name: 'Submit' }).click();
 }
 
-/** Find the JACK default input device name via the exec endpoint. */
+/** Find the JACK default input device name (for TTS output) via exec. */
 async function findJackInput(page: Page): Promise<string> {
   return await exec(
     page,
@@ -125,8 +125,12 @@ result = devices[index]["name"]
 }
 
 /**
- * Attach a transcript recorder, wait for the live PortAudio JACK port,
- * route mpv into it, and start looping the sample.
+ * Attach a transcript recorder, start looping the sample with mpv, and
+ * wait until the Moonshine engine's JACK client is connected to it.
+ *
+ * No manual jack_connect: the engine was configured with jack_input
+ * "kmvoice:out_0" and its reconnect loop hooks mpv up as soon as the
+ * port appears.
  */
 async function playSample(page: Page): Promise<number> {
   return await exec(
@@ -134,8 +138,6 @@ async function playSample(page: Page): Promise<number> {
     `
 import json
 import os
-import re
-import signal
 import subprocess
 import time
 
@@ -161,60 +163,6 @@ def _record(event):
 runtime.add_listener(_record)
 
 
-def _ports():
-    return subprocess.run(
-        ["jack_lsp"], capture_output=True, text=True
-    ).stdout
-
-
-def _portaudio_input():
-    # PortAudio numbers its ports in_0, in_1, ... and does not reuse a
-    # number after a stream closes, so never assume in_0.
-    candidates = [
-        line.strip()
-        for line in _ports().splitlines()
-        if re.fullmatch(r"PortAudio:in_\\d+", line.strip())
-    ]
-    if not candidates:
-        return None
-    candidates.sort(key=lambda port: int(port.rsplit("_", 1)[1]))
-    return candidates[-1]
-
-
-# The runtime opens a PortAudio client with one input port.
-destination = None
-ports = ""
-for _ in range(300):
-    ports = _ports()
-    destination = _portaudio_input()
-    if destination is not None:
-        break
-    time.sleep(0.1)
-if destination is None:
-    raise RuntimeError("PortAudio input port did not appear: " + ports)
-
-
-def _sources(port):
-    # jack_lsp -c indents the destinations under each source line.
-    sources = []
-    current = None
-    for line in subprocess.run(
-        ["jack_lsp", "-c"], capture_output=True, text=True
-    ).stdout.splitlines():
-        if line and not line[0].isspace():
-            current = line.strip()
-        elif port in line and current:
-            sources.append(current)
-    return sources
-
-
-# PortAudio auto-connects to the default capture; drop that so only mpv
-# feeds the recognizer.
-for source in _sources(destination):
-    subprocess.run(
-        ["jack_disconnect", source, destination], capture_output=True
-    )
-
 candidates = [
     os.path.join(os.getcwd(), "playwright/resources/sample_speech_kokoro.opus"),
     "/workspace/KaithemAutomation/playwright/resources/sample_speech_kokoro.opus",
@@ -234,23 +182,40 @@ mpv = subprocess.Popen(
 with open(${JSON.stringify(MPV_PID_PATH)}, "w") as f:
     f.write(str(mpv.pid))
 
-mpv_port = None
+
+def _connections():
+    # jack_lsp -c indents the destinations under each source port line.
+    return subprocess.run(
+        ["jack_lsp", "-c"], capture_output=True, text=True
+    ).stdout
+
+
+def _engine_connected_to(source):
+    # True once jack_lsp -c shows kaithem-voice:input as a destination
+    # of the mpv source port.
+    current = None
+    for line in _connections().splitlines():
+        if line and not line[0].isspace():
+            current = line.strip()
+        elif current == source and "kaithem-voice" in line:
+            return True
+    return False
+
+
+mpv_port = jack_name + ":out_0"
+connected = False
+ports = ""
 for _ in range(300):
-    ports = _ports()
-    if jack_name + ":out_0" in ports:
-        mpv_port = jack_name + ":out_0"
+    ports = _connections()
+    if mpv_port in ports and _engine_connected_to(mpv_port):
+        connected = True
         break
     time.sleep(0.1)
-if mpv_port is None:
+if not connected:
     mpv.terminate()
-    raise RuntimeError("mpv JACK port did not appear: " + ports)
-
-connected = subprocess.run(
-    ["jack_connect", mpv_port, destination], capture_output=True, text=True
-)
-if connected.returncode != 0:
-    mpv.terminate()
-    raise RuntimeError("jack_connect failed: " + connected.stderr)
+    raise RuntimeError(
+        "Moonshine engine never connected to " + mpv_port + ": " + ports
+    )
 
 result = mpv.pid
 `
@@ -338,6 +303,10 @@ test.describe('voice agent', () => {
     const jackDevice = await findJackInput(page);
     expect(jackDevice).toBeTruthy();
 
+    // The engine auto-connects to this JACK source port. It does not
+    // exist yet (mpv has not started); the reconnect loop picks it up.
+    const jackInput = 'kmvoice:out_0';
+
     // -- Create through the schema dialog ------------------------------
     await page.goto(`${BASE}/modules/module/${MODULE}`);
     await page.getByTestId('add-resource-button').click();
@@ -345,8 +314,10 @@ test.describe('voice agent', () => {
 
     await page.getByLabel('Resource Name').fill(RESOURCE);
     await page.getByLabel('Display Name').fill(CREATE_VALUES.title);
-    await page.getByLabel('Audio Input Device').fill(jackDevice);
-    await page.getByLabel('Backend').selectOption(CREATE_VALUES.backend);
+    await page.getByLabel('JACK Audio Source').fill(jackInput);
+    await page.getByLabel('Moonshine Model').selectOption(
+      CREATE_VALUES.moonshine_model
+    );
     await page.getByLabel('Wake Phrase').fill(CREATE_VALUES.wake_phrase);
     await page
       .getByLabel('Session Timeout (seconds)')
@@ -367,7 +338,7 @@ test.describe('voice agent', () => {
     // -- Persisted exactly as submitted -------------------------------
     expect(await readData(page)).toEqual({
       ...CREATE_VALUES,
-      device_name: jackDevice,
+      jack_input: jackInput,
       tts_device: jackDevice,
       keywords: CREATE_KEYWORDS
     });
@@ -378,9 +349,9 @@ test.describe('voice agent', () => {
       page.locator('.va-pill', { hasText: 'Connected' })
     ).toBeVisible({ timeout: 30_000 });
     await expect(page.locator('.va-title')).toHaveText(CREATE_VALUES.title);
-    await expect(page.locator('#va-device')).toHaveValue(jackDevice);
+    await expect(page.locator('#va-device')).toHaveValue(jackInput);
     await expect(page.locator('#va-backend')).toHaveValue(
-      CREATE_VALUES.backend
+      CREATE_VALUES.moonshine_model
     );
     await expect(page.locator('#va-wake')).toHaveValue(
       CREATE_VALUES.wake_phrase
@@ -448,8 +419,8 @@ test.describe('voice agent', () => {
 
     expect(await readData(page)).toEqual({
       title: CREATE_VALUES.title,
-      device_name: jackDevice,
-      backend: CREATE_VALUES.backend,
+      jack_input: jackInput,
+      moonshine_model: CREATE_VALUES.moonshine_model,
       wake_phrase: 'hey console',
       wake_timeout: 6,
       agent_id: 'console:agent',
@@ -463,7 +434,7 @@ test.describe('voice agent', () => {
     // Change the values and clear some, to prove empties persist.
     await page.goto(`${BASE}/modules/module/${MODULE}/resource/${RESOURCE}`);
     await page.getByLabel('Display Name').fill('Edited Agent');
-    await page.getByLabel('Audio Input Device').fill('');
+    await page.getByLabel('JACK Audio Source').fill('');
     await page.getByLabel('Wake Phrase').fill('');
     await page.getByLabel('Session Timeout (seconds)').fill('2.5');
     await page.getByLabel('AI Agent ID').fill('');
@@ -475,8 +446,8 @@ test.describe('voice agent', () => {
 
     expect(await readData(page)).toEqual({
       title: 'Edited Agent',
-      device_name: '',
-      backend: CREATE_VALUES.backend,
+      jack_input: '',
+      moonshine_model: CREATE_VALUES.moonshine_model,
       wake_phrase: '',
       wake_timeout: 2.5,
       agent_id: '',

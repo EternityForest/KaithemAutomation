@@ -142,6 +142,7 @@ class PluginLoader:
         self.plugin_name: str = plugin
         "Fully qualified name of the plugin"
 
+        _full_plugin_name = plugin
         _package, plugin = packages.parse_plugin_name(plugin)
 
         with open(
@@ -165,11 +166,8 @@ class PluginLoader:
         p1 = os.path.join(p, "plugin.wasm")
         p2 = os.path.join(p, "plugin.debug.wasm")
 
-        self.schema: dict[str, Any] | None = None
-
-        if os.path.exists(os.path.join(p, "schema.json")):
-            with open(os.path.join(p, "schema.json"), "rb") as f:
-                self.schema = json.load(f)
+        self.schema: dict[str, Any] = packages.get_package_store(
+        ).get_plugin_schema(_full_plugin_name)
 
         if os.path.exists(p2):
             if not os.path.exists(p1) or os.path.getmtime(

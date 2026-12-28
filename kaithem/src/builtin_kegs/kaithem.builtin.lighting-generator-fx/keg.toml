@@ -15,3 +15,119 @@ title = "Gradient Generator"
 name = "function-eval"
 type = "kaithem.chandler.lighting-generator"
 title = "Function Eval"
+
+[[plugins.parameters]]
+name = "red"
+type = "string"
+title = "Red"
+default = ""
+
+[[plugins.parameters]]
+name = "green"
+type = "string"
+title = "Green"
+default = ""
+
+[[plugins.parameters]]
+name = "blue"
+type = "string"
+title = "Blue"
+default = ""
+
+[[plugins.parameters]]
+name = "white"
+type = "string"
+title = "White"
+default = ""
+
+[[plugins.parameters]]
+name = "neutral_white"
+type = "string"
+title = "Neutral White"
+default = ""
+
+[[plugins.parameters]]
+name = "warm_white"
+type = "string"
+title = "Warm White"
+default = ""
+
+[[plugins.parameters]]
+name = "cool_white"
+type = "string"
+title = "Cool White"
+default = ""
+
+[[plugins.parameters]]
+name = "amber"
+type = "string"
+title = "Amber"
+default = ""
+
+[[plugins.parameters]]
+name = "lime"
+type = "string"
+title = "Lime"
+default = ""
+
+[[plugins.parameters]]
+name = "uv"
+type = "string"
+title = "UV"
+default = ""
+
+[[plugins.parameters]]
+name = "x"
+type = "string"
+title = "X"
+default = ""
+
+[[plugins.parameters]]
+name = "y"
+type = "string"
+title = "Y"
+default = ""
+
+[[plugins.parameters]]
+name = "z"
+type = "string"
+title = "Z"
+default = ""
+
+
+[[plugins]]
+name = "flicker-generator"
+type = "kaithem.chandler.lighting-generator"
+title = "Flicker Generator"
+
+[[plugins.parameters]]
+name = "amount"
+type = "number"
+title = "Flicker Amount"
+description = "How strongly flicker drives the alpha channel. 0 is steady, 1 is the full blend-mode flicker depth."
+default = 1.0
+
+[[plugins.parameters]]
+name = "gustiness"
+type = "number"
+title = "Gustiness"
+default = 0.17
+
+[[plugins.parameters]]
+name = "lowpass"
+type = "number"
+title = "Lowpass"
+default = 0.19
+
+[[plugins.parameters]]
+name = "topple_chance"
+type = "number"
+title = "Windiness"
+description = "Chance per frame for a fixture to topple (dip in brightness)."
+default = 0.07
+
+[[plugins.parameters]]
+name = "agility"
+type = "number"
+title = "Flame Agility"
+default = 0.02

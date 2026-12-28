@@ -142,7 +142,12 @@ async def _proxy(board, method, path, body=None):
     def call():
         return board.client.request(method, path, body)
 
-    code, payload = await quart.utils.run_sync(call)()
+    try:
+        code, payload = await quart.utils.run_sync(call)()
+    except (ConnectionError, FileNotFoundError, OSError, TimeoutError) as e:
+        # Engine down/restarting: JSON 503, not a traceback page. The
+        # supervisor respawns it; the UI retries via refresh pushes.
+        return quart.jsonify({"error": f"engine unavailable: {e}"}), 503
     return quart.jsonify(payload), code
 
 

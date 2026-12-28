@@ -103,6 +103,26 @@ def test_supervisor_live_board():
         assert code == 200
         assert preset["channels"]["vox"]["fader_db"] == -12.0
 
+        # Structural change: add a channel via the supervisor path
+        # (engine restart with the new preset as desired state).
+        board._dispatch(["addChannel", "keys2", 2])
+
+        def wait_running(name):
+            end = time.time() + 60
+            while time.time() < end:
+                if board.channel_status.get(name) == "running":
+                    return True
+                time.sleep(0.25)
+            return False
+
+        assert wait_running("keys2"), f"keys2 never ran: {board.channel_status}"
+        assert "keys2_in" in " ".join(p.name for p in client.get_ports())
+        # Original channel survived the restart with its fader.
+        assert wait_running("vox")
+        code, preset = board.client.get("/preset")
+        assert preset["channels"]["vox"]["fader_db"] == -12.0
+        assert "keys2" in preset["channels"]
+
         client.deactivate()
         client.close()
     finally:

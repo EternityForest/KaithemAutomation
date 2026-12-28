@@ -82,7 +82,12 @@ impl Engine {
         if self.control.is_none() {
             let rate = probe_sample_rate(&self.board_name)?;
             self.sample_rate = Some(rate);
-            let config = leyline::Config::new(rate, 8192);
+            let mut config = leyline::Config::new(rate, 8192);
+            // App IO counts come from the layout (sum of channel widths
+            // + send destinations); Leyline defaults (2) reject any
+            // board with more than one stereo channel.
+            config.input_channels = layout.total_inputs.max(1);
+            config.output_channels = layout.total_outputs.max(1);
             let (control, audio) = leyline::new::<GNode>(config).map_err(|e| e.to_string())?;
             self.control = Some(control);
             let jack = JackEngine::start(
@@ -415,9 +420,24 @@ fn lin_to_db(x: f32) -> f32 {
 /// (Leyline needs the rate before activation; JACK itself is the
 /// only authority.)
 fn probe_sample_rate(board_name: &str) -> Result<u32, String> {
-    let probe_name = format!("{}_probe", board_name);
-    let (client, _status) =
-        jack::Client::new(&probe_name, jack::ClientOptions::NO_START_SERVER)
-            .map_err(|e| format!("jack probe: {e}"))?;
-    Ok(client.sample_rate())
+    // During supervisor restarts the previous client may still be
+    // tearing down in PipeWire, making jack_get_sample_rate return
+    // -1 (4294967295 as u32). Retry briefly and validate the range
+    // Leyline accepts instead of propagating garbage.
+    let mut last_err = String::new();
+    for attempt in 0..20 {
+        let probe_name = format!("{}_probe{}", board_name, attempt);
+        match jack::Client::new(&probe_name, jack::ClientOptions::NO_START_SERVER) {
+            Ok((client, _status)) => {
+                let sr = client.sample_rate();
+                if (8_000..=192_000).contains(&sr) {
+                    return Ok(sr);
+                }
+                last_err = format!("probe sample rate {sr} out of range");
+            }
+            Err(e) => last_err = format!("jack probe: {e}"),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    Err(last_err)
 }

@@ -6,6 +6,17 @@ export interface AudioDevice {
   default_samplerate: string;
 }
 
+/** One JACK source audio port the Moonshine engine can auto-connect to. */
+export interface JackPort {
+  name: string;
+}
+
+/** One Moonshine streaming model offered by the server. */
+export interface MoonshineModel {
+  slug: string;
+  label: string;
+}
+
 /** One text to speech model offered by the TTS plugin. */
 export interface TtsModel {
   name: string;
@@ -19,8 +30,8 @@ export interface KeywordMapping {
 
 export interface VoiceState {
   title: string;
-  device_name: string;
-  backend: string;
+  jack_input: string;
+  moonshine_model: string;
   wake_phrase: string;
   wake_timeout: number;
   agent_id: string;
@@ -34,8 +45,8 @@ export interface VoiceState {
 
 export type VoiceConfigPatch = Partial<{
   title: string;
-  device_name: string;
-  backend: string;
+  jack_input: string;
+  moonshine_model: string;
   wake_phrase: string;
   wake_timeout: number | string;
   agent_id: string;
@@ -52,9 +63,9 @@ export interface NumericLimit {
   default: number;
 }
 
-/** Backends and numeric limits, so the console has one source of truth. */
+/** Moonshine models and numeric limits, so the console has one source of truth. */
 export interface VoiceMeta {
-  backends: string[];
+  moonshine_models: MoonshineModel[];
   wake_timeout: NumericLimit;
   output_tokens: NumericLimit;
   tts_models: TtsModel[];
@@ -155,9 +166,9 @@ function apiBase(module: string, resource: string): string {
   return `/voice-agent/api/${m}/${r}`;
 }
 
-export async function listDevices(): Promise<AudioDevice[]> {
+export async function listDevices(): Promise<JackPort[]> {
   const resp = await fetch("/voice-agent/api/devices");
-  const data = await checkedJson<{ devices: AudioDevice[] }>(resp);
+  const data = await checkedJson<{ devices: JackPort[] }>(resp);
   return data.devices;
 }
 

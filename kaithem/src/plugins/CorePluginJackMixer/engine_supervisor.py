@@ -240,12 +240,26 @@ class RustMixingBoard:
                 return
             try:
                 self._start_locked()
-            except Exception:
+            except Exception as e:
                 log.exception("mixer engine start failed")
-                self._push_status_all("engine failed to start")
+                self._push_status_all(
+                    f"engine failed to start: {e} (log: {self.rest_path}.log)"
+                )
                 self._schedule_restart()
 
-    def _start_locked(self):
+    def _start_locked(self, preset: dict | None = None):
+        if getattr(self, "_starting", False):
+            return
+        if self.proc is not None and self.proc.poll() is None:
+            return
+        self._starting = True
+        try:
+            self._start_locked_inner(preset)
+        finally:
+            self._starting = False
+
+    def _start_locked_inner(self, preset: dict | None = None):
+        self._effect_types_cache = None
         # Telemetry listener (engine connects to us).
         try:
             os.unlink(self.tlm_path)
@@ -261,18 +275,23 @@ class RustMixingBoard:
             os.unlink(self.rest_path)
         except FileNotFoundError:
             pass
+        # Engine output goes to a per-board log file: an undrained
+        # PIPE deadlocks the engine once JACK/lilv warnings fill it.
+        log_path = self.rest_path + ".log"
+        log_file = open(log_path, "ab", buffering=0)  # noqa: SIM115 - deliberately long-lived
+        self._engine_log_file = log_file
         self.proc = subprocess.Popen(
             self._engine_cmd(),
-            stdout=subprocess.PIPE,
+            stdout=log_file,
             stderr=subprocess.STDOUT,
-            text=True,
+            start_new_session=True,
         )
         # Wait for health (catalog load can take seconds).
         deadline = time.time() + 60
         while time.time() < deadline:
             if self.proc.poll() is not None:
                 raise RuntimeError(
-                    f"engine exited early rc={self.proc.returncode}"
+                    f"engine exited early rc={self.proc.returncode} (see {log_path})"
                 )
             try:
                 code, _ = self.client.get("/health")
@@ -294,14 +313,23 @@ class RustMixingBoard:
         )
         self.tlm_thread.start()
 
-        # Load current channels (translated if legacy resourcedata).
-        preset = self._initial_preset()
+        # Apply the desired preset (explicit or the stored initial one).
+        if preset is None:
+            preset = self._desired_preset()
         self._apply_preset(preset)
         self.restart_count = 0
         for name in self.channels:
             self._push_status(name, "running")
         self.send_state()
         log.info("mixer engine started", board=self.key)
+
+    def _desired_preset(self) -> dict:
+        """The preset the engine should run: last applied/intended
+        preset if we have one, else the stored initial preset."""
+        existing = getattr(self, "_desired", None)
+        if existing is not None:
+            return existing
+        return self._initial_preset()
 
     def _schedule_restart(self):
         if not self.running:
@@ -316,8 +344,11 @@ class RustMixingBoard:
                 if self.running:
                     try:
                         self._start_locked()
-                    except Exception:
+                    except Exception as e:
                         log.exception("mixer engine restart failed")
+                        self._push_status_all(
+                            f"engine restart failed: {e} (log: {self.rest_path}.log)"
+                        )
                         self._schedule_restart()
 
         threading.Thread(target=later, daemon=True).start()
@@ -372,7 +403,10 @@ class RustMixingBoard:
         code, body = self.client.post("/preset", preset)
         if code != 200:
             raise RuntimeError(f"engine rejected preset: {code} {body}")
+        self._desired = preset
         self._sync_channel_dicts(preset)
+        for name in self.channels:
+            self._push_status(name, "running")
 
     def _sync_channel_dicts(self, preset: dict):
         new_channels = preset.get("channels", {})
@@ -393,7 +427,7 @@ class RustMixingBoard:
             # handler only writes to engine, which is idempotent).
             try:
                 self.channel_tags[name].fader.value = float(
-                    ch.get("fader_db", -60)
+                    max(ch.get("fader_db", -60), -60)
                 )
             except Exception:
                 pass
@@ -591,6 +625,10 @@ class RustMixingBoard:
         return "midi" not in low and "alsa" not in low
 
     def _legacy_effect_types(self) -> dict:
+        # Catalog is static per engine process; transform once.
+        cached = getattr(self, "_effect_types_cache", None)
+        if cached is not None:
+            return cached
         """Manifest-derived templates in the legacy shape for the old UI."""
         templates: dict[str, Any] = {
             "fader": {
@@ -641,7 +679,8 @@ class RustMixingBoard:
         try:
             code, body = self.client.get("/effects")
         except OSError:
-            return templates
+            self._effect_types_cache = templates
+        return templates
         if code != 200 or not isinstance(body, dict):
             return templates
         for eff in body.get("effects", []):
@@ -874,24 +913,27 @@ class RustMixingBoard:
         self.send_channels()
 
     def _structural_change(self, mutate):
-        """Channel add/remove changes app IO counts: restart engine."""
+        """Channel add/remove changes app IO counts: restart engine
+        with the mutated preset as the desired state."""
         preset = self._current_preset()
         mutate(preset)
+        self._desired = preset
+        self._sync_channel_dicts(preset)
+        for name in self.channels:
+            self._push_status(name, "restarting")
+        self.send_channels()
         self._restart_with_preset(preset)
 
     def _restart_with_preset(self, preset: dict):
-        self._stop_process()
-        self._apply_preset_after_start(preset)
-
-    def _apply_preset_after_start(self, preset: dict):
         with self.lock:
+            self._desired = preset
             try:
-                self._start_locked()
-                # _start_locked applied initial preset; re-apply ours.
-                self._apply_preset(preset)
-                self.send_state()
+                self._stop_process()
+                self._start_locked(preset)
             except Exception:
                 log.exception("engine restart failed")
+                for name in self.channels:
+                    self._push_status(name, "restart failed (retrying)")
                 self._schedule_restart()
 
     def _current_preset(self) -> dict:
@@ -1044,14 +1086,24 @@ class RustMixingBoard:
     def _stop_process(self):
         if self.proc and self.proc.poll() is None:
             try:
-                self.proc.terminate()
+                os.killpg(os.getpgid(self.proc.pid), 15)  # SIGTERM group
                 self.proc.wait(timeout=5)
             except Exception:
                 try:
-                    self.proc.kill()
+                    os.killpg(os.getpgid(self.proc.pid), 9)  # SIGKILL group
                 except Exception:
-                    pass
+                    try:
+                        self.proc.kill()
+                    except Exception:
+                        pass
         self.proc = None
+        log_file = getattr(self, "_engine_log_file", None)
+        if log_file is not None:
+            try:
+                log_file.close()
+            except Exception:
+                pass
+            self._engine_log_file = None
         if self.tlm_server is not None:
             try:
                 self.tlm_server.close()

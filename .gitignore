@@ -56,3 +56,6 @@ docker/cwd:/
 # Rust audio-graph build artifacts
 crates/audio-graph/target/
 crates/audio-graph/python/audio_graph/*.so
+# Rust moonshine-stt (voice agent) build artifacts
+crates/moonshine-stt/target/
+crates/moonshine-stt/python/moonshine_stt/*.so

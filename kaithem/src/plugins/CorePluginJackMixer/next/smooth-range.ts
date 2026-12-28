@@ -30,6 +30,13 @@ export class SmoothRange extends LitElement {
     }
   }
 
+  override firstUpdated(): void {
+    // Adopt the initial value immediately (trySetValue's server-push
+    // path is throttled for later external changes).
+    this.viewValue = this.value;
+    this.requestUpdate();
+  }
+
   private trySetValue(newValue: number): void {
     if (this.bgWorker) {
       clearTimeout(this.bgWorker);

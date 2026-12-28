@@ -1,0 +1,22 @@
+[build-system]
+requires = ["maturin>=1.8,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "moonshine-stt"
+version = "0.1.0"
+description = "Kaithem voice agent recognizer: Moonshine streaming STT over JACK"
+requires-python = ">=3.12"
+license = { text = "GPL-3.0-or-later" }
+authors = [{ name = "KaithemAutomation contributors" }]
+
+[tool.maturin]
+module-name = "moonshine_stt._moonshine_stt"
+bindings = "pyo3"
+manifest-path = "Cargo.toml"
+features = ["python"]
+python-source = "python"
+# The prebuilt Moonshine/ONNX Runtime libraries are copied by build.rs
+# into python/moonshine_stt/_native/ and shipped as package data via
+# python-source (maturin's `include` drops files whose SONAME matches a
+# DT_NEEDED entry). The extension finds them via $ORIGIN/_native.

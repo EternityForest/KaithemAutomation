@@ -1951,6 +1951,179 @@ def test_lighting_value_gradient_with_nonexistent_value():
         assert tagpoints.Tag("/test3").value == 60
 
 
+def test_lighting_generator_typed_parameters():
+    import wasm_kegs.packages
+    from kaithem.src.chandler import generator_plugins
+    from kaithem.src.kegs import package_store
+
+    flicker = "kaithem.builtin.lighting-generator-fx:flicker-generator"
+    parameters = package_store.get_plugin_parameters(flicker)
+    by_name = {p["name"]: p for p in parameters}
+
+    # No channel-count "group" parameter: flicker groups are
+    # derived from fixture IDs only.
+    assert set(by_name) == {
+        "amount",
+        "gustiness",
+        "lowpass",
+        "topple_chance",
+        "agility",
+    }
+    assert all(p["type"] == "number" for p in parameters)
+    assert by_name["amount"]["default"] == 1.0
+    assert by_name["gustiness"]["default"] == 0.17
+    assert by_name["lowpass"]["default"] == 0.19
+    assert by_name["topple_chance"]["default"] == 0.07
+    assert by_name["agility"]["default"] == 0.02
+
+    function_eval = (
+        "kaithem.builtin.lighting-generator-fx:function-eval"
+    )
+    eval_parameters = package_store.get_plugin_parameters(function_eval)
+    assert eval_parameters
+    assert all(p["type"] == "string" for p in eval_parameters)
+    assert all(p["default"] == "" for p in eval_parameters)
+    assert "green" in {p["name"] for p in eval_parameters}
+    assert "neutral_white" in {p["name"] for p in eval_parameters}
+
+    # The schema served to config editors is generated from the
+    # declared parameters.
+    schema = package_store.get_plugin_schema(flicker)
+    amount = schema["properties"]["amount"]
+    assert amount["type"] == "number"
+    assert amount["default"] == 1.0
+    assert amount["title"] == "Flicker Amount"
+
+    listed = {
+        g["full_name"]: g for g in generator_plugins.lighting_generators
+    }
+    assert (
+        listed[flicker]["schema"]["properties"]["amount"]["type"]
+        == "number"
+    )
+    assert (
+        listed[function_eval]["schema"]["properties"]["green"]["type"]
+        == "string"
+    )
+
+    normalize = wasm_kegs.packages.normalize_plugin_config
+
+    # Defaults are filled in, numeric strings coerced, unknown
+    # legacy keys preserved.
+    assert normalize({}, parameters)["amount"] == 1.0
+    assert normalize({"amount": "0.25"}, parameters)["amount"] == 0.25
+    coerced = normalize({"amount": 2}, parameters)["amount"]
+    assert coerced == 2.0
+    assert isinstance(coerced, float)
+    assert normalize({"obsolete": 1}, parameters)["obsolete"] == 1
+
+    for bad in (
+        {"amount": True},
+        {"amount": "loud"},
+        {"amount": float("inf")},
+        {"amount": None},
+    ):
+        with pytest.raises(ValueError):
+            normalize(bad, parameters)
+
+    with pytest.raises(ValueError):
+        normalize({"green": 120}, eval_parameters)
+
+    validate = wasm_kegs.packages.validate_parameter_definitions
+    with pytest.raises(ValueError):
+        validate([{"name": "x", "type": "boolean", "default": True}])
+    with pytest.raises(ValueError):
+        validate([{"name": "x", "type": "number"}])
+    with pytest.raises(ValueError):
+        validate(
+            [
+                {"name": "x", "type": "number", "default": 1},
+                {"name": "x", "type": "string", "default": ""},
+            ]
+        )
+    with pytest.raises(ValueError):
+        validate([{"name": "x", "type": "number", "default": True}])
+    with pytest.raises(ValueError):
+        validate([{"name": "x", "type": "string", "default": 1}])
+
+
+def test_lighting_value_flicker_generator():
+    from kaithem.src import tagpoints
+    from kaithem.src.chandler import core
+
+    flicker = "kaithem.builtin.lighting-generator-fx:flicker-generator"
+
+    with TempGroup() as s:
+        with TempGroup() as s2:
+            s.priority = 10
+            s2.priority = 65
+
+            # Lower layer: steady values.
+            s.cues["default"].set_value_immediate(
+                "default", "/test1", "value", 50
+            )
+            s.cues["default"].set_value_immediate(
+                "default", "/test2", "value", 60
+            )
+            s.cues["default"].set_value_immediate(
+                "default", "/test3", "value", 70
+            )
+
+            # Upper flicker layer. /test2 is missing (auto), so it
+            # must stay transparent and let the lower layer show.
+            s2.cues["default"].set_value_immediate(
+                "default", "/test1", "value", 200
+            )
+            s2.cues["default"].set_value_immediate(
+                "default", "/test2", "value", -1000001
+            )
+            s2.cues["default"].set_value_immediate(
+                "default", "/test3", "value", 200
+            )
+            x = s2.cues["default"].get_effect_by_id("default")
+            assert x
+            x["type"] = flicker
+            # Amount 0: perfectly steady, fully opaque constants.
+            x["config"] = {"amount": 0}
+
+            s2.lighting_manager.refresh()
+
+            core.wait_frame()
+            core.wait_frame()
+
+            assert tagpoints.Tag("/test1").value == 200
+            assert tagpoints.Tag("/test2").value == 60
+            assert tagpoints.Tag("/test3").value == 200
+
+            # Amount 1 with eager toppling: present channels dip
+            # below their constant value as alpha flickers, while
+            # the missing channel never stops showing the layer
+            # below.
+            x["config"] = {
+                "amount": 1.0,
+                "topple_chance": 0.5,
+                "gustiness": 0.5,
+            }
+            s2.lighting_manager.refresh()
+
+            core.wait_frame()
+            core.wait_frame()
+
+            saw_dip = False
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                core.wait_frame()
+                assert tagpoints.Tag("/test2").value == 60
+                if (
+                    tagpoints.Tag("/test1").value != 200
+                    or tagpoints.Tag("/test3").value != 200
+                ):
+                    saw_dip = True
+                    break
+
+            assert saw_dip
+
+
 async def test_lighting_value_gradient_fixtures():
     from kaithem.src.chandler import (
         core,

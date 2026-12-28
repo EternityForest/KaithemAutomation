@@ -1,9 +1,10 @@
 import json
+import math
 import os
 import threading
 import tomllib
 import zipfile
-from typing import Any
+from typing import Any, TypedDict
 
 _local = threading.local()
 
@@ -23,6 +24,146 @@ def parse_plugin_name(plugin: str) -> tuple[str, str]:
     package = ":".join(x[:-1])
 
     return package, plugin
+
+
+class PluginParameterDefinition(TypedDict):
+    name: str
+    type: str
+    title: str
+    description: str
+    default: str | float
+
+
+PARAMETER_TYPES = frozenset({"string", "number"})
+
+
+def validate_parameter_definitions(
+    parameters: Any,
+) -> list[dict[str, Any]]:
+    """Validate ``[[plugins.parameters]]`` entries from keg.toml.
+
+    Each definition must have a unique ``name``, a ``type`` of
+    ``"string"`` or ``"number"``, and a ``default`` matching that type.
+    ``title`` defaults to the name and ``description`` to "".
+    """
+    if parameters is None:
+        return []
+
+    if not isinstance(parameters, list):
+        raise ValueError("Plugin parameters must be a list of tables")
+
+    validated: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    for parameter in parameters:
+        if not isinstance(parameter, dict):
+            raise ValueError("Plugin parameter must be a table")
+
+        name = parameter.get("name")
+        param_type = parameter.get("type")
+
+        if not isinstance(name, str) or not name:
+            raise ValueError("Plugin parameter must have a name")
+        if name in seen:
+            raise ValueError(f"Duplicate plugin parameter: {name}")
+        seen.add(name)
+
+        if param_type not in PARAMETER_TYPES:
+            raise ValueError(
+                f"Parameter {name}: type must be one of "
+                f"{sorted(PARAMETER_TYPES)}, got {param_type!r}"
+            )
+
+        if "default" not in parameter:
+            raise ValueError(f"Parameter {name}: missing default")
+
+        default = parameter["default"]
+        if param_type == "number":
+            if isinstance(default, bool) or not isinstance(
+                default, (int, float)
+            ):
+                raise ValueError(f"Parameter {name}: default must be a number")
+            default = float(default)
+            if not math.isfinite(default):
+                raise ValueError(f"Parameter {name}: default must be finite")
+        elif not isinstance(default, str):
+            raise ValueError(f"Parameter {name}: default must be a string")
+
+        title = parameter.get("title", name)
+        description = parameter.get("description", "")
+        if not isinstance(title, str):
+            raise ValueError(f"Parameter {name}: title must be a string")
+        if not isinstance(description, str):
+            raise ValueError(
+                f"Parameter {name}: description must be a string"
+            )
+
+        validated.append(
+            {
+                "name": name,
+                "type": param_type,
+                "title": title,
+                "description": description,
+                "default": default,
+            }
+        )
+
+    return validated
+
+
+def normalize_plugin_config(
+    config: dict[str, Any] | None, parameters: Any
+) -> dict[str, Any]:
+    """Fill defaults and coerce values for typed plugin parameters.
+
+    Unknown config keys are preserved so older cues carrying obsolete
+    keys keep loading; only declared parameters are validated.
+    """
+    validated = validate_parameter_definitions(parameters)
+    normalized: dict[str, Any] = dict(config or {})
+
+    for parameter in validated:
+        name = parameter["name"]
+
+        if name not in normalized:
+            normalized[name] = parameter["default"]
+            continue
+
+        value = normalized[name]
+        if parameter["type"] == "number":
+            if isinstance(value, bool):
+                raise ValueError(f"Parameter {name} must be a number")
+            try:
+                number = float(value)
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError(
+                    f"Parameter {name} must be a number, got {value!r}"
+                ) from None
+            if not math.isfinite(number):
+                raise ValueError(f"Parameter {name} must be a finite number")
+            normalized[name] = number
+        elif not isinstance(value, str):
+            raise ValueError(f"Parameter {name} must be a string")
+
+    return normalized
+
+
+def plugin_parameters_to_schema(parameters: Any) -> dict[str, Any]:
+    """Build the JSON Schema served to config editors from parameters."""
+    properties: dict[str, Any] = {}
+
+    for parameter in validate_parameter_definitions(parameters):
+        prop: dict[str, Any] = {
+            "type": parameter["type"],
+            "title": parameter["title"],
+            "default": parameter["default"],
+        }
+        if parameter["description"]:
+            prop["description"] = parameter["description"]
+        properties[parameter["name"]] = prop
+
+    return {"type": "object", "properties": properties}
+
 
 
 default_package_store_dir = os.environ.get(
@@ -113,33 +254,47 @@ class PackageStore:
 
         raise RuntimeError(f"Could not find package {package}")
 
-    def get_plugin_schema(self, plugin) -> dict[str, Any]:
-        plugin_dir = self.find_plugin(plugin)
-
-        if not os.path.exists(os.path.join(plugin_dir, "schema.json")):
-            return {}
-
-        with open(os.path.join(plugin_dir, "schema.json"), "rb") as f:
-            return json.load(f)
-
-    def find_plugin(self, plugin) -> str:
-        package, plugin = parse_plugin_name(plugin)
+    def _get_plugin_entry(
+        self, plugin: str
+    ) -> tuple[str, dict[str, Any]]:
+        package, plugin_name = parse_plugin_name(plugin)
         packagedir = self.ensure_package(package)
 
         with open(os.path.join(packagedir, "keg.toml"), "rb") as f:
             manifest = tomllib.load(f)
 
-        pl = manifest["plugins"]
-        pm = None
-        for i in pl:
-            if i["name"] == plugin:
-                pm = i
-                break
+        for entry in manifest["plugins"]:
+            if entry["name"] == plugin_name:
+                plugin_dir = os.path.join(
+                    packagedir, entry.get("path", "plugins/" + entry["name"])
+                )
+                return plugin_dir, entry
 
-        if pm is None:
-            raise RuntimeError(f"Plugin {plugin} not found in keg.toml")
+        raise RuntimeError(f"Plugin {plugin_name} not found in keg.toml")
 
-        plugin_path = os.path.join(
-            packagedir, pm.get("path", "plugins/" + pm["name"])
-        )
-        return plugin_path
+    def get_plugin_parameters(self, plugin: str) -> list[dict[str, Any]]:
+        _, entry = self._get_plugin_entry(plugin)
+        return validate_parameter_definitions(entry.get("parameters"))
+
+    def get_plugin_schema(self, plugin) -> dict[str, Any]:
+        plugin_dir, entry = self._get_plugin_entry(plugin)
+
+        schema: dict[str, Any] = {}
+        schema_path = os.path.join(plugin_dir, "schema.json")
+        if os.path.exists(schema_path):
+            with open(schema_path, "rb") as f:
+                schema = json.load(f)
+
+        if entry.get("parameters") is None:
+            return schema
+
+        generated = plugin_parameters_to_schema(entry["parameters"])
+        properties = {
+            **schema.get("properties", {}),
+            **generated["properties"],
+        }
+        return {**schema, **generated, "properties": properties}
+
+    def find_plugin(self, plugin) -> str:
+        plugin_dir, _ = self._get_plugin_entry(plugin)
+        return plugin_dir

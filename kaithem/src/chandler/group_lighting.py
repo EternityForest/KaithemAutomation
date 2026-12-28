@@ -206,21 +206,51 @@ class GroupLightingManager:
             v = self.cached_values_raw_by_effect[i]
 
             if i in self.generators_by_effect:
-                p = self.generators_by_effect[i].process(
+                values, alphas = self.generators_by_effect[i].process(
                     time.time() - self.cue_start_time
                 )
                 gen = self.generators_by_effect[i]
                 for j in gen.precomputed_mappings:
                     m = gen.precomputed_mappings[j]
                     if j not in v.values:
-                        if i not in universes_cache:
+                        if j not in universes_cache:
                             continue
                         v.values[j] = numpy.zeros(
-                            len(universes_cache[i].values)
+                            len(universes_cache[j].values)
+                        )
+                        v.alphas[j] = numpy.zeros(
+                            len(universes_cache[j].values)
                         )
 
-                    v.values[j][m[0]] = p[m[1]]
-                    v.alphas[j][m[0]] = 1.0
+                    if j not in v.alphas:
+                        v.alphas[j] = numpy.zeros(len(v.values[j]))
+
+                    v.values[j][m[0]] = values[m[1]]
+                    # Alpha 0 is transparent: update_from() leaves
+                    # whatever is below this layer unchanged.
+                    v.alphas[j][m[0]] = alphas[m[1]]
+
+                    # Mirror the generator output into the flattened
+                    # cache, including alpha 0. update_from() only
+                    # copies alpha>0 channels, so a channel that
+                    # becomes transparent (missing input, flicker
+                    # dip) would otherwise keep the stale opaque
+                    # value already in the cache from a previous
+                    # frame or from the pre-generator direct phase.
+                    # The generator is authoritative for the
+                    # channels it controls within this group.
+                    if (
+                        j not in op.values
+                        or len(op.values[j]) != len(v.values[j])
+                    ):
+                        op.values[j] = numpy.zeros(len(v.values[j]))
+                    if (
+                        j not in op.alphas
+                        or len(op.alphas[j]) != len(v.values[j])
+                    ):
+                        op.alphas[j] = numpy.zeros(len(v.values[j]))
+                    op.values[j][m[0]] = values[m[1]]
+                    op.alphas[j][m[0]] = alphas[m[1]]
             op.update_from(v)
 
         return self.fading_from_flattened.fade_in(op, fp, universes_cache)

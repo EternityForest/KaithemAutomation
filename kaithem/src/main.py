@@ -88,6 +88,7 @@ def initialize(config: dict[str, Any] | None = None):
         "argon2",
         "kaithem.src.jackmanager",
         "stream_zip",
+        "pydantic",
     ]:
         import_in_thread(i)
     time.sleep(0.1)

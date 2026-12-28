@@ -21,19 +21,26 @@ def test_plugin():
     with ps:
         p = Loader("kaithem.builtin.lighting-generator-fx:function-eval", {})
 
+        # Only green (typecode 2) has an expression.
         p.call_plugin("set_config", b'{"green": "60*2"}')
-        # Ten green lights
-        for i in range(10):
+
+        # Channel layout (typecode, input value):
+        #   0..7  green, missing -> expression value 120, opaque
+        #   8     blue,  missing, no expression -> transparent
+        #   9     green, explicit 42 -> passed through, opaque
+        channels = [(2, -1000_001)] * 8 + [(3, -1000_001), (2, 42)]
+
+        for i, (typecode, value) in enumerate(channels):
             pl = wasm_kegs.Payload(b"")
             pl.write_i64(i)  # ch num
             pl.write_i64(i)  # fixture
-            pl.write_i64(2)  # g
+            pl.write_i64(typecode)
             pl.write_bytes(b"")  # Extra data
             p.call_plugin("set_channel_metadata", pl.data)
 
             pl = wasm_kegs.Payload(b"")
             pl.write_i64(i)  # ch num
-            pl.write_f32(-1000_001)  # g
+            pl.write_f32(value)
             p.call_plugin("set_input_values", pl.data)
 
         pl = wasm_kegs.Payload(b"")
@@ -50,16 +57,17 @@ def test_plugin():
 
         x = p.call_plugin("process", pl.data)
 
+        # Output is N values followed by N alphas.
         pl = wasm_kegs.Payload(x)
-        ctr = 0
-
+        outputs = []
         while pl.data:
-            expected = 60 * 2
-            x = pl.read_f32()
-            # print(f"Expected: {expected} Got: {x} {ctr}")
+            outputs.append(pl.read_f32())
 
-            assert abs(x - expected) < 0.0001
-            ctr += 1
+        assert len(outputs) == 20
+        values, alphas = outputs[:10], outputs[10:]
+
+        assert values == [120.0] * 8 + [0.0, 42.0]
+        assert alphas == [1.0] * 8 + [0.0, 1.0]
 
 
 if __name__ == "__main__":
