@@ -36,22 +36,26 @@
   align-items: center;
 }
 
-.mixer-channel-head buttton{
+.mixer-channel-head button{
   max-width: 12rem;
+  min-width: 0;
   text-overflow: ellipsis;
   overflow: clip;
 }
 .mixer-channel-head strong {
   font-size: 1.05em;
   margin-right: 0.25rem;
+  border: none;
 }
 .mixer-channel-head small {
   opacity: 0.75;
   margin-right: auto;
+  border: none;
 }
 
 .mixer-channel-foot button{
   max-width: 12rem;
+  min-width: 0;
   text-overflow: ellipsis;
   overflow: clip;
 }
@@ -74,6 +78,12 @@
   align-items: center;
   cursor: pointer;
   font-weight: 600;
+}
+.mixer-effect summary.tool-bar button {
+  max-width: 12rem;
+  min-width: 0;
+  text-overflow: ellipsis;
+  overflow: clip;
 }
 .mixer-effect-id {
   font-family: monospace;
@@ -307,4 +317,16 @@
   opacity: 0.75;
   font-size: 0.85em;
   margin-bottom: 0;
+}
+
+/*hacks*/
+.tool-bar label smooth-range input{
+  height: calc(var(--control-height) - 3px);
+  border:none;
+}
+
+smooth-range{
+  display: contents;
+  height: calc(var(--control-height) - 3px);
+  border:none;
 }

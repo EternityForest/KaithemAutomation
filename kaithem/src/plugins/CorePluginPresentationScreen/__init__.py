@@ -202,7 +202,6 @@ class ScreenRuntimeState:
         crossfade: float = 0.0,
         volume: float | None = None,
         slide: int = 0,
-        loop_forever: bool = False,
         loops: int = 1,
         start: float = 0.0,
         speed: float = 1.0,
@@ -212,7 +211,10 @@ class ScreenRuntimeState:
         ``"__default__"`` restores the default state.  An existing
         ``.pptx`` in this screen's content folder becomes a pptx
         state; anything else becomes a url state (absolute URLs and
-        server-relative paths pass through untouched).
+        server-relative paths pass through untouched).  ``loops`` is
+        how many times to repeat the media (1 = once, 0 = forever);
+        whether to loop forever is decided by the calling media
+        command, screens only receive the count.
         """
         target = (file_or_url or "").strip()
         if not target:
@@ -250,10 +252,11 @@ class ScreenRuntimeState:
             }
             if volume is not None:
                 state["volume"] = self.volume
-            if loop_forever:
-                state["loop_forever"] = True
-            elif loops and int(loops) > 1:
-                state["loops"] = int(loops)
+            loop_count = 1 if loops is None else int(loops)
+            if loop_count <= 0:
+                state["loops"] = 0  # forever
+            elif loop_count > 1:
+                state["loops"] = loop_count
             if start:
                 state["start"] = float(start)
             if speed and float(speed) != 1.0:
@@ -618,14 +621,15 @@ def _parse_url_state(raw: dict[str, Any]) -> dict[str, Any]:
             if isinstance(val, bool) or not isinstance(val, (int, float)):
                 raise ValueError(f"{key} must be a number")
             state[key] = float(val)
-    if raw.get("loop_forever"):
-        state["loop_forever"] = True
-    elif raw.get("loops") is not None:
+    if raw.get("loops") is not None:
         loops = raw["loops"]
         if isinstance(loops, bool) or not isinstance(loops, (int, float)):
             raise ValueError("loops must be a number")
-        if int(loops) > 1:
-            state["loops"] = int(loops)
+        loop_count = int(loops)
+        if loop_count <= 0:
+            state["loops"] = 0  # forever
+        elif loop_count > 1:
+            state["loops"] = loop_count
     screen = raw.get("screen")
     if isinstance(screen, dict):
         mod = screen.get("module")
@@ -875,7 +879,7 @@ def play_media(
     crossfade: float = 0.0,
     volume: float | None = None,
     slide: int = 0,
-    loop_forever: bool = False,
+    loops: int = 1,
 ) -> dict[str, Any]:
     """Play media on a screen addressed by global screen_id.
 
@@ -891,7 +895,7 @@ def play_media(
         crossfade=crossfade,
         volume=volume,
         slide=slide,
-        loop_forever=loop_forever,
+        loops=loops,
     )
 
 
@@ -1201,7 +1205,7 @@ async def presentation_play_by_id(screen_id: str):
             crossfade=float(body.get("crossfade") or 0),
             volume=body.get("volume"),
             slide=int(body.get("slide") or 0),
-            loop_forever=bool(body.get("loop_forever")),
+            loops=int(body["loops"]) if body.get("loops") is not None else 1,
         )
     except KeyError:
         return quart.jsonify({"error": "screen_not_found"}), 404
@@ -1650,7 +1654,7 @@ async def presentation_play_virtual(group_id: str):
             str(body.get("file") or body.get("url") or ""),
             crossfade=float(body.get("crossfade") or 0),
             volume=body.get("volume"),
-            loop_forever=bool(body.get("loop_forever")),
+            loops=int(body["loops"]) if body.get("loops") is not None else 1,
         )
     except (TypeError, ValueError) as exc:
         return quart.jsonify({"error": str(exc)}), 400

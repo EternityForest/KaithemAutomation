@@ -854,6 +854,12 @@ def test_virtual_screen_runtime(monkeypatch):
     assert runtime.volume == 0.5
     assert sent[-1]["action"] == "state"
 
+    # Looping forever is a loops count of 0 at the screen layer;
+    # there is no separate screen-level loop_forever option.
+    state = runtime.play_media("https://example.com/bg.mp4", loops=0)
+    assert state["loops"] == 0
+    assert "loop_forever" not in state
+
     runtime.set_volume(0.25)
     assert runtime.volume == 0.25
     assert sent[-1] == {

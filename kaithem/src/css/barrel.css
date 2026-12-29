@@ -2265,7 +2265,7 @@ input:invalid:not(.specificity_hack) {
   }
 
   & p {
-    &:not(:has(input)) {
+    &:not(:has(*)) {
       padding-inline-start: var(--padding);
       padding-inline-end: var(--padding);
       padding-top: 1px;

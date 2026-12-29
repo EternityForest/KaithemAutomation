@@ -516,9 +516,12 @@ export class PresentationViewer extends LitElement {
       element = document.createElement(kind);
       const media = element as HTMLMediaElement;
       media.playsInline = true;
-      media.loop = Boolean(state.loop_forever);
+      media.loop = state.loops === 0;
       // Loops count: replay manually the requested number of times.
-      const totalLoops = state.loop_forever ? Infinity : Math.max(1, Math.floor(state.loops ?? 1));
+      const totalLoops =
+        state.loops === 0
+          ? Infinity
+          : Math.max(1, Math.floor(state.loops ?? 1));
       if (Number.isFinite(totalLoops) && totalLoops > 1) {
         let played = 1;
         media.addEventListener('ended', () => {

@@ -30,19 +30,14 @@
 
         <div class="stacked-form margin">
           <label>
-            Cue length mode
-            <span class="flex-row gaps">
-              <label>
-                <input
-                  :disabled="props.no_edit"
-                  type="checkbox"
-                  v-on:change="
-                    setCueProperty(props.currentcue.id, 'relLength', $event.target.checked)
-                  "
-                  v-bind:checked="props.currentcue.relLength" />
-                Length after all media ends
-              </label>
-            </span>
+            Length after all media ends
+            <input
+              :disabled="props.no_edit"
+              type="checkbox"
+              v-on:change="
+                setCueProperty(props.currentcue.id, 'relLength', $event.target.checked)
+              "
+              v-bind:checked="props.currentcue.relLength" />
           </label>
           <label>
             Label Image
@@ -160,6 +155,7 @@ const props = defineProps([
   "currentcue",
   "editinggroup",
   "groupname",
+  "setcueproperty",
   "setgroupproperty",
   "testsoundcard",
 ]);

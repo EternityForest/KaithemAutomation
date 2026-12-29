@@ -1274,7 +1274,7 @@ export class MixerApp extends LitElement {
         <p><strong>${name}</strong>
         <small data-testid="channel-status"
           >${status}</small
-        ><p>
+        ></p>
         <button
           data-testid="channel-input"
           title="Channel input source"

@@ -509,8 +509,9 @@ class MediaCommandInterpreter:
             url,
             crossfade=crossfade,
             volume=effective,
-            loop_forever=loop_forever,
-            loops=loops,
+            # The command's loop_forever becomes the screen's loops
+            # count of 0 (forever); screens carry no separate option.
+            loops=0 if loop_forever else loops,
             start=self._eval_float(command.get("start"), 0.0),
             speed=self._eval_float(command.get("speed"), 1.0) or 1.0,
         )

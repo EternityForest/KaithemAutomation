@@ -22,7 +22,7 @@ export type PresentationState =
       volume?: number;
       start?: number;
       speed?: number;
-      loop_forever?: boolean;
+      /** Repeats: 1 = once (default), 0 = forever. */
       loops?: number;
       screen?: { module: string; resource: string };
     };
@@ -82,7 +82,6 @@ export function normalizeState(raw: unknown): PresentationState {
     volume?: unknown;
     start?: unknown;
     speed?: unknown;
-    loop_forever?: unknown;
     loops?: unknown;
     screen?: unknown;
   };
@@ -104,7 +103,6 @@ export function normalizeState(raw: unknown): PresentationState {
     if (start !== undefined) state.start = start;
     const speed = num(value.speed);
     if (speed !== undefined) state.speed = speed;
-    if (value.loop_forever === true) state.loop_forever = true;
     const loops = num(value.loops);
     if (loops !== undefined) state.loops = Math.floor(loops);
     const screen = value.screen as { module?: unknown; resource?: unknown } | undefined;
@@ -220,7 +218,7 @@ export async function playMediaById(
     crossfade?: number;
     volume?: number;
     slide?: number;
-    loop_forever?: boolean;
+    loops?: number;
   }
 ): Promise<PresentationState> {
   const data = await fetchJson<{ state: unknown }>(

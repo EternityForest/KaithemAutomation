@@ -10,7 +10,7 @@
 <template>
   <div class="flex-col gaps w-full" data-testid="media-commands">
     <div class="tool-bar noselect w-full">
-      <span class="grow"><strong>Media commands</strong></span>
+      <h4 class="grow">Media commands</h4>
       <button
         type="button"
         :disabled="props.no_edit"
@@ -137,7 +137,7 @@
           </label>
           <label>
             Output
-            <div class="tool-bar">
+            <div class="flex-row gaps">
               <input
                 type="text"
                 class="grow"
@@ -356,11 +356,11 @@
             <div
               v-for="screen in screens"
               v-bind:key="screen.key"
-              class="tool-bar">
-              <span class="grow">
+              class="flex-row gaps">
+              <p class="grow">
                 {{ screen.title }}
                 <small class="subtle">{{ screen.key }}</small>
-              </span>
+              </p>
               <button
                 type="button"
                 v-if="screen.screen_id"
@@ -387,8 +387,8 @@
             <div
               v-for="device in props.soundcards"
               v-bind:key="device || '__default__'"
-              class="tool-bar">
-              <span class="grow">{{ device || '(auto/default)' }}</span>
+              class="flex-row gaps">
+              <p class="grow">{{ device || '(auto/default)' }}</p>
               <button
                 type="button"
                 v-on:click="pickOutput(index, device ? 'jack:' + device : '')">
@@ -410,6 +410,8 @@
 
 <script setup>
 import { computed, onMounted, ref } from "vue";
+
+import { setCueProperty as boardSetCueProperty } from "./boardapi.mjs";
 
 const props = defineProps([
   "no_edit",
@@ -457,7 +459,14 @@ function cleaned(cmd) {
 }
 
 function save(next) {
-  props.setcueproperty(props.currentcue.id, "mediaCommands", next);
+  // The parent dialog forwards its setcueproperty prop; fall back to
+  // the direct board API import if a parent forgets to pass it, so
+  // picking an output can never die on an undefined prop.
+  const setter =
+    typeof props.setcueproperty === "function"
+      ? props.setcueproperty
+      : boardSetCueProperty;
+  setter(props.currentcue.id, "mediaCommands", next);
 }
 
 function addCommand(op) {
