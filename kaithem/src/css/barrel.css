@@ -1256,6 +1256,10 @@ header:not(.undecorated) .tool-bar {
   gap: var(--gap);
   padding: var(--padding);
 
+  & .line{
+    flex-direction: row;
+  }
+
   & label:has(*) {
     display: inline-block;
     text-align: start;

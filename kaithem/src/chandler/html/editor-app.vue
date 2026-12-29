@@ -16,7 +16,7 @@
 
     <section id="optionsblock" class="multibar undecorated w-full">
       <div class="menubar tool-bar noselect">
-        <p id="toolbar-clock"></p>
+        <p id="toolbar-clock" class="w-8rem"></p>
         <p>
           <b>{{ boardname }}</b>
         </p>
@@ -228,7 +228,7 @@
                       i[1].active &&
                       ('' + cuemeta[i[1].cue].length).indexOf('@') > -1
                     ">
-                    <i class="mdi mdi-clock-end"></i>
+                    <i class="mdi mdi-clock-end w-6rem"></i>
                     {{ cuemeta[i[1].cue].length.substring(1) }}
                   </span>
                 </small>
@@ -1089,7 +1089,7 @@
                           v-model="currentcue.fadeIn" />
                       </label>
                       <label
-                        ><span><i class="mdi mdi-clock-end"></i> Length</span>
+                        ><span><i class="mdi  w-6rem"></i> Length</span>
                         <input
                           :disabled="no_edit"
                           v-on:change="

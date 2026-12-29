@@ -19,7 +19,7 @@
         style="overflow: auto; flex-grow: 1; min-width: 18em">
         <header>
           <div class="tool-bar">
-            <button id="toolbar-clock">{{ clock }}</button>
+            <button id="toolbar-clock" class="w-8rem">{{ clock }}</button>
             <a class="button" :href="'/chandler/editor/' + boardname"
               ><i class="mdi mdi-pencil"></i
             ></a>

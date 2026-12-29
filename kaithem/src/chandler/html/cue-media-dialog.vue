@@ -20,7 +20,7 @@
     </header>
 
     <div class="flex-row gaps padding">
-      <section class="card w-sm-full grow">
+      <section class="card grow">
         <media-commands
           :no_edit="props.no_edit"
           :currentcue="props.currentcue"
@@ -29,8 +29,7 @@
           :setcueproperty="props.setcueproperty"></media-commands>
 
         <div class="stacked-form margin">
-          <label>
-            Length after all media ends
+          <label class="line">
             <input
               :disabled="props.no_edit"
               type="checkbox"
@@ -38,6 +37,7 @@
                 setCueProperty(props.currentcue.id, 'relLength', $event.target.checked)
               "
               v-bind:checked="props.currentcue.relLength" />
+              Length after all media ends
           </label>
           <label>
             Label Image

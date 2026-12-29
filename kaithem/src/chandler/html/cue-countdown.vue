@@ -2,11 +2,11 @@
 
 
 <template id="cue-cd">
-    <div v-if="group.active && cue && (cue.length || cue.relLength)" style="position: relative; width: fit-content;">
-        <i class="mdi mdi-clock-end"></i>
+    <p v-if="group.active && cue && (cue.length || cue.relLength)" style="position: relative; width: fit-content;">
+        <i class="mdi mdi-clock-end w-6rem"></i>
         <span :data-count-ref="group.enteredCue" :data-count-bpm="group.bpm" :data-count-len="group.cuelen">
         </span>
-    </div>
+    </p>
 </template>
 
 
