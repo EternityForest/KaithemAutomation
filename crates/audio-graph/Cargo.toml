@@ -20,11 +20,12 @@ name = "audio-graph-engine"
 path = "src/bin/engine.rs"
 
 [features]
-default = []
+default = ["default-boxed"]
 python = ["dep:pyo3"]
-# Declared so Faust-generated code's cfg_attr(feature = "default-boxed")
-# does not trip unexpected_cfgs.
-default-boxed = []
+# Enables Faust-generated code's `#[derive(DefaultBoxed)]`, which
+# constructs large DSP structs in place on the heap instead of
+# returning them by value on the stack.
+default-boxed = ["dep:default-boxed"]
 
 [build-dependencies]
 cc = "1"
@@ -38,6 +39,7 @@ jack = "0.14.0"
 lilv = "0.3.1"
 lv2_raw = "0.3.2"
 opus = "0.4"
+default-boxed = { version = "0.2.0", optional = true }
 
 [profile.release]
 overflow-checks = false

@@ -561,20 +561,8 @@ button:disabled {
   }
 }
 
-details {
-  margin: 0.4em;
-  border: var(--border);
-  padding-left: 0.4em;
-  border-radius: var(--border-radius);
 
-  & > summary {
-    padding-left: calc(var(--border-radius) / 2);
-  }
-}
 
-details.help {
-  border: none;
-}
 
 td details {
   display: inline-block;

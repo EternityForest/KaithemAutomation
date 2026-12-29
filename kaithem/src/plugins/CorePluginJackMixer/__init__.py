@@ -134,7 +134,7 @@ def mixer_config(boardname: str):
 def _rust_board(boardname: str):
     board = boards.get(boardname)
     if board is None:
-        quart.abort(404)
+        return quart.jsonify({"error": "Board not found"}), 404
     return board
 
 
@@ -327,6 +327,57 @@ async def mixer_api_monitor(boardname: str):
         return board
     body = await quart.request.get_json(force=True)
     return await _proxy(board, "POST", "/monitor", body)
+
+
+@quart_app.app.route(
+    "/settings/mixer/<boardname>/api/effects/rescan", methods=["POST"]
+)
+async def mixer_api_rescan(boardname: str):
+    pages.require("system_admin")
+    board = _rust_board(boardname)
+    if not isinstance(board, RustMixingBoard):
+        return board
+    return await _proxy(board, "POST", "/effects/rescan", {})
+
+
+@quart_app.app.route("/settings/mixer/<boardname>/api/scan-status", methods=["GET"])
+async def mixer_api_scan_status(boardname: str):
+    pages.require("system_admin")
+    board = _rust_board(boardname)
+    if not isinstance(board, RustMixingBoard):
+        return board
+    return await _proxy(board, "GET", "/effects/scan-status")
+
+
+@quart_app.app.route(
+    "/settings/mixer/<boardname>/api/channels/<name>/ding", methods=["POST"]
+)
+async def mixer_api_ding(boardname: str, name: str):
+    pages.require("system_admin")
+    board = _rust_board(boardname)
+    if not isinstance(board, RustMixingBoard):
+        return board
+
+    def call():
+        return board.ding(name)
+
+    try:
+        result = await quart.utils.run_sync(call)()
+    except RuntimeError as e:
+        return quart.jsonify({"error": str(e)}), 400
+    except Exception as e:
+        return quart.jsonify({"error": f"ding failed: {e}"}), 500
+    return quart.jsonify(result), 200
+
+
+@quart_app.app.route("/settings/mixer/<boardname>/api/midi/inject", methods=["POST"])
+async def mixer_api_midi_inject(boardname: str):
+    pages.require("system_admin")
+    board = _rust_board(boardname)
+    if not isinstance(board, RustMixingBoard):
+        return board
+    body = await quart.request.get_json(force=True)
+    return await _proxy(board, "POST", "/midi/inject", body)
 
 
 boards: dict[str, RustMixingBoard] = {}

@@ -21,70 +21,70 @@ pub struct mydsp {
 	fRec11: [F32;2],
 	fHslider3: F32,
 	fRec10: [F32;2],
-	fVec0: [F32;3],
-	iConst6: i32,
 	IOTA0: i32,
+	fVec0: [F32;65536],
+	iConst6: i32,
 	fVec1: [F32;16384],
 	fHslider4: F32,
 	fConst7: F32,
-	fVec2: [F32;3],
+	fVec2: [F32;8192],
 	iConst8: i32,
 	fRec8: [F32;2],
 	fConst10: F32,
 	fRec15: [F32;2],
 	fRec14: [F32;2],
-	fVec3: [F32;3],
+	fVec3: [F32;32768],
 	iConst12: i32,
-	fVec4: [F32;3],
+	fVec4: [F32;4096],
 	iConst13: i32,
 	fRec12: [F32;2],
 	fConst15: F32,
 	fRec19: [F32;2],
 	fRec18: [F32;2],
-	fVec5: [F32;3],
+	fVec5: [F32;32768],
 	iConst17: i32,
-	fVec6: [F32;3],
+	fVec6: [F32;8192],
 	iConst18: i32,
 	fRec16: [F32;2],
 	fConst20: F32,
 	fRec23: [F32;2],
 	fRec22: [F32;2],
-	fVec7: [F32;3],
+	fVec7: [F32;32768],
 	iConst22: i32,
-	fVec8: [F32;3],
+	fVec8: [F32;4096],
 	iConst23: i32,
 	fRec20: [F32;2],
 	fConst25: F32,
 	fRec27: [F32;2],
 	fRec26: [F32;2],
-	fVec9: [F32;3],
+	fVec9: [F32;65536],
 	iConst27: i32,
 	fVec10: [F32;16384],
-	fVec11: [F32;3],
+	fVec11: [F32;8192],
 	iConst28: i32,
 	fRec24: [F32;2],
 	fConst30: F32,
 	fRec31: [F32;2],
 	fRec30: [F32;2],
-	fVec12: [F32;3],
+	fVec12: [F32;65536],
 	iConst32: i32,
-	fVec13: [F32;3],
+	fVec13: [F32;8192],
 	iConst33: i32,
 	fRec28: [F32;2],
 	fConst35: F32,
 	fRec35: [F32;2],
 	fRec34: [F32;2],
-	fVec14: [F32;3],
+	fVec14: [F32;65536],
 	iConst37: i32,
-	fVec15: [F32;3],
+	fVec15: [F32;8192],
 	iConst38: i32,
 	fRec32: [F32;2],
 	fConst40: F32,
 	fRec39: [F32;2],
 	fRec38: [F32;2],
-	fVec16: [F32;3],
+	fVec16: [F32;65536],
 	iConst42: i32,
-	fVec17: [F32;3],
+	fVec17: [F32;4096],
 	iConst43: i32,
 	fRec36: [F32;2],
 	fRec0: [F32;3],
@@ -112,70 +112,70 @@ impl FaustDsp for mydsp {
 			fRec11: [0.0;2],
 			fHslider3: 0.0,
 			fRec10: [0.0;2],
-			fVec0: [0.0;3],
-			iConst6: 0,
 			IOTA0: 0,
+			fVec0: [0.0;65536],
+			iConst6: 0,
 			fVec1: [0.0;16384],
 			fHslider4: 0.0,
 			fConst7: 0.0,
-			fVec2: [0.0;3],
+			fVec2: [0.0;8192],
 			iConst8: 0,
 			fRec8: [0.0;2],
 			fConst10: 0.0,
 			fRec15: [0.0;2],
 			fRec14: [0.0;2],
-			fVec3: [0.0;3],
+			fVec3: [0.0;32768],
 			iConst12: 0,
-			fVec4: [0.0;3],
+			fVec4: [0.0;4096],
 			iConst13: 0,
 			fRec12: [0.0;2],
 			fConst15: 0.0,
 			fRec19: [0.0;2],
 			fRec18: [0.0;2],
-			fVec5: [0.0;3],
+			fVec5: [0.0;32768],
 			iConst17: 0,
-			fVec6: [0.0;3],
+			fVec6: [0.0;8192],
 			iConst18: 0,
 			fRec16: [0.0;2],
 			fConst20: 0.0,
 			fRec23: [0.0;2],
 			fRec22: [0.0;2],
-			fVec7: [0.0;3],
+			fVec7: [0.0;32768],
 			iConst22: 0,
-			fVec8: [0.0;3],
+			fVec8: [0.0;4096],
 			iConst23: 0,
 			fRec20: [0.0;2],
 			fConst25: 0.0,
 			fRec27: [0.0;2],
 			fRec26: [0.0;2],
-			fVec9: [0.0;3],
+			fVec9: [0.0;65536],
 			iConst27: 0,
 			fVec10: [0.0;16384],
-			fVec11: [0.0;3],
+			fVec11: [0.0;8192],
 			iConst28: 0,
 			fRec24: [0.0;2],
 			fConst30: 0.0,
 			fRec31: [0.0;2],
 			fRec30: [0.0;2],
-			fVec12: [0.0;3],
+			fVec12: [0.0;65536],
 			iConst32: 0,
-			fVec13: [0.0;3],
+			fVec13: [0.0;8192],
 			iConst33: 0,
 			fRec28: [0.0;2],
 			fConst35: 0.0,
 			fRec35: [0.0;2],
 			fRec34: [0.0;2],
-			fVec14: [0.0;3],
+			fVec14: [0.0;65536],
 			iConst37: 0,
-			fVec15: [0.0;3],
+			fVec15: [0.0;8192],
 			iConst38: 0,
 			fRec32: [0.0;2],
 			fConst40: 0.0,
 			fRec39: [0.0;2],
 			fRec38: [0.0;2],
-			fVec16: [0.0;3],
+			fVec16: [0.0;65536],
 			iConst42: 0,
-			fVec17: [0.0;3],
+			fVec17: [0.0;4096],
 			iConst43: 0,
 			fRec36: [0.0;2],
 			fRec0: [0.0;3],
@@ -255,14 +255,14 @@ impl FaustDsp for mydsp {
 		for l1 in 0..2 {
 			self.fRec10[l1 as usize] = 0.0;
 		}
-		for l2 in 0..3 {
+		self.IOTA0 = 0;
+		for l2 in 0..65536 {
 			self.fVec0[l2 as usize] = 0.0;
 		}
-		self.IOTA0 = 0;
 		for l3 in 0..16384 {
 			self.fVec1[l3 as usize] = 0.0;
 		}
-		for l4 in 0..3 {
+		for l4 in 0..8192 {
 			self.fVec2[l4 as usize] = 0.0;
 		}
 		for l5 in 0..2 {
@@ -274,10 +274,10 @@ impl FaustDsp for mydsp {
 		for l7 in 0..2 {
 			self.fRec14[l7 as usize] = 0.0;
 		}
-		for l8 in 0..3 {
+		for l8 in 0..32768 {
 			self.fVec3[l8 as usize] = 0.0;
 		}
-		for l9 in 0..3 {
+		for l9 in 0..4096 {
 			self.fVec4[l9 as usize] = 0.0;
 		}
 		for l10 in 0..2 {
@@ -289,10 +289,10 @@ impl FaustDsp for mydsp {
 		for l12 in 0..2 {
 			self.fRec18[l12 as usize] = 0.0;
 		}
-		for l13 in 0..3 {
+		for l13 in 0..32768 {
 			self.fVec5[l13 as usize] = 0.0;
 		}
-		for l14 in 0..3 {
+		for l14 in 0..8192 {
 			self.fVec6[l14 as usize] = 0.0;
 		}
 		for l15 in 0..2 {
@@ -304,10 +304,10 @@ impl FaustDsp for mydsp {
 		for l17 in 0..2 {
 			self.fRec22[l17 as usize] = 0.0;
 		}
-		for l18 in 0..3 {
+		for l18 in 0..32768 {
 			self.fVec7[l18 as usize] = 0.0;
 		}
-		for l19 in 0..3 {
+		for l19 in 0..4096 {
 			self.fVec8[l19 as usize] = 0.0;
 		}
 		for l20 in 0..2 {
@@ -319,13 +319,13 @@ impl FaustDsp for mydsp {
 		for l22 in 0..2 {
 			self.fRec26[l22 as usize] = 0.0;
 		}
-		for l23 in 0..3 {
+		for l23 in 0..65536 {
 			self.fVec9[l23 as usize] = 0.0;
 		}
 		for l24 in 0..16384 {
 			self.fVec10[l24 as usize] = 0.0;
 		}
-		for l25 in 0..3 {
+		for l25 in 0..8192 {
 			self.fVec11[l25 as usize] = 0.0;
 		}
 		for l26 in 0..2 {
@@ -337,10 +337,10 @@ impl FaustDsp for mydsp {
 		for l28 in 0..2 {
 			self.fRec30[l28 as usize] = 0.0;
 		}
-		for l29 in 0..3 {
+		for l29 in 0..65536 {
 			self.fVec12[l29 as usize] = 0.0;
 		}
-		for l30 in 0..3 {
+		for l30 in 0..8192 {
 			self.fVec13[l30 as usize] = 0.0;
 		}
 		for l31 in 0..2 {
@@ -352,10 +352,10 @@ impl FaustDsp for mydsp {
 		for l33 in 0..2 {
 			self.fRec34[l33 as usize] = 0.0;
 		}
-		for l34 in 0..3 {
+		for l34 in 0..65536 {
 			self.fVec14[l34 as usize] = 0.0;
 		}
-		for l35 in 0..3 {
+		for l35 in 0..8192 {
 			self.fVec15[l35 as usize] = 0.0;
 		}
 		for l36 in 0..2 {
@@ -367,10 +367,10 @@ impl FaustDsp for mydsp {
 		for l38 in 0..2 {
 			self.fRec38[l38 as usize] = 0.0;
 		}
-		for l39 in 0..3 {
+		for l39 in 0..65536 {
 			self.fVec16[l39 as usize] = 0.0;
 		}
-		for l40 in 0..3 {
+		for l40 in 0..4096 {
 			self.fVec17[l40 as usize] = 0.0;
 		}
 		for l41 in 0..2 {
@@ -409,44 +409,44 @@ impl FaustDsp for mydsp {
 		self.fConst3 = 6.2831855 / fConst0;
 		self.fConst4 = 3.1415927 / fConst0;
 		let mut fConst5: F32 = F32::floor(0.022904 * fConst0 + 0.5);
-		self.iConst6 = (F32::min(2.0, F32::max(0.0, fConst1 - fConst5))) as i32;
+		self.iConst6 = (F32::min(32768.0, F32::max(0.0, fConst1 - fConst5))) as i32;
 		self.fConst7 = 0.001 * fConst0;
-		self.iConst8 = (F32::min(2.0, F32::max(0.0, fConst5 + -1.0))) as i32;
+		self.iConst8 = (F32::min(8192.0, F32::max(0.0, fConst5 + -1.0))) as i32;
 		let mut fConst9: F32 = F32::floor(0.153129 * fConst0 + 0.5);
 		self.fConst10 = 6.9077554 * (fConst9 / fConst0);
 		let mut fConst11: F32 = F32::floor(0.020346 * fConst0 + 0.5);
-		self.iConst12 = (F32::min(2.0, F32::max(0.0, fConst9 - fConst11))) as i32;
-		self.iConst13 = (F32::min(2.0, F32::max(0.0, fConst11 + -1.0))) as i32;
+		self.iConst12 = (F32::min(32768.0, F32::max(0.0, fConst9 - fConst11))) as i32;
+		self.iConst13 = (F32::min(4096.0, F32::max(0.0, fConst11 + -1.0))) as i32;
 		let mut fConst14: F32 = F32::floor(0.127837 * fConst0 + 0.5);
 		self.fConst15 = 6.9077554 * (fConst14 / fConst0);
 		let mut fConst16: F32 = F32::floor(0.031604 * fConst0 + 0.5);
-		self.iConst17 = (F32::min(2.0, F32::max(0.0, fConst14 - fConst16))) as i32;
-		self.iConst18 = (F32::min(2.0, F32::max(0.0, fConst16 + -1.0))) as i32;
+		self.iConst17 = (F32::min(32768.0, F32::max(0.0, fConst14 - fConst16))) as i32;
+		self.iConst18 = (F32::min(8192.0, F32::max(0.0, fConst16 + -1.0))) as i32;
 		let mut fConst19: F32 = F32::floor(0.125 * fConst0 + 0.5);
 		self.fConst20 = 6.9077554 * (fConst19 / fConst0);
 		let mut fConst21: F32 = F32::floor(0.013458 * fConst0 + 0.5);
-		self.iConst22 = (F32::min(2.0, F32::max(0.0, fConst19 - fConst21))) as i32;
-		self.iConst23 = (F32::min(2.0, F32::max(0.0, fConst21 + -1.0))) as i32;
+		self.iConst22 = (F32::min(32768.0, F32::max(0.0, fConst19 - fConst21))) as i32;
+		self.iConst23 = (F32::min(4096.0, F32::max(0.0, fConst21 + -1.0))) as i32;
 		let mut fConst24: F32 = F32::floor(0.210389 * fConst0 + 0.5);
 		self.fConst25 = 6.9077554 * (fConst24 / fConst0);
 		let mut fConst26: F32 = F32::floor(0.024421 * fConst0 + 0.5);
-		self.iConst27 = (F32::min(2.0, F32::max(0.0, fConst24 - fConst26))) as i32;
-		self.iConst28 = (F32::min(2.0, F32::max(0.0, fConst26 + -1.0))) as i32;
+		self.iConst27 = (F32::min(65536.0, F32::max(0.0, fConst24 - fConst26))) as i32;
+		self.iConst28 = (F32::min(8192.0, F32::max(0.0, fConst26 + -1.0))) as i32;
 		let mut fConst29: F32 = F32::floor(0.192303 * fConst0 + 0.5);
 		self.fConst30 = 6.9077554 * (fConst29 / fConst0);
 		let mut fConst31: F32 = F32::floor(0.029291 * fConst0 + 0.5);
-		self.iConst32 = (F32::min(2.0, F32::max(0.0, fConst29 - fConst31))) as i32;
-		self.iConst33 = (F32::min(2.0, F32::max(0.0, fConst31 + -1.0))) as i32;
+		self.iConst32 = (F32::min(32768.0, F32::max(0.0, fConst29 - fConst31))) as i32;
+		self.iConst33 = (F32::min(8192.0, F32::max(0.0, fConst31 + -1.0))) as i32;
 		let mut fConst34: F32 = F32::floor(0.256891 * fConst0 + 0.5);
 		self.fConst35 = 6.9077554 * (fConst34 / fConst0);
 		let mut fConst36: F32 = F32::floor(0.027333 * fConst0 + 0.5);
-		self.iConst37 = (F32::min(2.0, F32::max(0.0, fConst34 - fConst36))) as i32;
-		self.iConst38 = (F32::min(2.0, F32::max(0.0, fConst36 + -1.0))) as i32;
+		self.iConst37 = (F32::min(65536.0, F32::max(0.0, fConst34 - fConst36))) as i32;
+		self.iConst38 = (F32::min(8192.0, F32::max(0.0, fConst36 + -1.0))) as i32;
 		let mut fConst39: F32 = F32::floor(0.219991 * fConst0 + 0.5);
 		self.fConst40 = 6.9077554 * (fConst39 / fConst0);
 		let mut fConst41: F32 = F32::floor(0.019123 * fConst0 + 0.5);
-		self.iConst42 = (F32::min(2.0, F32::max(0.0, fConst39 - fConst41))) as i32;
-		self.iConst43 = (F32::min(2.0, F32::max(0.0, fConst41 + -1.0))) as i32;
+		self.iConst42 = (F32::min(65536.0, F32::max(0.0, fConst39 - fConst41))) as i32;
+		self.iConst43 = (F32::min(4096.0, F32::max(0.0, fConst41 + -1.0))) as i32;
 	}
 	fn instance_init(&mut self, sample_rate: i32) {
 		self.instance_constants(sample_rate);
@@ -592,65 +592,65 @@ impl FaustDsp for mydsp {
 		for (((input0, input1), output0), output1) in zipped_iterators {
 			self.fRec11[0] = -(fSlow11 * (fSlow10 * self.fRec11[1] - (self.fRec4[1] + self.fRec4[2])));
 			self.fRec10[0] = fSlow14 * (self.fRec4[1] + fSlow13 * self.fRec11[0]) + fSlow8 * self.fRec10[1];
-			self.fVec0[0] = 0.35355338 * self.fRec10[0] + 1e-20;
+			self.fVec0[(self.IOTA0 & 65535) as usize] = 0.35355338 * self.fRec10[0] + 1e-20;
 			self.fVec1[(self.IOTA0 & 16383) as usize] = *input0;
 			let mut fTemp0: F32 = 0.3 * self.fVec1[((i32::wrapping_sub(self.IOTA0, iSlow15)) & 16383) as usize];
-			let mut fTemp1: F32 = fTemp0 + self.fVec0[self.iConst6 as usize] - 0.6 * self.fRec8[1];
-			self.fVec2[0] = fTemp1;
-			self.fRec8[0] = self.fVec2[self.iConst8 as usize];
+			let mut fTemp1: F32 = fTemp0 + self.fVec0[((i32::wrapping_sub(self.IOTA0, self.iConst6)) & 65535) as usize] - 0.6 * self.fRec8[1];
+			self.fVec2[(self.IOTA0 & 8191) as usize] = fTemp1;
+			self.fRec8[0] = self.fVec2[((i32::wrapping_sub(self.IOTA0, self.iConst8)) & 8191) as usize];
 			let mut fRec9: F32 = 0.6 * fTemp1;
 			self.fRec15[0] = -(fSlow11 * (fSlow10 * self.fRec15[1] - (self.fRec0[1] + self.fRec0[2])));
 			self.fRec14[0] = fSlow24 * (self.fRec0[1] + fSlow23 * self.fRec15[0]) + fSlow22 * self.fRec14[1];
-			self.fVec3[0] = 0.35355338 * self.fRec14[0] + 1e-20;
-			let mut fTemp2: F32 = self.fVec3[self.iConst12 as usize] + fTemp0 - 0.6 * self.fRec12[1];
-			self.fVec4[0] = fTemp2;
-			self.fRec12[0] = self.fVec4[self.iConst13 as usize];
+			self.fVec3[(self.IOTA0 & 32767) as usize] = 0.35355338 * self.fRec14[0] + 1e-20;
+			let mut fTemp2: F32 = self.fVec3[((i32::wrapping_sub(self.IOTA0, self.iConst12)) & 32767) as usize] + fTemp0 - 0.6 * self.fRec12[1];
+			self.fVec4[(self.IOTA0 & 4095) as usize] = fTemp2;
+			self.fRec12[0] = self.fVec4[((i32::wrapping_sub(self.IOTA0, self.iConst13)) & 4095) as usize];
 			let mut fRec13: F32 = 0.6 * fTemp2;
 			let mut fTemp3: F32 = fRec13 + fRec9;
 			self.fRec19[0] = -(fSlow11 * (fSlow10 * self.fRec19[1] - (self.fRec2[1] + self.fRec2[2])));
 			self.fRec18[0] = fSlow33 * (self.fRec2[1] + fSlow32 * self.fRec19[0]) + fSlow31 * self.fRec18[1];
-			self.fVec5[0] = 0.35355338 * self.fRec18[0] + 1e-20;
-			let mut fTemp4: F32 = self.fVec5[self.iConst17 as usize] - (fTemp0 + 0.6 * self.fRec16[1]);
-			self.fVec6[0] = fTemp4;
-			self.fRec16[0] = self.fVec6[self.iConst18 as usize];
+			self.fVec5[(self.IOTA0 & 32767) as usize] = 0.35355338 * self.fRec18[0] + 1e-20;
+			let mut fTemp4: F32 = self.fVec5[((i32::wrapping_sub(self.IOTA0, self.iConst17)) & 32767) as usize] - (fTemp0 + 0.6 * self.fRec16[1]);
+			self.fVec6[(self.IOTA0 & 8191) as usize] = fTemp4;
+			self.fRec16[0] = self.fVec6[((i32::wrapping_sub(self.IOTA0, self.iConst18)) & 8191) as usize];
 			let mut fRec17: F32 = 0.6 * fTemp4;
 			self.fRec23[0] = -(fSlow11 * (fSlow10 * self.fRec23[1] - (self.fRec6[1] + self.fRec6[2])));
 			self.fRec22[0] = fSlow42 * (self.fRec6[1] + fSlow41 * self.fRec23[0]) + fSlow40 * self.fRec22[1];
-			self.fVec7[0] = 0.35355338 * self.fRec22[0] + 1e-20;
-			let mut fTemp5: F32 = self.fVec7[self.iConst22 as usize] - (fTemp0 + 0.6 * self.fRec20[1]);
-			self.fVec8[0] = fTemp5;
-			self.fRec20[0] = self.fVec8[self.iConst23 as usize];
+			self.fVec7[(self.IOTA0 & 32767) as usize] = 0.35355338 * self.fRec22[0] + 1e-20;
+			let mut fTemp5: F32 = self.fVec7[((i32::wrapping_sub(self.IOTA0, self.iConst22)) & 32767) as usize] - (fTemp0 + 0.6 * self.fRec20[1]);
+			self.fVec8[(self.IOTA0 & 4095) as usize] = fTemp5;
+			self.fRec20[0] = self.fVec8[((i32::wrapping_sub(self.IOTA0, self.iConst23)) & 4095) as usize];
 			let mut fRec21: F32 = 0.6 * fTemp5;
 			let mut fTemp6: F32 = fRec21 + fRec17 + fTemp3;
 			self.fRec27[0] = -(fSlow11 * (fSlow10 * self.fRec27[1] - (self.fRec1[1] + self.fRec1[2])));
 			self.fRec26[0] = fSlow51 * (self.fRec1[1] + fSlow50 * self.fRec27[0]) + fSlow49 * self.fRec26[1];
-			self.fVec9[0] = 0.35355338 * self.fRec26[0] + 1e-20;
+			self.fVec9[(self.IOTA0 & 65535) as usize] = 0.35355338 * self.fRec26[0] + 1e-20;
 			self.fVec10[(self.IOTA0 & 16383) as usize] = *input1;
 			let mut fTemp7: F32 = 0.3 * self.fVec10[((i32::wrapping_sub(self.IOTA0, iSlow15)) & 16383) as usize];
-			let mut fTemp8: F32 = fTemp7 + 0.6 * self.fRec24[1] + self.fVec9[self.iConst27 as usize];
-			self.fVec11[0] = fTemp8;
-			self.fRec24[0] = self.fVec11[self.iConst28 as usize];
+			let mut fTemp8: F32 = fTemp7 + 0.6 * self.fRec24[1] + self.fVec9[((i32::wrapping_sub(self.IOTA0, self.iConst27)) & 65535) as usize];
+			self.fVec11[(self.IOTA0 & 8191) as usize] = fTemp8;
+			self.fRec24[0] = self.fVec11[((i32::wrapping_sub(self.IOTA0, self.iConst28)) & 8191) as usize];
 			let mut fRec25: F32 = -(0.6 * fTemp8);
 			self.fRec31[0] = -(fSlow11 * (fSlow10 * self.fRec31[1] - (self.fRec5[1] + self.fRec5[2])));
 			self.fRec30[0] = fSlow60 * (self.fRec5[1] + fSlow59 * self.fRec31[0]) + fSlow58 * self.fRec30[1];
-			self.fVec12[0] = 0.35355338 * self.fRec30[0] + 1e-20;
-			let mut fTemp9: F32 = self.fVec12[self.iConst32 as usize] + fTemp7 + 0.6 * self.fRec28[1];
-			self.fVec13[0] = fTemp9;
-			self.fRec28[0] = self.fVec13[self.iConst33 as usize];
+			self.fVec12[(self.IOTA0 & 65535) as usize] = 0.35355338 * self.fRec30[0] + 1e-20;
+			let mut fTemp9: F32 = self.fVec12[((i32::wrapping_sub(self.IOTA0, self.iConst32)) & 65535) as usize] + fTemp7 + 0.6 * self.fRec28[1];
+			self.fVec13[(self.IOTA0 & 8191) as usize] = fTemp9;
+			self.fRec28[0] = self.fVec13[((i32::wrapping_sub(self.IOTA0, self.iConst33)) & 8191) as usize];
 			let mut fRec29: F32 = -(0.6 * fTemp9);
 			self.fRec35[0] = -(fSlow11 * (fSlow10 * self.fRec35[1] - (self.fRec3[1] + self.fRec3[2])));
 			self.fRec34[0] = fSlow69 * (self.fRec3[1] + fSlow68 * self.fRec35[0]) + fSlow67 * self.fRec34[1];
-			self.fVec14[0] = 0.35355338 * self.fRec34[0] + 1e-20;
-			let mut fTemp10: F32 = 0.6 * self.fRec32[1] + self.fVec14[self.iConst37 as usize];
-			self.fVec15[0] = fTemp10 - fTemp7;
-			self.fRec32[0] = self.fVec15[self.iConst38 as usize];
+			self.fVec14[(self.IOTA0 & 65535) as usize] = 0.35355338 * self.fRec34[0] + 1e-20;
+			let mut fTemp10: F32 = 0.6 * self.fRec32[1] + self.fVec14[((i32::wrapping_sub(self.IOTA0, self.iConst37)) & 65535) as usize];
+			self.fVec15[(self.IOTA0 & 8191) as usize] = fTemp10 - fTemp7;
+			self.fRec32[0] = self.fVec15[((i32::wrapping_sub(self.IOTA0, self.iConst38)) & 8191) as usize];
 			let mut fRec33: F32 = 0.6 * (fTemp7 - fTemp10);
 			self.fRec39[0] = -(fSlow11 * (fSlow10 * self.fRec39[1] - (self.fRec7[1] + self.fRec7[2])));
 			self.fRec38[0] = fSlow78 * (self.fRec7[1] + fSlow77 * self.fRec39[0]) + fSlow76 * self.fRec38[1];
-			self.fVec16[0] = 0.35355338 * self.fRec38[0] + 1e-20;
-			let mut fTemp11: F32 = 0.6 * self.fRec36[1] + self.fVec16[self.iConst42 as usize];
-			self.fVec17[0] = fTemp11 - fTemp7;
-			self.fRec36[0] = self.fVec17[self.iConst43 as usize];
+			self.fVec16[(self.IOTA0 & 65535) as usize] = 0.35355338 * self.fRec38[0] + 1e-20;
+			let mut fTemp11: F32 = 0.6 * self.fRec36[1] + self.fVec16[((i32::wrapping_sub(self.IOTA0, self.iConst42)) & 65535) as usize];
+			self.fVec17[(self.IOTA0 & 4095) as usize] = fTemp11 - fTemp7;
+			self.fRec36[0] = self.fVec17[((i32::wrapping_sub(self.IOTA0, self.iConst43)) & 4095) as usize];
 			let mut fRec37: F32 = 0.6 * (fTemp7 - fTemp11);
 			self.fRec0[0] = self.fRec36[1] + self.fRec32[1] + self.fRec28[1] + self.fRec24[1] + self.fRec20[1] + self.fRec16[1] + self.fRec8[1] + self.fRec12[1] + fRec37 + fRec33 + fRec29 + fRec25 + fTemp6;
 			self.fRec1[0] = self.fRec20[1] + self.fRec16[1] + self.fRec8[1] + self.fRec12[1] + fTemp6 - (self.fRec36[1] + self.fRec32[1] + self.fRec28[1] + self.fRec24[1] + fRec37 + fRec33 + fRec25 + fRec29);
@@ -669,60 +669,28 @@ impl FaustDsp for mydsp {
 			*output1 = 0.37 * (self.fRec1[0] - self.fRec2[0]);
 			self.fRec11[1] = self.fRec11[0];
 			self.fRec10[1] = self.fRec10[0];
-			self.fVec0[2] = self.fVec0[1];
-			self.fVec0[1] = self.fVec0[0];
 			self.IOTA0 = i32::wrapping_add(self.IOTA0, 1);
-			self.fVec2[2] = self.fVec2[1];
-			self.fVec2[1] = self.fVec2[0];
 			self.fRec8[1] = self.fRec8[0];
 			self.fRec15[1] = self.fRec15[0];
 			self.fRec14[1] = self.fRec14[0];
-			self.fVec3[2] = self.fVec3[1];
-			self.fVec3[1] = self.fVec3[0];
-			self.fVec4[2] = self.fVec4[1];
-			self.fVec4[1] = self.fVec4[0];
 			self.fRec12[1] = self.fRec12[0];
 			self.fRec19[1] = self.fRec19[0];
 			self.fRec18[1] = self.fRec18[0];
-			self.fVec5[2] = self.fVec5[1];
-			self.fVec5[1] = self.fVec5[0];
-			self.fVec6[2] = self.fVec6[1];
-			self.fVec6[1] = self.fVec6[0];
 			self.fRec16[1] = self.fRec16[0];
 			self.fRec23[1] = self.fRec23[0];
 			self.fRec22[1] = self.fRec22[0];
-			self.fVec7[2] = self.fVec7[1];
-			self.fVec7[1] = self.fVec7[0];
-			self.fVec8[2] = self.fVec8[1];
-			self.fVec8[1] = self.fVec8[0];
 			self.fRec20[1] = self.fRec20[0];
 			self.fRec27[1] = self.fRec27[0];
 			self.fRec26[1] = self.fRec26[0];
-			self.fVec9[2] = self.fVec9[1];
-			self.fVec9[1] = self.fVec9[0];
-			self.fVec11[2] = self.fVec11[1];
-			self.fVec11[1] = self.fVec11[0];
 			self.fRec24[1] = self.fRec24[0];
 			self.fRec31[1] = self.fRec31[0];
 			self.fRec30[1] = self.fRec30[0];
-			self.fVec12[2] = self.fVec12[1];
-			self.fVec12[1] = self.fVec12[0];
-			self.fVec13[2] = self.fVec13[1];
-			self.fVec13[1] = self.fVec13[0];
 			self.fRec28[1] = self.fRec28[0];
 			self.fRec35[1] = self.fRec35[0];
 			self.fRec34[1] = self.fRec34[0];
-			self.fVec14[2] = self.fVec14[1];
-			self.fVec14[1] = self.fVec14[0];
-			self.fVec15[2] = self.fVec15[1];
-			self.fVec15[1] = self.fVec15[0];
 			self.fRec32[1] = self.fRec32[0];
 			self.fRec39[1] = self.fRec39[0];
 			self.fRec38[1] = self.fRec38[0];
-			self.fVec16[2] = self.fVec16[1];
-			self.fVec16[1] = self.fVec16[0];
-			self.fVec17[2] = self.fVec17[1];
-			self.fVec17[1] = self.fVec17[0];
 			self.fRec36[1] = self.fRec36[0];
 			self.fRec0[2] = self.fRec0[1];
 			self.fRec0[1] = self.fRec0[0];

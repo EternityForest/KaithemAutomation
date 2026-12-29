@@ -49,30 +49,38 @@ pub struct FaustSpec {
 
 macro_rules! wrap_dsp {
     ($wrap:ident, $name:ident, $mod:ident) => {
-        struct $wrap(crate::faustgen::$mod::mydsp);
+        // Box the generated DSP immediately: `new()` returns the
+        // whole struct by value, and large DSPs (Zita with a sane
+        // fsmax) overflow a default thread stack if that value is
+        // ever materialized on the stack.
+        struct $wrap(Box<crate::faustgen::$mod::mydsp>);
         impl crate::faustfx::FaustInstance for $wrap {
             fn init(&mut self, sr: i32) {
-                crate::faust_shim::FaustDsp::init(&mut self.0, sr);
+                crate::faust_shim::FaustDsp::init(&mut *self.0, sr);
             }
             fn compute(&mut self, count: i32, inputs: &[&[f32]], outputs: &mut [&mut [f32]]) {
-                crate::faust_shim::FaustDsp::compute(&mut self.0, count, inputs, outputs);
+                crate::faust_shim::FaustDsp::compute(&mut *self.0, count, inputs, outputs);
             }
             fn set_param(&mut self, index: usize, value: f32) {
                 crate::faust_shim::FaustDsp::set_param(
-                    &mut self.0,
+                    &mut *self.0,
                     crate::faust_shim::ParamIndex(index),
                     value,
                 );
             }
             fn get_param(&self, index: usize) -> Option<f32> {
                 crate::faust_shim::FaustDsp::get_param(
-                    &self.0,
+                    &*self.0,
                     crate::faust_shim::ParamIndex(index),
                 )
             }
         }
         fn $name() -> Box<dyn crate::faustfx::FaustInstance> {
-            Box::new($wrap(<crate::faustgen::$mod::mydsp as crate::faust_shim::FaustDsp>::new()))
+            // `new()` returns the struct by value on the stack;
+            // default_boxed constructs it in place on the heap.
+            Box::new($wrap(
+                <crate::faustgen::$mod::mydsp as default_boxed::DefaultBoxed>::default_boxed(),
+            ))
         }
     };
 }
@@ -89,10 +97,10 @@ wrap_dsp!(WrapRotary, make_rotary, rotary);
 wrap_dsp!(WrapZita, make_zita, zita);
 wrap_dsp!(WrapTesttone, make_testtone, testtone);
 
-fn capture<T: FaustDsp<T = f32>>() -> (Vec<crate::faust_shim::CapturedControl>, Vec<crate::faust_shim::CapturedControl>, i32, i32) {
+fn capture<T: FaustDsp<T = f32> + default_boxed::DefaultBoxed>() -> (Vec<crate::faust_shim::CapturedControl>, Vec<crate::faust_shim::CapturedControl>, i32, i32) {
     let mut ui = CaptureUi::default();
     T::build_user_interface_static(&mut ui);
-    let dsp = T::new();
+    let dsp = <T as default_boxed::DefaultBoxed>::default_boxed();
     let (ins, outs) = (dsp.get_num_inputs(), dsp.get_num_outputs());
     let mut controls = Vec::new();
     let mut meters = Vec::new();
@@ -200,6 +208,53 @@ mod tests {
         inst.compute(n as i32, &[&silence], &mut [&mut out]);
         let peak = out.iter().fold(0.0f32, |m, x| m.max(x.abs()));
         assert!(peak > 0.05, "testtone peak {peak}");
+    }
+
+    #[test]
+    fn zita_impulse_produces_tail() {
+        // Regression: zita.dsp passed fsmax=0.5 instead of a sample
+        // rate in Hz, collapsing the FDN delay lines. An impulse must
+        // produce energy well after the 20 ms predelay window.
+        let spec = spec_for(URI_ZITA).unwrap();
+        assert_eq!((spec.dsp_inputs, spec.dsp_outputs), (2, 2));
+        let mut inst = (spec.make)();
+        inst.init(48_000);
+        let seconds = 2usize;
+        let n = 48_000 * seconds;
+        let mut in_l = vec![0.0f32; n];
+        let mut in_r = vec![0.0f32; n];
+        in_l[0] = 0.8;
+        in_r[0] = 0.8;
+        let mut out_l = vec![0.0f32; n];
+        let mut out_r = vec![0.0f32; n];
+        let block = 512usize;
+        for start in (0..n).step_by(block) {
+            let end = (start + block).min(n);
+            inst.compute(
+                (end - start) as i32,
+                &[&in_l[start..end], &in_r[start..end]],
+                &mut [&mut out_l[start..end], &mut out_r[start..end]],
+            );
+        }
+        let window_peak = |from: usize, to: usize| -> f32 {
+            out_l[from..to]
+                .iter()
+                .chain(out_r[from..to].iter())
+                .fold(0.0f32, |m, x| m.max(x.abs()))
+        };
+        let early = window_peak(48_000 / 4, 48_000 / 2); // 0.25-0.5 s
+        let late = window_peak(48_000, 48_000 * 3 / 2); // 1.0-1.5 s
+        let overall_peak = window_peak(0, n);
+        eprintln!("zita impulse: overall {overall_peak}, 0.25-0.5s {early}, 1.0-1.5s {late}");
+        assert!(overall_peak > 0.01, "zita produced no output at all");
+        assert!(
+            early > 0.005,
+            "zita tail missing at 0.25-0.5s (peak {early}); check fsmax"
+        );
+        assert!(
+            late > early * 0.002 && late < early,
+            "zita tail should decay audibly: early {early}, late {late}"
+        );
     }
 
     #[test]

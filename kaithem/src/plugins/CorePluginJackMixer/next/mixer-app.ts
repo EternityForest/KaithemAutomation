@@ -6,11 +6,12 @@
 
 import { LitElement, html, nothing } from 'lit';
 import type { TemplateResult } from 'lit';
-import { property } from 'lit/decorators.js';
 
 import './smooth-range.ts';
 import './routing-popover.ts';
-import type { RoutingSourceGroup } from './routing-popover.ts';
+import './midi-piano.ts';
+import type { RoutingSourceGroup, RoutingTable } from './routing-popover.ts';
+import type { PianoTarget } from './midi-piano.ts';
 
 interface ApiWidgetLike {
   send(value: unknown): void;
@@ -18,7 +19,10 @@ interface ApiWidgetLike {
 }
 type ApiWidgetCtor = new (uuid: string) => ApiWidgetLike;
 
-interface ManifestOption { label: string; value: number }
+interface ManifestOption {
+  label: string;
+  value: number;
+}
 interface ManifestControl {
   index: number;
   symbol: string;
@@ -42,12 +46,25 @@ interface ManifestMeter {
   max?: number;
   unit?: string;
 }
+interface ManifestAudioPort {
+  index: number;
+  symbol: string;
+  name: string;
+  designation?: string;
+}
 interface Manifest {
   uri: string;
   name: string;
   source?: string;
+  kind?: string;
   audioIn?: number;
   audioOut?: number;
+  midiIn?: number;
+  midiOut?: number;
+  audioInputs?: ManifestAudioPort[];
+  audioOutputs?: ManifestAudioPort[];
+  midiInputs?: ManifestAudioPort[];
+  midiOutputs?: ManifestAudioPort[];
   controls: ManifestControl[];
   meters?: ManifestMeter[];
   actions?: string[];
@@ -58,15 +75,42 @@ interface EffectState {
   inputs: string[];
   params: Record<string, number>;
   destination?: string;
+  input_routes?: Record<string, string[]>;
+  output?: number;
+  midi_inputs?: string[];
+  midi_routes?: Record<string, string[]>;
+  midi_output?: number;
 }
 interface ChannelState {
   channels: number;
   input: string | null;
   outputs: string[];
+  midi_input?: string | null;
+  midi_output?: string | null;
   effects: EffectState[];
   fader_db: number;
 }
-interface Preset { channels: Record<string, ChannelState> }
+interface Preset {
+  channels: Record<string, ChannelState>;
+}
+
+interface ScanStatus {
+  state: string;
+  generation?: number;
+  plugin_count?: number;
+  supported_count?: number;
+  error?: string;
+}
+
+interface PortsResponse {
+  inputs: string[];
+  outputs: string[];
+  audioInputs?: string[];
+  audioOutputs?: string[];
+  midiInputs?: string[];
+  midiOutputs?: string[];
+  ownPorts?: string[];
+}
 
 interface MonitorSession {
   port: string;
@@ -78,24 +122,40 @@ interface MonitorSession {
 }
 
 function fnv1a32(s: string): number {
-  let h = 0x811c9dc5;
+  let h = 0x81_1c_9d_c5;
   for (let i = 0; i < s.length; i++) {
     h ^= s.charCodeAt(i);
-    h = Math.imul(h, 0x01000193);
+    h = Math.imul(h, 0x01_00_01_93);
   }
   return h >>> 0;
 }
 
 export class MixerApp extends LitElement {
-  @property({ type: String }) boardname = '';
-  @property({ type: String }) boardApiUuid = '';
-  @property({ type: String }) globalApiUuid = '';
+  static properties = {
+    boardname: { type: String },
+    boardApiUuid: { type: String },
+    globalApiUuid: { type: String },
+  };
+  declare boardname: string;
+  declare boardApiUuid: string;
+  declare globalApiUuid: string;
 
   private preset: Preset = { channels: {} };
   private manifests = new Map<string, Manifest>();
   private catalog: Manifest[] = [];
+  private catalogComplete = false;
+  private scanStatus: ScanStatus = { state: 'idle' };
   private portsIn: string[] = [];
   private portsOut: string[] = [];
+  private midiPortsIn: string[] = [];
+  private midiPortsOut: string[] = [];
+  private dingStatuses = new Map<string, string>();
+  private pianoOpen = false;
+  private confirmState: {
+    title: string;
+    message: string;
+    action: () => void;
+  } | null = null;
   private levels = new Map<string, number>();
   private statuses = new Map<string, string>();
   private meters = new Map<string, Map<number, number>>(); // addrHash -> slot -> value
@@ -108,16 +168,27 @@ export class MixerApp extends LitElement {
   private newChannelName = '';
   private newPresetName = '';
   private recordStatus = '';
+  private lastError = '';
   private monitors = new Map<string, MonitorSession>();
   private audioCtx: AudioContext | null = null;
   private routeTarget:
     | { kind: 'effect-inputs'; channel: string; effectId: string }
+    | { kind: 'effect-midi-inputs'; channel: string; effectId: string }
     | { kind: 'channel-input'; channel: string }
+    | { kind: 'channel-midi-input'; channel: string }
     | { kind: 'channel-outputs'; channel: string }
+    | { kind: 'channel-midi-output'; channel: string }
     | { kind: 'send-dest'; channel: string; effectId: string }
     | null = null;
   private popoverOpen = false;
   private api: ApiWidgetLike | null = null;
+
+  constructor() {
+    super();
+    this.boardname = '';
+    this.boardApiUuid = '';
+    this.globalApiUuid = '';
+  }
 
   override createRenderRoot(): HTMLElement {
     return this;
@@ -131,37 +202,58 @@ export class MixerApp extends LitElement {
   override disconnectedCallback(): void {
     for (const m of this.monitors.values()) {
       if (m.renewTimer) clearInterval(m.renewTimer);
-      m.decoder?.close();
+      this.closeDecoder(m);
     }
     this.monitors.clear();
     super.disconnectedCallback();
+  }
+
+  private closeDecoder(session: MonitorSession): void {
+    const dec = session.decoder;
+    session.decoder = null;
+    if (dec && dec.state !== 'closed') {
+      try {
+        dec.close();
+      } catch {
+        // Already closed by the browser (error path); nothing to do.
+      }
+    }
   }
 
   private apiBase(): string {
     return `/settings/mixer/${encodeURIComponent(this.boardname)}/api`;
   }
 
-  private async rest<T>(method: string, path: string, body?: unknown): Promise<T> {
+  private async rest<T>(
+    method: string,
+    path: string,
+    body?: unknown
+  ): Promise<T> {
     const resp = await fetch(`${this.apiBase()}${path}`, {
       method,
-      headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+      headers:
+        body === undefined ? undefined : { 'Content-Type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     if (!resp.ok) {
       const text = await resp.text();
-      throw new Error(`${method} ${path} -> ${resp.status}: ${text.slice(0, 200)}`);
+      throw new Error(
+        `${method} ${path} -> ${resp.status}: ${text.slice(0, 200)}`
+      );
     }
     return (await resp.json()) as T;
   }
 
   private async init(): Promise<void> {
     try {
-      const wm = (await import('/static/js/widget.mjs')) as { APIWidget: ApiWidgetCtor };
+      const wm = (await import('/static/js/widget.mjs')) as {
+        APIWidget: ApiWidgetCtor;
+      };
       this.api = new wm.APIWidget(this.boardApiUuid);
       this.api.upd = (value: unknown) => this.onPush(value);
       this.api.send(['refresh']);
-    } catch (e) {
-      console.error('mixer app init failed', e);
+    } catch (error) {
+      console.error('mixer app init failed', error);
     }
     await this.refreshAll();
     this.ready = true;
@@ -171,36 +263,86 @@ export class MixerApp extends LitElement {
   private onPush(value: unknown): void {
     if (!Array.isArray(value) || value.length === 0) return;
     const [kind, a, b, c] = value as [string, string, number, number];
-    if (kind === 'lv') {
-      this.levels.set(a, b);
-      this.requestUpdate();
-    } else if (kind === 'status') {
-      this.statuses.set(a, String(b));
-      this.requestUpdate();
-    } else if (kind === 'loadedPreset') {
-      this.loadedPreset = String(a);
-      this.requestUpdate();
-    } else if (kind === 'presets') {
-      this.presetNames = Array.isArray(b) ? (b as string[]) : [];
-      this.requestUpdate();
-    } else if (kind === 'channels' || kind === 'inports' || kind === 'outports'
-      || kind === 'effectTypes' || kind === 'ui_ready') {
-      // State changed server-side: refetch truth via REST (throttled by rAF).
-      void this.refreshAll();
-    } else if (kind === 'meter') {
-      const hash = String(a);
-      let m = this.meters.get(hash);
-      if (!m) {
-        m = new Map();
-        this.meters.set(hash, m);
+    switch (kind) {
+      case 'lv': {
+        this.levels.set(a, b);
+        this.requestUpdate();
+
+        break;
       }
-      m.set(Number(b), Number(c));
-      this.requestUpdate();
-    } else if (kind === 'monitor') {
-      this.onMonitorFrame(Number(a), String(b));
-    } else if (kind === 'recordingStatus') {
-      this.recordStatus = String(a);
-      this.requestUpdate();
+      case 'status': {
+        this.statuses.set(a, String(b));
+        this.requestUpdate();
+
+        break;
+      }
+      case 'loadedPreset': {
+        this.loadedPreset = String(a);
+        this.requestUpdate();
+
+        break;
+      }
+      case 'presets': {
+        this.presetNames = Array.isArray(a) ? (a as string[]) : [];
+        this.requestUpdate();
+
+        break;
+      }
+      case 'channels':
+      case 'inports':
+      case 'outports':
+      case 'midiinports':
+      case 'midioutports':
+      case 'effectTypes':
+      case 'ui_ready': {
+        // State changed server-side: refetch truth via REST (throttled by rAF).
+        void this.refreshAll();
+
+        break;
+      }
+      case 'effectScanStatus': {
+        this.scanStatus = (a as unknown as ScanStatus) ?? { state: 'idle' };
+        if (this.scanStatus.state === 'ready') {
+          this.catalogComplete = false;
+          void this.refreshCatalog();
+        }
+        this.requestUpdate();
+
+        break;
+      }
+      case 'dingStatus': {
+        this.dingStatuses.set(String(a), String(b));
+        if (String(b).startsWith('error')) {
+          this.lastError = `Ding failed: ${String(b)}`;
+        }
+        this.requestUpdate();
+
+        break;
+      }
+      case 'meter': {
+        const hash = String(a);
+        let m = this.meters.get(hash);
+        if (!m) {
+          m = new Map();
+          this.meters.set(hash, m);
+        }
+        m.set(Number(b), Number(c));
+        this.requestUpdate();
+
+        break;
+      }
+      case 'monitor': {
+        this.onMonitorFrame(Number(a), String(b));
+
+        break;
+      }
+      case 'recordingStatus': {
+        this.recordStatus = String(a);
+        this.requestUpdate();
+
+        break;
+      }
+      // No default
     }
   }
 
@@ -214,24 +356,24 @@ export class MixerApp extends LitElement {
     }
     this.refreshInFlight = (async () => {
       try {
-        // Catalog is static per engine process: fetch once.
-        const presetP = this.rest<Preset>('GET', '/preset');
-        const portsP = this.rest<{ inputs: string[]; outputs: string[] }>('GET', '/ports');
-        const effectsP = this.catalog.length
-          ? Promise.resolve({ effects: this.catalog })
-          : this.rest<{ effects: Manifest[] }>('GET', '/effects');
-        const [preset, effects, ports] = await Promise.all([presetP, effectsP, portsP]);
+        const [preset, ports] = await Promise.all([
+          this.rest<Preset>('GET', '/preset'),
+          this.rest<PortsResponse>('GET', '/ports'),
+        ]);
         this.preset = preset;
-        if (!this.catalog.length) {
-          this.catalog = effects.effects ?? [];
-          for (const e of this.catalog) this.manifests.set(e.uri, e);
-        }
-        this.portsIn = (ports.inputs ?? []).filter((p) => !/midi/i.test(p));
-        this.portsOut = (ports.outputs ?? []).filter((p) => !/midi/i.test(p));
+        this.portsIn = ports.audioInputs ?? ports.inputs ?? [];
+        this.portsOut = ports.audioOutputs ?? ports.outputs ?? [];
+        this.midiPortsIn = ports.midiInputs ?? [];
+        this.midiPortsOut = ports.midiOutputs ?? [];
         this.rebuildHashMap();
         this.requestUpdate();
-      } catch (e) {
-        console.error('mixer refresh failed', e);
+        // Catalog loads separately so a slow LV2 scan never
+        // blocks board rendering.
+        if (!this.catalogComplete) {
+          void this.refreshCatalog();
+        }
+      } catch (error) {
+        console.error('mixer refresh failed', error);
       } finally {
         this.refreshInFlight = null;
         if (this.refreshQueued) {
@@ -241,6 +383,33 @@ export class MixerApp extends LitElement {
       }
     })();
     return this.refreshInFlight;
+  }
+
+  private catalogInFlight: Promise<void> | null = null;
+
+  private async refreshCatalog(): Promise<void> {
+    if (this.catalogInFlight) return this.catalogInFlight;
+    this.catalogInFlight = (async () => {
+      try {
+        const effects = await this.rest<{
+          effects: Manifest[];
+          scan?: ScanStatus;
+          catalogGeneration?: number;
+        }>('GET', '/effects');
+        if (effects.scan) this.scanStatus = effects.scan;
+        this.catalog = effects.effects ?? [];
+        for (const e of this.catalog) this.manifests.set(e.uri, e);
+        // Only a ready scan's catalog is complete; a partial
+        // (still scanning) list must not be treated as final.
+        this.catalogComplete = this.scanStatus.state === 'ready';
+        this.requestUpdate();
+      } catch (error) {
+        console.error('catalog refresh failed', error);
+      } finally {
+        this.catalogInFlight = null;
+      }
+    })();
+    return this.catalogInFlight;
   }
 
   private rebuildHashMap(): void {
@@ -259,7 +428,7 @@ export class MixerApp extends LitElement {
     try {
       const m = await this.rest<Manifest>(
         'GET',
-        `/effects/manifest?uri=${encodeURIComponent(uri)}`,
+        `/effects/manifest?uri=${encodeURIComponent(uri)}`
       );
       this.manifests.set(uri, m);
       return m;
@@ -273,15 +442,17 @@ export class MixerApp extends LitElement {
     for (const [addr, v] of Object.entries(patch)) {
       const m = /^channel\/([^/]+)\/effect\/([^/]+)\/(.+)$/.exec(addr);
       if (m) {
-        const fx = this.preset.channels[m[1]]?.effects.find((e) => e.id === m[2]);
+        const fx = this.preset.channels[m[1]]?.effects.find(
+          (e) => e.id === m[2]
+        );
         if (fx) fx.params[m[3]] = v;
       }
     }
     this.requestUpdate();
     try {
       await this.rest('POST', '/params', patch);
-    } catch (e) {
-      console.error('setParams failed', e);
+    } catch (error) {
+      console.error('setParams failed', error);
       await this.refreshAll();
     }
   }
@@ -293,18 +464,126 @@ export class MixerApp extends LitElement {
     this.requestUpdate();
     try {
       await this.rest('POST', '/preset', next);
+      this.lastError = '';
       this.rebuildHashMap();
-    } catch (e) {
-      console.error('preset mutation failed', e);
+    } catch (error) {
+      console.error('preset mutation failed', error);
+      this.lastError = String(error);
+      this.requestUpdate();
       await this.refreshAll();
     }
+  }
+
+  // -- confirmations, ding, scan, piano ------------------------------------
+
+  private askConfirm(title: string, message: string, action: () => void): void {
+    this.confirmState = { title, message, action };
+    this.requestUpdate();
+    // Native <dialog>: focus Cancel (the safe default).
+    this.updateComplete.then(() => {
+      const dlg = this.querySelector<HTMLDialogElement>('.mixer-confirm');
+      const cancelBtn = dlg?.querySelector<HTMLButtonElement>('[data-testid="confirm-cancel"]');
+      (cancelBtn ?? dlg)?.focus();
+      dlg?.showModal();
+    });
+  }
+
+  private closeConfirm(confirmed: boolean): void {
+    const state = this.confirmState;
+    this.confirmState = null;
+    const dlg = this.querySelector<HTMLDialogElement>('.mixer-confirm');
+    if (dlg?.open) dlg.close();
+    this.requestUpdate();
+    if (confirmed) state?.action();
+  }
+
+  private renderConfirm(): TemplateResult {
+    const c = this.confirmState;
+    return html`<dialog
+      class="mixer-confirm"
+      aria-label=${c?.title ?? 'Confirm'}
+      @cancel=${() => {
+        this.confirmState = null;
+      }}
+    >
+      <h3>${c?.title ?? ''}</h3>
+      <p>${c?.message ?? ''}</p>
+      <div class="mixer-routing-actions">
+        <button
+          type="button"
+          data-testid="confirm-cancel"
+          @click=${() => this.closeConfirm(false)}
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          data-testid="confirm-ok"
+          @click=${() => this.closeConfirm(true)}
+        >
+          Delete
+        </button>
+      </div>
+    </dialog>`;
+  }
+
+  private async ding(channel: string): Promise<void> {
+    this.dingStatuses.set(channel, 'starting…');
+    this.requestUpdate();
+    try {
+      await this.rest('POST', `/channels/${encodeURIComponent(channel)}/ding`, {});
+      this.dingStatuses.set(channel, 'playing');
+    } catch (error) {
+      console.error('ding failed', error);
+      this.dingStatuses.set(channel, `error: ${String(error)}`);
+      this.lastError = `Ding failed: ${String(error)}`;
+    }
+    this.requestUpdate();
+  }
+
+  private async rescanEffects(): Promise<void> {
+    try {
+      const resp = await this.rest<{ started: boolean; scan?: ScanStatus }>(
+        'POST',
+        '/effects/rescan',
+        {},
+      );
+      if (resp.scan) this.scanStatus = resp.scan;
+      this.lastError = '';
+    } catch (error) {
+      console.error('rescan failed', error);
+      this.lastError = `Rescan failed: ${String(error)}`;
+    }
+    this.requestUpdate();
+  }
+
+  private pianoTargets(): PianoTarget[] {
+    const targets: PianoTarget[] = [];
+    for (const [name, ch] of Object.entries(this.preset.channels)) {
+      targets.push({
+        address: `channel/${name}/midi`,
+        label: `${name} (channel MIDI in)`,
+      });
+      for (const fx of ch.effects) {
+        const m = this.manifests.get(fx.uri);
+        const n = m?.midiIn ?? 0;
+        const fxName = m?.name ?? fx.uri;
+        for (let i = 0; i < n; i++) {
+          targets.push({
+            address: `channel/${name}/effect/${fx.id}/midi-in${i}`,
+            label: `${name}: ${fxName} (MIDI in ${i + 1})`,
+          });
+        }
+      }
+    }
+    return targets;
   }
 
   // -- monitor playback ---------------------------------------------------
 
   private ensureAudioCtx(): AudioContext {
     if (!this.audioCtx) {
-      this.audioCtx = new AudioContext({ sampleRate: 48000 });
+      this.audioCtx = new AudioContext({ sampleRate: 48_000 });
     }
     return this.audioCtx;
   }
@@ -312,9 +591,11 @@ export class MixerApp extends LitElement {
   private async toggleMonitor(port: string, channels: number): Promise<void> {
     const existing = this.monitors.get(port);
     if (existing) {
-      await this.rest('POST', '/monitor', { port, enabled: false }).catch(() => undefined);
+      await this.rest('POST', '/monitor', { port, enabled: false }).catch(
+        () => {}
+      );
       if (existing.renewTimer) clearInterval(existing.renewTimer);
-      existing.decoder?.close();
+      this.closeDecoder(existing);
       this.monitors.delete(port);
       this.requestUpdate();
       return;
@@ -324,20 +605,28 @@ export class MixerApp extends LitElement {
       enabled: true,
     });
     const ctx = this.ensureAudioCtx();
-    void ctx.resume().catch(() => undefined);
+    void ctx.resume().catch(() => {});
     let decoder: AudioDecoder | null = null;
     try {
       decoder = new AudioDecoder({
         output: (data) => this.playDecoded(port, data),
-        error: (e) => console.error('opus decode error', e),
+        error: (e) => {
+          console.error('opus decode error', e);
+          const sess = this.monitors.get(port);
+          if (sess) {
+            sess.error = `decode error: ${String(e)}`;
+            this.closeDecoder(sess);
+            this.requestUpdate();
+          }
+        },
       });
       decoder.configure({
         codec: 'opus',
-        sampleRate: 48000,
+        sampleRate: 48_000,
         numberOfChannels: channels,
       });
-    } catch (e) {
-      console.error('opus decoder configure failed', e);
+    } catch (error) {
+      console.error('opus decoder configure failed', error);
       decoder = null;
     }
     const session: MonitorSession = {
@@ -346,7 +635,9 @@ export class MixerApp extends LitElement {
       decoder,
       nextPlayTime: 0,
       renewTimer: globalThis.setInterval(() => {
-        void this.rest('POST', '/monitor', { port, enabled: true }).catch(() => undefined);
+        void this.rest('POST', '/monitor', { port, enabled: true }).catch(
+          () => {}
+        );
       }, 3000),
       error: decoder ? '' : 'WebCodecs Opus unavailable in this browser',
     };
@@ -383,22 +674,38 @@ export class MixerApp extends LitElement {
 
   private onMonitorFrame(messageType: number, b64: string): void {
     for (const session of this.monitors.values()) {
-      if (session.messageType !== messageType || !session.decoder) continue;
+      if (session.messageType !== messageType) continue;
+      const dec = session.decoder;
+      // Closed/unconfigured decoders (e.g. after an error) must not
+      // be fed: doing so throws on every 20 ms frame.
+      if (!dec || dec.state !== 'configured') {
+        if (dec) {
+          session.error = 'opus decoder stopped (browser closed the codec)';
+          this.closeDecoder(session);
+          this.requestUpdate();
+        }
+        break;
+      }
       const bin = atob(b64);
-      const bytes = new Uint8Array(bin.length + 4);
-      for (let i = 0; i < bin.length; i++) bytes[i + 4] = bin.charCodeAt(i);
-      const seq = new DataView(bytes.buffer).getUint32(0, true);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      if (bytes.length < 4) return;
+      const seq = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0, true);
       const packet = bytes.subarray(4);
       try {
-        session.decoder.decode(
+        dec.decode(
           new EncodedAudioChunk({
             type: 'key',
-            timestamp: seq * 20000,
+            timestamp: seq * 20_000,
             data: packet,
-          }),
+          })
         );
-      } catch (e) {
-        console.error('opus decode failed', e);
+      } catch (error) {
+        // Synchronous throw (invalid state raced with us): tear down
+        // once and stay quiet until the user re-enables monitoring.
+        session.error = `decode failed: ${String(error)}`;
+        this.closeDecoder(session);
+        this.requestUpdate();
       }
       break;
     }
@@ -410,17 +717,23 @@ export class MixerApp extends LitElement {
     const groups: RoutingSourceGroup[] = [];
     const internal: { address: string; label: string }[] = [];
     for (const [name, ch] of Object.entries(this.preset.channels)) {
-      internal.push({ address: `channel/${name}/input`, label: `${name} input` });
+      internal.push({
+        address: `channel/${name}/input`,
+        label: `${name} input`,
+      });
       for (const fx of ch.effects) {
         internal.push({
           address: `channel/${name}/effect/${fx.id}`,
           label: `${name}: ${this.manifests.get(fx.uri)?.name ?? fx.uri}`,
         });
       }
-      internal.push({ address: `channel/${name}/output`, label: `${name} output` });
+      internal.push({
+        address: `channel/${name}/output`,
+        label: `${name} output`,
+      });
     }
-    if (internal.length) groups.push({ label: 'Mixer', items: internal });
-    if (this.portsOut.length) {
+    if (internal.length > 0) groups.push({ label: 'Mixer', items: internal });
+    if (this.portsOut.length > 0) {
       groups.push({
         label: 'JACK sources',
         items: this.portsOut.map((p) => ({ address: `jack/${p}`, label: p })),
@@ -438,69 +751,213 @@ export class MixerApp extends LitElement {
     ];
   }
 
-  private openRouting(
-    target: NonNullable<MixerApp['routeTarget']>,
-  ): void {
-    this.routeTarget = target;
-    this.popoverOpen = true;
-    this.requestUpdate();
-    // Ports may have changed since load; refresh before showing.
-    void this.refreshAll();
+  private midiSourceGroups(): RoutingSourceGroup[] {
+    const groups: RoutingSourceGroup[] = [];
+    const internal: { address: string; label: string }[] = [];
+    for (const [name, ch] of Object.entries(this.preset.channels)) {
+      internal.push({
+        address: `channel/${name}/midi`,
+        label: `${name} MIDI in`,
+      });
+      for (const fx of ch.effects) {
+        const m = this.manifests.get(fx.uri);
+        if ((m?.midiOut ?? 0) > 0) {
+          internal.push({
+            address: `channel/${name}/effect/${fx.id}/midi`,
+            label: `${name}: ${m?.name ?? fx.uri} (MIDI out)`,
+          });
+          for (let i = 0; i < (m?.midiOut ?? 0); i++) {
+            internal.push({
+              address: `channel/${name}/effect/${fx.id}/midi${i}`,
+              label: `${name}: ${m?.name ?? fx.uri} (MIDI out ${i + 1})`,
+            });
+          }
+        }
+      }
+      internal.push({
+        address: `channel/${name}/midi-output`,
+        label: `${name} MIDI out`,
+      });
+    }
+    if (internal.length > 0) groups.push({ label: 'Mixer MIDI', items: internal });
+    if (this.midiPortsOut.length > 0) {
+      groups.push({
+        label: 'JACK MIDI sources',
+        items: this.midiPortsOut.map((p) => ({
+          address: `jack-midi/${p}`,
+          label: p,
+        })),
+      });
+    }
+    return groups;
   }
 
-  private async applyRouting(addresses: string[]): Promise<void> {
+  private midiDestGroups(): RoutingSourceGroup[] {
+    return [
+      {
+        label: 'JACK MIDI destinations',
+        items: this.midiPortsIn.map((p) => ({
+          address: `jack-midi/${p}`,
+          label: p,
+        })),
+      },
+    ];
+  }
+
+  private async openRouting(
+    target: NonNullable<MixerApp['routeTarget']>,
+  ): Promise<void> {
+    this.routeTarget = target;
+    // Refresh first so the popover's first paint has current ports.
+    await this.refreshAll();
+    this.popoverOpen = true;
+    this.requestUpdate();
+  }
+
+  private async applyRoutingTable(
+    routes: Record<string, string[]>,
+    output: number,
+  ): Promise<void> {
     const t = this.routeTarget;
     if (!t) return;
     if (t.kind === 'effect-inputs') {
       await this.mutatePreset((p) => {
         const fx = p.channels[t.channel]?.effects.find((e) => e.id === t.effectId);
-        if (fx) fx.inputs = addresses;
+        if (fx) {
+          fx.input_routes = routes;
+          fx.output = output;
+        }
       });
-    } else if (t.kind === 'channel-input') {
-      const first = addresses[0] ? addresses[0] : null;
-      await this.mutatePreset((p) => {
-        const ch = p.channels[t.channel];
-        if (ch) ch.input = first;
-      });
-    } else if (t.kind === 'channel-outputs') {
-      await this.mutatePreset((p) => {
-        const ch = p.channels[t.channel];
-        if (ch) ch.outputs = addresses;
-      });
-    } else if (t.kind === 'send-dest') {
-      const first = addresses[0] ?? null;
+    } else if (t.kind === 'effect-midi-inputs') {
       await this.mutatePreset((p) => {
         const fx = p.channels[t.channel]?.effects.find((e) => e.id === t.effectId);
-        if (fx) fx.destination = first?.replace(/^jack\//, '') ?? undefined;
+        if (fx) {
+          fx.midi_routes = routes;
+          fx.midi_output = output;
+        }
       });
+    }
+    this.routeTarget = null;
+  }
+
+  private async applyRouting(addresses: string[]): Promise<void> {
+    const t = this.routeTarget;
+    if (!t) return;
+    switch (t.kind) {
+      case 'effect-inputs': {
+        await this.mutatePreset((p) => {
+          const fx = p.channels[t.channel]?.effects.find(
+            (e) => e.id === t.effectId
+          );
+          if (fx) fx.inputs = addresses;
+        });
+
+        break;
+      }
+      case 'channel-input': {
+        const first = addresses[0] ? addresses[0] : null;
+        await this.mutatePreset((p) => {
+          const ch = p.channels[t.channel];
+          if (ch) ch.input = first;
+        });
+
+        break;
+      }
+      case 'channel-outputs': {
+        await this.mutatePreset((p) => {
+          const ch = p.channels[t.channel];
+          if (ch) ch.outputs = addresses;
+        });
+
+        break;
+      }
+      case 'effect-midi-inputs': {
+        await this.mutatePreset((p) => {
+          const fx = p.channels[t.channel]?.effects.find(
+            (e) => e.id === t.effectId
+          );
+          if (fx) fx.midi_inputs = addresses;
+        });
+
+        break;
+      }
+      case 'channel-midi-input': {
+        const first = addresses[0] ? addresses[0] : null;
+        await this.mutatePreset((p) => {
+          const ch = p.channels[t.channel];
+          if (ch) ch.midi_input = first;
+        });
+
+        break;
+      }
+      case 'channel-midi-output': {
+        const first = addresses[0] ? addresses[0] : null;
+        await this.mutatePreset((p) => {
+          const ch = p.channels[t.channel];
+          if (ch) ch.midi_output = first;
+        });
+
+        break;
+      }
+      case 'send-dest': {
+        const first = addresses[0] ?? null;
+        await this.mutatePreset((p) => {
+          const fx = p.channels[t.channel]?.effects.find(
+            (e) => e.id === t.effectId
+          );
+          if (fx) fx.destination = first?.replace(/^jack\//, '') ?? undefined;
+        });
+
+        break;
+      }
+      // No default
     }
     this.routeTarget = null;
   }
 
   // -- rendering -------------------------------------------------------------
 
-  private paramValue(channel: string, fx: EffectState, symbol: string): number {
+  private paramValue(
+    _channel: string,
+    fx: EffectState,
+    symbol: string
+  ): number {
     const v = fx.params[symbol];
     if (typeof v === 'number') return v;
-    return this.manifests.get(fx.uri)?.controls.find((c) => c.symbol === symbol)?.default ?? 0;
+    return (
+      this.manifests.get(fx.uri)?.controls.find((c) => c.symbol === symbol)
+        ?.default ?? 0
+    );
   }
 
-  private renderControl(channel: string, fx: EffectState, c: ManifestControl): TemplateResult {
+  private renderControl(
+    channel: string,
+    fx: EffectState,
+    c: ManifestControl
+  ): TemplateResult {
     const addrBase = `channel/${channel}/effect/${fx.id}`;
     const value = this.paramValue(channel, fx, c.symbol);
     const rowId = `param-row-${c.symbol}`;
     if (c.widget === 'select' && c.options) {
-      return html`<tr data-testid=${rowId}>
+      return html`<tr data-testid="${rowId}">
         <td>${c.label}</td>
         <td>
           <select
-            @change=${(e: Event) => {
+            @change="${(e: Event) => {
               const sel = e.target as HTMLSelectElement;
-              void this.setParams({ [`${addrBase}/${c.symbol}`]: Number(sel.value) });
-            }}
+              void this.setParams({
+                [`${addrBase}/${c.symbol}`]: Number(sel.value),
+              });
+            }}"
           >
             ${c.options.map(
-              (o) => html`<option value=${o.value} ?selected=${o.value === value}>${o.label}</option>`,
+              (o) =>
+                html`<option
+                  value="${o.value}"
+                  ?selected="${o.value === value}"
+                >
+                  ${o.label}
+                </option>`
             )}
           </select>
         </td>
@@ -508,16 +965,18 @@ export class MixerApp extends LitElement {
       </tr>`;
     }
     if (c.widget === 'toggle') {
-      return html`<tr data-testid=${rowId}>
+      return html`<tr data-testid="${rowId}">
         <td>${c.label}</td>
         <td>
           <input
             type="checkbox"
             .checked=${value !== 0}
-            @change=${(e: Event) => {
+            @change="${(e: Event) => {
               const cb = e.target as HTMLInputElement;
-              void this.setParams({ [`${addrBase}/${c.symbol}`]: cb.checked ? 1 : 0 });
-            }}
+              void this.setParams({
+                [`${addrBase}/${c.symbol}`]: cb.checked ? 1 : 0,
+              });
+            }}"
           />
         </td>
         <td></td>
@@ -525,19 +984,24 @@ export class MixerApp extends LitElement {
     }
     if (c.widget === 'button') {
       const isRecorder = fx.uri === 'builtin:recorder';
-      return html`<tr data-testid=${rowId}>
+      return html`<tr data-testid="${rowId}">
         <td>${c.label}</td>
         <td>
           ${isRecorder
             ? html`<button
-                @click=${() => void this.recorderToggle(channel, fx.id)}
+                @click="${() => void this.recorderToggle(channel, fx.id)}"
               >
-                ${this.recordStatus === 'recording' ? 'Stop recording' : 'Start recording'}
+                ${this.recordStatus === 'recording'
+                  ? 'Stop recording'
+                  : 'Start recording'}
               </button>`
             : html`<button
-                @pointerdown=${() => void this.setParams({ [`${addrBase}/${c.symbol}`]: 1 })}
-                @pointerup=${() => void this.setParams({ [`${addrBase}/${c.symbol}`]: 0 })}
-                @pointerleave=${() => void this.setParams({ [`${addrBase}/${c.symbol}`]: 0 })}
+                @pointerdown="${() =>
+                  void this.setParams({ [`${addrBase}/${c.symbol}`]: 1 })}"
+                @pointerup="${() =>
+                  void this.setParams({ [`${addrBase}/${c.symbol}`]: 0 })}"
+                @pointerleave="${() =>
+                  void this.setParams({ [`${addrBase}/${c.symbol}`]: 0 })}"
               >
                 ${c.label}
               </button>`}
@@ -547,21 +1011,26 @@ export class MixerApp extends LitElement {
     }
     if (c.widget === 'jackdest') {
       const dest = fx.destination ?? '';
-      return html`<tr data-testid=${rowId}>
+      return html`<tr data-testid="${rowId}">
         <td>${c.label}</td>
         <td>
           <select
-            @change=${(e: Event) => {
+            @change="${(e: Event) => {
               const sel = e.target as HTMLSelectElement;
               void this.mutatePreset((p) => {
-                const f = p.channels[channel]?.effects.find((x) => x.id === fx.id);
+                const f = p.channels[channel]?.effects.find(
+                  (x) => x.id === fx.id
+                );
                 if (f) f.destination = sel.value || undefined;
               });
-            }}
+            }}"
           >
-            <option value="" ?selected=${!dest}>(none)</option>
+            <option value="" ?selected="${!dest}">(none)</option>
             ${this.portsIn.map(
-              (p) => html`<option value=${p} ?selected=${p === dest}>${p}</option>`,
+              (p) =>
+                html`<option value="${p}" ?selected="${p === dest}">
+                  ${p}
+                </option>`
             )}
           </select>
         </td>
@@ -573,11 +1042,14 @@ export class MixerApp extends LitElement {
     const max = c.max ?? 1;
     const isLog = c.curve === 'logarithmic' && min > 0;
     const toPos = (v: number): number =>
-      isLog ? (Math.log(Math.max(v, min)) - Math.log(min)) / (Math.log(max) - Math.log(min)) : v;
+      isLog
+        ? (Math.log(Math.max(v, min)) - Math.log(min)) /
+          (Math.log(max) - Math.log(min))
+        : v;
     const fromPos = (t: number): number =>
       isLog ? Math.exp(Math.log(min) + t * (Math.log(max) - Math.log(min))) : t;
     const pos = toPos(value);
-    return html`<tr data-testid=${rowId}>
+    return html`<tr data-testid="${rowId}">
       <td>${c.label}${c.unit ? ` (${c.unit})` : ''}</td>
       <td>
         <smooth-range
@@ -585,107 +1057,162 @@ export class MixerApp extends LitElement {
           .min=${isLog ? 0 : min}
           .max=${isLog ? 1 : max}
           .step=${c.step ?? 0}
-          vtitle=${c.label}
-          @smooth-input=${(e: CustomEvent<number>) => {
+          vtitle="${c.label}"
+          @smooth-input="${(e: CustomEvent<number>) => {
             const raw = isLog ? fromPos(e.detail) : e.detail;
             const rounded = c.integer ? Math.round(raw) : raw;
             void this.setParams({ [`${addrBase}/${c.symbol}`]: rounded });
-          }}
+          }}"
         ></smooth-range>
       </td>
       <td data-testid="param-value" class="num-param-value">
-        ${c.integer ? Math.round(value) : value.toFixed(c.step && c.step < 1 ? 2 : 1)}
+        ${c.integer
+          ? Math.round(value)
+          : value.toFixed(c.step && c.step < 1 ? 2 : 1)}
       </td>
     </tr>`;
   }
 
   private async recorderToggle(channel: string, fxId: string): Promise<void> {
-    const action = this.recordStatus === 'recording' ? 'record-stop' : 'record-start';
+    const action =
+      this.recordStatus === 'recording' ? 'record-stop' : 'record-start';
     try {
       const resp = await this.rest<{ ok: boolean; path?: string }>(
         'POST',
         `/channels/${encodeURIComponent(channel)}/effects/${encodeURIComponent(fxId)}/action`,
-        { action },
+        { action }
       );
       this.recordStatus = action === 'record-start' ? 'recording' : 'off';
       if (resp.path) this.recordStatus = `${this.recordStatus}: ${resp.path}`;
-    } catch (e) {
-      this.recordStatus = `error: ${String(e)}`;
+    } catch (error) {
+      this.recordStatus = `error: ${String(error)}`;
     }
     this.requestUpdate();
   }
 
-  private renderEffect(channel: string, fx: EffectState, index: number, count: number): TemplateResult {
+  private renderEffect(
+    channel: string,
+    fx: EffectState,
+    index: number,
+    count: number
+  ): TemplateResult {
     const manifest = this.manifests.get(fx.uri);
     const addr = `channel/${channel}/effect/${fx.id}`;
     const hash = String(fnv1a32(addr));
     const meterVals = this.meters.get(hash);
     const monitoring = this.monitors.has(addr);
     const chWidth = this.preset.channels[channel]?.channels ?? 2;
-    return html`<div data-testid=${`effect-box-${fx.uri}`} class="mixer-effect">
+    return html`<div
+      data-testid="${`effect-box-${fx.uri}`}"
+      class="mixer-effect"
+    >
       <details open>
-        <summary data-testid="effect-title-id" class="tool-bar">
-          <span>${manifest?.name ?? fx.uri}</span>
-          <span class="mixer-effect-id">${fx.id.slice(0, 8)}</span>
+        <summary data-testid="effect-title-id" class="tool-bar undecorated">
+          <p>${manifest?.name ?? fx.uri}</p>
           <button
             data-testid="move-effect-up-button"
             title="Move up"
-            ?disabled=${index === 0}
-            @click=${(e: Event) => {
+            ?disabled="${index === 0}"
+            @click="${(e: Event) => {
               e.preventDefault();
               void this.moveEffect(channel, fx.id, index - 1);
-            }}
-          >↑</button>
+            }}"
+          >
+            ↑
+          </button>
           <button
             data-testid="move-effect-down-button"
             title="Move down"
-            ?disabled=${index === count - 1}
-            @click=${(e: Event) => {
+            ?disabled="${index === count - 1}"
+            @click="${(e: Event) => {
               e.preventDefault();
               void this.moveEffect(channel, fx.id, index + 1);
-            }}
-          >↓</button>
+            }}"
+          >
+            ↓
+          </button>
           <button
             title="Route inputs"
-            @click=${(e: Event) => {
+            @click="${(e: Event) => {
               e.preventDefault();
-              this.openRouting({ kind: 'effect-inputs', channel, effectId: fx.id });
-            }}
-          >Route…</button>
+              void this.openRouting({
+                kind: 'effect-inputs',
+                channel,
+                effectId: fx.id,
+              });
+            }}"
+          >
+            Route…
+          </button>
+          ${(manifest?.midiIn ?? 0) > 0
+            ? html`<button
+                data-testid="midi-route-button"
+                title="Route MIDI inputs"
+                @click="${(e: Event) => {
+                  e.preventDefault();
+                  void this.openRouting({
+                    kind: 'effect-midi-inputs',
+                    channel,
+                    effectId: fx.id,
+                  });
+                  }}"
+              >
+                MIDI…
+              </button>`
+            : nothing}
           <button
-            title="Monitor (Opus)"
+            title="${this.monitors.get(addr)?.error ?? 'Monitor (Opus)'}"
             data-testid="monitor-button"
-            ?aria-pressed=${monitoring}
-            @click=${(e: Event) => {
+            ?aria-pressed="${monitoring}"
+            @click="${(e: Event) => {
               e.preventDefault();
               void this.toggleMonitor(addr, chWidth);
-            }}
-          >${monitoring ? '◉ Monitor' : '○ Monitor'}</button>
+            }}"
+          >
+            ${monitoring ? '◉ Monitor' : '○ Monitor'}${this.monitors.get(addr)
+              ?.error
+              ? ' ⚠'
+              : ''}
+          </button>
           <button
             data-testid="delete-effect-button"
             title="Delete effect"
-            @click=${(e: Event) => {
+            @click="${(e: Event) => {
               e.preventDefault();
-              void this.deleteEffect(channel, fx.id);
-            }}
-          >✕</button>
+              const label = manifest?.name ?? fx.uri;
+              this.askConfirm(
+                'Delete effect?',
+                `Delete “${label}” from channel “${channel}”? This cannot be undone.`,
+                () => void this.deleteEffect(channel, fx.id),
+              );
+            }}"
+          >
+            ✕
+          </button>
         </summary>
         <table class="mixer-params">
           ${manifest
             ? manifest.controls.map((c) => this.renderControl(channel, fx, c))
-            : html`<tr><td>Loading manifest…</td></tr>`}
+            : html`<tr>
+                <td>Loading manifest…</td>
+              </tr>`}
           ${manifest?.meters?.map(
-            (m) => html`<tr>
-              <td>${m.label}</td>
-              <td>
-                <meter
-                  min=${m.min ?? -60}
-                  max=${m.max ?? 0}
-                  .value=${meterVals?.get(m.index) ?? m.min ?? 0}
-                ></meter>
-              </td>
-              <td>${(meterVals?.get(m.index) ?? 0).toFixed(1)}${m.unit ? ` ${m.unit}` : ''}</td>
-            </tr>`,
+            (m) =>
+              html`<tr>
+                <td>${m.label}</td>
+                <td>
+                  <meter
+                    min="${m.min ?? -60}"
+                    max="${m.max ?? 0}"
+                    .value=${meterVals?.get(m.index) ?? m.min ?? 0}
+                  ></meter>
+                </td>
+                <td>
+                  ${(meterVals?.get(m.index) ?? 0).toFixed(1)}${m.unit
+                    ? ` ${m.unit}`
+                    : ''}
+                </td>
+              </tr>`
           ) ?? nothing}
         </table>
       </details>
@@ -706,16 +1233,20 @@ export class MixerApp extends LitElement {
     return `channel/${channel}/input`;
   }
 
-  private async moveEffect(channel: string, fxId: string, position: number): Promise<void> {
+  private async moveEffect(
+    channel: string,
+    fxId: string,
+    position: number
+  ): Promise<void> {
     try {
       await this.rest(
         'POST',
         `/channels/${encodeURIComponent(channel)}/effects/${encodeURIComponent(fxId)}/move`,
-        { position },
+        { position }
       );
       await this.refreshAll();
-    } catch (e) {
-      console.error('move failed', e);
+    } catch (error) {
+      console.error('move failed', error);
     }
   }
 
@@ -723,11 +1254,11 @@ export class MixerApp extends LitElement {
     try {
       await this.rest(
         'DELETE',
-        `/channels/${encodeURIComponent(channel)}/effects/${encodeURIComponent(fxId)}`,
+        `/channels/${encodeURIComponent(channel)}/effects/${encodeURIComponent(fxId)}`
       );
       await this.refreshAll();
-    } catch (e) {
-      console.error('delete effect failed', e);
+    } catch (error) {
+      console.error('delete effect failed', error);
     }
   }
 
@@ -735,61 +1266,119 @@ export class MixerApp extends LitElement {
     const level = this.levels.get(name) ?? -99;
     const status = this.statuses.get(name) ?? '';
     const monitoringOut = this.monitors.has(`channel/${name}/output`);
-    return html`<div data-testid=${`channel-box-${name}`} class="card mixer-channel">
+    return html`<div
+      data-testid="${`channel-box-${name}`}"
+      class="card mixer-channel"
+    >
       <div class="mixer-channel-head tool-bar">
-        <strong>${name}</strong>
-        <small data-testid="channel-status" style="border: none">${status}</small>
+        <p><strong>${name}</strong>
+        <small data-testid="channel-status"
+          >${status}</small
+        ><p>
         <button
           data-testid="channel-input"
           title="Channel input source"
-          @click=${() =>
-            this.openRouting({ kind: 'channel-input', channel: name })}
+          @click="${() =>
+            void this.openRouting({ kind: 'channel-input', channel: name })}"
         >
           In: ${ch.input ? ch.input.replace(/^jack\//, '') : '(none)'}
         </button>
         <button
+          data-testid="channel-midi-input"
+          title="Channel MIDI input source"
+          @click="${() =>
+            void this.openRouting({
+              kind: 'channel-midi-input',
+              channel: name,
+            })}"
+        >
+          MIDI In: ${ch.midi_input
+            ? ch.midi_input.replace(/^(jack-midi|jack)\//, '')
+            : '(none)'}
+        </button>
+        <button
+          data-testid="ding-button"
+          title="Play test tone via mpv into this channel's input"
+          @click="${() => void this.ding(name)}"
+        >
+          🔔 Ding${this.dingStatuses.get(name)
+            ? ` (${this.dingStatuses.get(name)})`
+            : ''}
+        </button>
+        <button
+          title="${this.monitors.get(`channel/${name}/output`)?.error ??
+          'Monitor channel output (Opus)'}"
           data-testid="monitor-output-button"
-          ?aria-pressed=${monitoringOut}
-          @click=${() => void this.toggleMonitor(`channel/${name}/output`, ch.channels)}
+          ?aria-pressed="${monitoringOut}"
+          @click="${() =>
+            void this.toggleMonitor(`channel/${name}/output`, ch.channels)}"
         >
           ${monitoringOut ? '◉ Monitor out' : '○ Monitor out'}
         </button>
         <button
           data-testid="delete-button"
-          @click=${async () => {
-            try {
-              await this.rest('DELETE', `/channels/${encodeURIComponent(name)}`);
-              await this.refreshAll();
-            } catch (e) {
-              console.error('delete channel failed', e);
-            }
-          }}
+          @click="${() => {
+            this.askConfirm(
+              'Delete channel?',
+              `Delete channel “${name}” and all its effects? This cannot be undone.`,
+              () => {
+                void (async () => {
+                  try {
+                    await this.rest(
+                      'DELETE',
+                      `/channels/${encodeURIComponent(name)}`
+                    );
+                    await this.refreshAll();
+                  } catch (error) {
+                    console.error('delete channel failed', error);
+                  }
+                })();
+              },
+            );
+          }}"
         >
           Delete
         </button>
       </div>
 
       <div data-testid="effect-chain" class="mixer-chain">
-        ${ch.effects.map((fx, i) => this.renderEffect(name, fx, i, ch.effects.length))}
+        ${ch.effects.map((fx, i) =>
+          this.renderEffect(name, fx, i, ch.effects.length)
+        )}
       </div>
 
       <div class="mixer-channel-foot tool-bar">
         <button
           data-testid="show-effects-menu"
-          @click=${() => {
+          @click="${() => {
             this.addFxFor = this.addFxFor === name ? null : name;
             this.requestUpdate();
-          }}
+          }}"
         >
           Add effect…
         </button>
         <button
           data-testid="channel-output"
           title="Channel outputs"
-          @click=${() =>
-            this.openRouting({ kind: 'channel-outputs', channel: name })}
+          @click="${() =>
+            void this.openRouting({ kind: 'channel-outputs', channel: name })}"
         >
-          Out: ${ch.outputs.map((o) => o.replace(/^jack\//, '')).join(', ') || '(none)'}
+          Out:
+          ${ch.outputs.map((o) => o.replace(/^jack\//, '')).join(', ') ||
+          '(none)'}
+        </button>
+        <button
+          data-testid="channel-midi-output"
+          title="Channel MIDI output destination"
+          @click="${() =>
+            void this.openRouting({
+              kind: 'channel-midi-output',
+              channel: name,
+            })}"
+        >
+          MIDI Out: ${ch.midi_output
+            ? ch.midi_output.replace(/^(jack-midi|jack)\//, '')
+            : '(none)'}
         </button>
         <label>
           Fader
@@ -799,12 +1388,14 @@ export class MixerApp extends LitElement {
             .min=${-60}
             .max=${12}
             .step=${0.25}
-            @smooth-input=${(e: CustomEvent<number>) => {
+            @smooth-input="${(e: CustomEvent<number>) => {
               void this.setParams({ [`channel/${name}/output`]: e.detail });
-            }}
+            }}"
           ></smooth-range>
         </label>
-        <meter
+      </div>
+      <div class="tool-bar">
+            <meter
           data-testid="channel-level-meter"
           min="-60"
           max="3"
@@ -815,7 +1406,7 @@ export class MixerApp extends LitElement {
         <p style="width: 5em" data-testid="channel-level-value">
           ${level <= -90 ? '−∞' : `${level.toFixed(1)} dB`}
         </p>
-      </div>
+        </div>
       ${this.addFxFor === name ? this.renderAddEffectMenu(name) : nothing}
     </div>`;
   }
@@ -823,7 +1414,10 @@ export class MixerApp extends LitElement {
   private renderAddEffectMenu(channel: string): TemplateResult {
     const q = this.fxSearch.toLowerCase();
     const all = this.catalog.filter(
-      (e) => !q || e.name.toLowerCase().includes(q) || e.uri.toLowerCase().includes(q),
+      (e) =>
+        !q ||
+        e.name.toLowerCase().includes(q) ||
+        e.uri.toLowerCase().includes(q)
     );
     const list = all.slice(0, 60);
     return html`<div data-testid="effects-menu" class="mixer-effects-menu">
@@ -831,31 +1425,49 @@ export class MixerApp extends LitElement {
         type="search"
         placeholder="Search effects…"
         .value=${this.fxSearch}
-        @input=${(e: Event) => {
+        @input="${(e: Event) => {
           this.fxSearch = (e.target as HTMLInputElement).value;
           this.requestUpdate();
-        }}
+        }}"
       />
-      ${all.length > 60 ? html`<div class="mixer-effects-note">Showing 60 of ${all.length} — refine search</div>` : nothing}
+      ${all.length > 60
+        ? html`<div class="mixer-effects-note">
+            Showing 60 of ${all.length} — refine search
+          </div>`
+        : nothing}
       <div class="mixer-effects-list">
         ${list.map(
-          (e) => html`<button
-            data-testid=${`add-effect-${e.uri}`}
-            title=${e.uri}
-            @click=${async () => {
-              try {
-                await this.rest('POST', `/channels/${encodeURIComponent(channel)}/effects`, {
-                  uri: e.uri,
-                });
-                this.addFxFor = null;
-                await this.refreshAll();
-              } catch (err) {
-                console.error('add effect failed', err);
-              }
-            }}
-          >
-            ${e.name}
-          </button>`,
+          (e) => {
+            const badge =
+              e.kind === 'instrument'
+                ? ' 🎹 instrument'
+                : e.kind === 'midi-processor'
+                  ? ' 🎛 MIDI'
+                  : (e.midiIn ?? 0) > 0 || (e.midiOut ?? 0) > 0
+                    ? ' 🎛'
+                    : '';
+            return html`<button
+              data-testid="${`add-effect-${e.uri}`}"
+              title="${e.uri}"
+              @click="${async () => {
+                try {
+                  await this.rest(
+                    'POST',
+                    `/channels/${encodeURIComponent(channel)}/effects`,
+                    {
+                      uri: e.uri,
+                    }
+                  );
+                  this.addFxFor = null;
+                  await this.refreshAll();
+                } catch (error) {
+                  console.error('add effect failed', error);
+                }
+              }}"
+            >
+              ${e.name}${badge}
+            </button>`;
+          }
         )}
       </div>
     </div>`;
@@ -867,103 +1479,276 @@ export class MixerApp extends LitElement {
       <div class="mixer-board">
         <header class="mixer-header">
           <h2>Mixing Board</h2>
-          <span>${this.ready ? '' : 'Loading…'}</span>
-          <label>
-            Preset
-            <select
-              data-testid="preset-select"
-              @change=${(e: Event) => {
-                const sel = e.target as HTMLSelectElement;
-                this.api?.send(['loadPreset', sel.value]);
-              }}
+          <div class="tool-bar">
+            ${this.ready ? '' : html`<p class="warning">Loading</p>`}
+            ${this.lastError
+              ? html`<span class="mixer-error" role="alert error"
+                  >${this.lastError}</span
+                >`
+              : nothing}
+            <label>
+              Preset
+              <select
+                data-testid="preset-select"
+                @change="${(e: Event) => {
+                  const sel = e.target as HTMLSelectElement;
+                  this.api?.send(['loadPreset', sel.value]);
+                }}"
+              >
+                ${this.presetNames.map(
+                  (p) =>
+                    html`<option
+                      value="${p}"
+                      ?selected="${p === this.loadedPreset}"
+                    >
+                      ${p}
+                    </option>`
+                )}
+              </select>
+            </label>
+            <input
+              data-testid="new-preset-name"
+              type="text"
+              placeholder="New preset name"
+              .value=${this.newPresetName}
+              @input="${(e: Event) => {
+                this.newPresetName = (e.target as HTMLInputElement).value;
+              }}"
+            />
+            <button
+              data-testid="save-preset-button"
+              @click="${() => {
+                if (this.newPresetName)
+                  this.api?.send(['savePreset', this.newPresetName]);
+              }}"
             >
-              ${this.presetNames.map(
-                (p) => html`<option value=${p} ?selected=${p === this.loadedPreset}>${p}</option>`,
-              )}
-            </select>
-          </label>
-          <input
-            data-testid="new-preset-name"
-            type="text"
-            placeholder="New preset name"
-            .value=${this.newPresetName}
-            @input=${(e: Event) => {
-              this.newPresetName = (e.target as HTMLInputElement).value;
-            }}
-          />
-          <button
-            data-testid="save-preset-button"
-            @click=${() => {
-              if (this.newPresetName) this.api?.send(['savePreset', this.newPresetName]);
-            }}
-          >
-            Save
-          </button>
-          <button
-            data-testid="delete-preset-button"
-            title="Delete selected preset"
-            @click=${() => {
-              if (this.loadedPreset) this.api?.send(['deletePreset', this.loadedPreset]);
-            }}
-          >
-            Delete preset
-          </button>
+              Save
+            </button>
+            <button
+              data-testid="delete-preset-button"
+              title="Delete selected preset"
+              @click="${() => {
+                if (this.loadedPreset) {
+                  const name = this.loadedPreset;
+                  this.askConfirm(
+                    'Delete preset?',
+                    `Delete preset “${name}”? This cannot be undone.`,
+                    () => this.api?.send(['deletePreset', name]),
+                  );
+                }
+              }}"
+            >
+              Delete preset
+            </button>
+            <span data-testid="scan-status" class="mixer-scan-status">
+              ${this.scanStatus.state === 'running'
+                ? '🔎 Scanning LV2 plugins…'
+                : this.scanStatus.state === 'ready'
+                  ? `LV2 plugins: ${this.scanStatus.supported_count ?? this.catalog.length} ready`
+                  : this.scanStatus.state === 'failed'
+                    ? `LV2 scan failed${this.scanStatus.error ? `: ${this.scanStatus.error}` : ''}`
+                    : 'LV2 scan idle'}
+            </span>
+            <button
+              data-testid="rescan-button"
+              title="Rescan LV2 plugins"
+              ?disabled="${this.scanStatus.state === 'running'}"
+              @click="${() => void this.rescanEffects()}"
+            >
+              Rescan plugins
+            </button>
+            <button
+              data-testid="piano-button"
+              title="Virtual piano (ephemeral MIDI test keys)"
+              @click="${() => {
+                this.pianoOpen = !this.pianoOpen;
+                this.requestUpdate();
+              }}"
+            >
+              🎹 Piano
+            </button>
+          </div>
           ${this.recordStatus && this.recordStatus !== 'off'
-            ? html`<span data-testid="recording-status" class="mixer-rec-status">${this.recordStatus}</span>`
+            ? html`<span data-testid="recording-status" class="mixer-rec-status"
+                >${this.recordStatus}</span
+              >`
             : nothing}
         </header>
 
         <div class="mixer-channels">
-          ${channelNames.map((n) => this.renderChannel(n, this.preset.channels[n]))}
+          ${channelNames.map((n) =>
+            this.renderChannel(n, this.preset.channels[n])
+          )}
         </div>
 
-        <div class="mixer-add-channel">
+        <div class="tool-bar">
           <input
             data-testid="new-channel-name"
             type="text"
             placeholder="New channel name"
             .value=${this.newChannelName}
-            @input=${(e: Event) => {
+            @input="${(e: Event) => {
               this.newChannelName = (e.target as HTMLInputElement).value;
-            }}
+            }}"
           />
           <button
             data-testid="add-stereo-channel"
-            @click=${async () => {
+            @click="${async () => {
               await this.addChannel(2);
-            }}
+            }}"
           >
-            Add stereo channel
+            <span class="mdi mdi-plus"></span>
+            Stereo
           </button>
           <button
             data-testid="add-mono-channel"
-            @click=${async () => {
+            @click="${async () => {
               await this.addChannel(1);
-            }}
+            }}"
           >
-            Add mono channel
+            <span class="mdi mdi-plus"></span>
+            Mono
           </button>
         </div>
 
         <mixer-routing-popover
+          .table=${this.popoverTable()}
           .sources=${this.popoverSources()}
           .selected=${this.popoverSelected()}
-          .multiple=${this.routeTarget?.kind === 'effect-inputs' || this.routeTarget?.kind === 'channel-outputs'}
+          .multiple=${this.routeTarget?.kind === 'effect-inputs' ||
+          this.routeTarget?.kind === 'effect-midi-inputs' ||
+          this.routeTarget?.kind === 'channel-outputs'}
           .title=${this.popoverTitle()}
           .open=${this.popoverOpen}
           @routing-select=${(e: CustomEvent<string[]>) => {
             this.popoverOpen = false;
             void this.applyRouting(e.detail);
           }}
+          @routing-table-select=${(e: CustomEvent<{ routes: Record<string, string[]>; output: number }>) => {
+            this.popoverOpen = false;
+            void this.applyRoutingTable(e.detail.routes, e.detail.output);
+          }}
+          @routing-close=${() => {
+            this.popoverOpen = false;
+            this.requestUpdate();
+          }}
         ></mixer-routing-popover>
+
+        <mixer-midi-piano
+          .open=${this.pianoOpen}
+          .targets=${this.pianoTargets()}
+          @midi-inject=${(e: CustomEvent) => {
+            void this.rest('POST', '/midi/inject', e.detail).catch((err) =>
+              console.error('midi inject failed', err),
+            );
+          }}
+          @piano-close=${() => {
+            this.pianoOpen = false;
+            this.requestUpdate();
+          }}
+        ></mixer-midi-piano>
+
+        ${this.renderConfirm()}
       </div>
     `;
+  }
+
+  private popoverTable(): RoutingTable | null {
+    const t = this.routeTarget;
+    if (!t || (t.kind !== 'effect-inputs' && t.kind !== 'effect-midi-inputs'))
+      return null;
+    const ch = this.preset.channels[t.channel];
+    const fx = ch?.effects.find((e) => e.id === t.effectId);
+    if (!ch || !fx) return null;
+    const manifest = this.manifests.get(fx.uri);
+    const isMidi = t.kind === 'effect-midi-inputs';
+    const w = ch.channels;
+    const audioIn = isMidi ? (manifest?.midiIn ?? 0) : (manifest?.audioIn ?? w);
+    const audioOut = isMidi
+      ? (manifest?.midiOut ?? 0)
+      : (manifest?.audioOut ?? w);
+    if (!isMidi) {
+      const simple =
+        (audioIn === w && audioOut === w) ||
+        (audioIn === 1 && audioOut === 1 && w === 2) ||
+        (audioIn === 2 && audioOut === 2 && w === 1);
+      if (simple) return null;
+    }
+    // MIDI tables are per-port (width 1); audio tables group by
+    // graph width.
+    const groupW = isMidi ? 1 : w;
+    const inPorts = Math.max(1, Math.ceil(audioIn / groupW));
+    const outPorts = Math.max(1, Math.ceil(audioOut / groupW));
+    const portLabel = (
+      ports: { name: string }[] | undefined,
+      group: number,
+    ): string => {
+      const names = (ports ?? [])
+        .slice(group * groupW, group * groupW + groupW)
+        .map((p) => p.name || '?');
+      return names.length ? names.join(' + ') : `port ${group}`;
+    };
+    const columns = Array.from({ length: inPorts }, (_, g) =>
+      portLabel(isMidi ? manifest?.midiInputs : manifest?.audioInputs, g),
+    );
+    const outputs =
+      outPorts > 1
+        ? Array.from({ length: outPorts }, (_, g) =>
+            portLabel(isMidi ? manifest?.midiOutputs : manifest?.audioOutputs, g),
+          )
+        : undefined;
+    const rows = (
+      isMidi ? this.midiSourceGroups() : this.sourceGroups()
+    ).flatMap((g) => g.items);
+    const values: Record<string, string[]> = {};
+    for (let g = 0; g < inPorts; g++) {
+      if (isMidi) {
+        const routed = fx.midi_routes?.[String(g)];
+        if (routed?.length) {
+          values[String(g)] = routed;
+        } else if (g === 0) {
+          values[String(g)] =
+            fx.midi_inputs && fx.midi_inputs.length > 0
+              ? fx.midi_inputs
+              : [this.midiChainPrev(t.channel, fx.id)];
+        }
+      } else {
+        const routed = fx.input_routes?.[String(g)];
+        if (routed?.length) {
+          values[String(g)] = routed;
+        } else if (g === 0) {
+          values[String(g)] =
+            fx.inputs.length ? fx.inputs : [this.chainPrev(t.channel, fx.id)];
+        }
+      }
+    }
+    return {
+      columns,
+      rows,
+      values,
+      outputs,
+      selectedOutput: isMidi ? (fx.midi_output ?? 0) : (fx.output ?? 0),
+    };
+  }
+
+  private midiChainPrev(channel: string, effectId: string): string {
+    const ch = this.preset.channels[channel];
+    if (!ch) return `channel/${channel}/midi`;
+    const idx = ch.effects.findIndex((e) => e.id === effectId);
+    for (let i = idx - 1; i >= 0; i--) {
+      const m = this.manifests.get(ch.effects[i].uri);
+      if ((m?.midiOut ?? 0) > 0) {
+        return `channel/${channel}/effect/${ch.effects[i].id}/midi`;
+      }
+    }
+    return `channel/${channel}/midi`;
   }
 
   private popoverSources(): RoutingSourceGroup[] {
     const t = this.routeTarget;
     if (!t) return [];
     if (t.kind === 'effect-inputs') return this.sourceGroups();
+    if (t.kind === 'effect-midi-inputs') return this.midiSourceGroups();
     if (t.kind === 'channel-input') {
       return [
         {
@@ -971,6 +1756,35 @@ export class MixerApp extends LitElement {
           items: [
             { address: '', label: '(none)' },
             ...this.portsOut.map((p) => ({ address: `jack/${p}`, label: p })),
+          ],
+        },
+      ];
+    }
+    if (t.kind === 'channel-midi-input') {
+      return [
+        {
+          label: 'JACK MIDI sources',
+          items: [
+            { address: '', label: '(none)' },
+            ...this.midiPortsOut.map((p) => ({
+              address: `jack-midi/${p}`,
+              label: p,
+            })),
+          ],
+        },
+        ...this.midiSourceGroups(),
+      ];
+    }
+    if (t.kind === 'channel-midi-output') {
+      return [
+        {
+          label: 'JACK MIDI destinations',
+          items: [
+            { address: '', label: '(none)' },
+            ...this.midiPortsIn.map((p) => ({
+              address: `jack-midi/${p}`,
+              label: p,
+            })),
           ],
         },
       ];
@@ -985,10 +1799,22 @@ export class MixerApp extends LitElement {
     if (!ch) return [];
     if (t.kind === 'effect-inputs') {
       const fx = ch.effects.find((e) => e.id === t.effectId);
-      return fx && fx.inputs.length ? fx.inputs : [this.chainPrev(t.channel, t.effectId)];
+      return fx && fx.inputs.length > 0
+        ? fx.inputs
+        : [this.chainPrev(t.channel, t.effectId)];
+    }
+    if (t.kind === 'effect-midi-inputs') {
+      const fx = ch.effects.find((e) => e.id === t.effectId);
+      return fx && fx.midi_inputs && fx.midi_inputs.length > 0
+        ? fx.midi_inputs
+        : [this.midiChainPrev(t.channel, t.effectId)];
     }
     if (t.kind === 'channel-input') return ch.input ? [ch.input] : [];
+    if (t.kind === 'channel-midi-input')
+      return ch.midi_input ? [ch.midi_input] : [];
     if (t.kind === 'channel-outputs') return ch.outputs;
+    if (t.kind === 'channel-midi-output')
+      return ch.midi_output ? [ch.midi_output] : [];
     return [];
   }
 
@@ -996,8 +1822,11 @@ export class MixerApp extends LitElement {
     const t = this.routeTarget;
     if (!t) return 'Routing';
     if (t.kind === 'effect-inputs') return `Inputs of ${t.effectId}`;
+    if (t.kind === 'effect-midi-inputs') return `MIDI inputs of ${t.effectId}`;
     if (t.kind === 'channel-input') return `${t.channel} input`;
+    if (t.kind === 'channel-midi-input') return `${t.channel} MIDI input`;
     if (t.kind === 'channel-outputs') return `${t.channel} outputs`;
+    if (t.kind === 'channel-midi-output') return `${t.channel} MIDI output`;
     return 'Routing';
   }
 
@@ -1008,8 +1837,8 @@ export class MixerApp extends LitElement {
       await this.rest('POST', '/channels', { name, channels });
       this.newChannelName = '';
       await this.refreshAll();
-    } catch (e) {
-      console.error('add channel failed', e);
+    } catch (error) {
+      console.error('add channel failed', error);
     }
   }
 }

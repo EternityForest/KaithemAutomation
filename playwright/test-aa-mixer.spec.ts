@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import type { Page } from '@playwright/test';
-import { sleep, login, makeModule, deleteModule } from './util';
+import { sleep, login, makeModule, deleteModule, BASE } from './util';
 
 // Mixer E2E for the Rust engine + Lit UI.
 // Signal flow is driven by the built-in test-tone effect (the old
@@ -64,6 +64,18 @@ async function levelText(
       .getByTestId('channel-level-value')
       .textContent()) ?? ''
   );
+}
+
+// Confirm a pending delete in the mixer confirm dialog.
+async function confirmDelete(page: Page) {
+  await page.getByTestId('confirm-ok').click();
+  await sleep(800);
+}
+
+// Cancel a pending delete; the thing must survive.
+async function cancelDelete(page: Page) {
+  await page.getByTestId('confirm-cancel').click();
+  await sleep(500);
 }
 
 test('test', async ({ page }) => {
@@ -140,7 +152,13 @@ test('test', async ({ page }) => {
     .getByTestId('channel-box-testchannel')
     .locator('.mixer-effect', { hasText: 'Zita Reverb' });
   await zitaBox.getByTestId('delete-effect-button').click();
-  await sleep(800);
+  // Confirm dialog appears; cancel keeps the effect.
+  await expect(page.getByTestId('confirm-ok')).toBeVisible();
+  await cancelDelete(page);
+  await expect(zitaBox).toBeVisible();
+  // Confirm for real this time.
+  await zitaBox.getByTestId('delete-effect-button').click();
+  await confirmDelete(page);
   await expect(
     page.getByTestId('channel-box-testchannel').getByText('Zita Reverb'),
   ).toBeHidden();
@@ -153,6 +171,7 @@ test('test', async ({ page }) => {
     .getByTestId('channel-box-testchannel2')
     .getByTestId('delete-button')
     .click();
+  await confirmDelete(page);
   await expect(page.getByTestId('channel-box-testchannel2')).toBeHidden();
   await sleep(1000);
 
@@ -168,7 +187,7 @@ test('test', async ({ page }) => {
   await sleep(800);
   await expect(
     page.getByTestId('preset-select').locator('option', { hasText: 'default2' }),
-  ).toBeVisible();
+  ).toHaveCount(1);
 
   // Change something, then load default2 back.
   await setFader(page, 'testchannel', '0');
@@ -179,22 +198,58 @@ test('test', async ({ page }) => {
   ).toContainText('running', { timeout: 35_000 });
 
   await page.getByTestId('delete-preset-button').click();
-  await sleep(800);
+  await confirmDelete(page);
   await expect(
     page.getByTestId('preset-select').locator('option', { hasText: 'default2' }),
   ).toHaveCount(0);
 
-  // --- status page: JACK ports -------------------------------------------------
-  await page.getByRole('button', { name: 'Status' }).click();
+  // --- LV2 scan status + rescan ----------------------------------------------
+  await expect(page.getByTestId('scan-status')).toContainText('ready', {
+    timeout: 60_000,
+  });
+  await page.getByTestId('rescan-button').click();
+  await expect(page.getByTestId('scan-status')).toContainText('ready', {
+    timeout: 60_000,
+  });
+
+  // --- mpv ding: external tone into a fresh silent channel --------------------
+  await page.getByTestId('new-channel-name').fill('dingch');
+  await page.getByTestId('add-stereo-channel').click();
   await expect(
-    page.getByRole('cell', { name: /testchannel_in:/ }).first(),
-  ).toBeVisible();
-  await expect(
-    page.getByRole('cell', { name: /testchannel_out:/ }).first(),
-  ).toBeVisible();
-  await expect(
-    page.getByRole('cell', { name: /testchannel2_in:/ }).first(),
-  ).toBeVisible();
+    page.getByTestId('channel-box-dingch').getByTestId('channel-status'),
+  ).toContainText('running', { timeout: 35_000 });
+  await page.getByTestId('channel-box-dingch').getByTestId('ding-button').click();
+  await expect(async () => {
+    expect(await levelText(page, 'dingch')).not.toContain('−∞');
+    expect(await levelText(page, 'dingch')).toContain('dB');
+  }).toPass({ intervals: [1000, 2000, 10_000], timeout: 60_000 });
+
+  // --- virtual piano smoke: open, pick target (channel head), press a key ----
+  await page.getByTestId('piano-button').click();
+  await expect(page.getByTestId('piano-target')).toBeVisible();
+  await page.getByTestId('piano-key-60').dispatchEvent('pointerdown');
+  await sleep(400);
+  await page.getByTestId('piano-key-60').dispatchEvent('pointerup');
+  await page.getByTestId('piano-close').click();
+
+  // --- JACK IO existence via the proxy ports endpoint -------------------------
+  // (The old spec read the Status page table; the engine's own port
+  // list through the authenticated proxy is the direct check.)
+  // Absolute BASE URL: relative page.request resolves against the
+  // config baseURL (127.0.0.1), a different origin than the logged-in
+  // page (localhost), so it would arrive without the session cookie.
+  const portsResp = await page.request.get(
+    `${BASE}/settings/mixer/mxer%3Amxr/api/ports`,
+  );
+  expect(portsResp.status()).toBe(200);
+  const portsText = await portsResp.text();
+  const portsBody = JSON.parse(portsText) as {
+    inputs: string[];
+    outputs: string[];
+  };
+  expect(portsBody.inputs.join(' ')).toContain('testchannel_in:');
+  expect(portsBody.outputs.join(' ')).toContain('testchannel_out:');
+  expect(portsBody.inputs.join(' ')).toContain('testchannel2_in:');
 
   // --- board delete + recreate: no leftover ports -------------------------------
   await page.getByRole('link', { name: '󱒕 Modules' }).click();
@@ -225,9 +280,11 @@ test('test', async ({ page }) => {
   await expect(page.getByRole('link', { name: 'mxr' })).toBeHidden();
   await page.getByRole('link', { name: 'mixer2' }).click();
 
-  await expect(
-    page.getByRole('cell', { name: /testchannel_out:/ }),
-  ).toBeHidden();
+  // Old board's engine is gone: its proxy now 404s (board deleted).
+  const goneResp = await page.request.get(
+    `${BASE}/settings/mixer/mxer%3Amxr/api/ports`,
+  );
+  expect(goneResp.status()).toBe(404);
 
   // --- param editing + ordering on a fresh mono channel -------------------------
   await page.getByTestId('new-channel-name').click();
@@ -238,11 +295,16 @@ test('test', async ({ page }) => {
   ).toContainText('running', { timeout: 35_000 });
 
   await addEffectBySearch(page, 'ch1', 'Parametric', '3-Band Parametric EQ');
+  // Exact text: 'Fader' alone matches the effect title, its param row
+  // label, and the channel fader label (strict-mode violation).
   await expect(
-    page.getByTestId('channel-box-ch1').getByText('3-Band Parametric EQ'),
+    page.getByTestId('channel-box-ch1').getByText('3-Band Parametric EQ', { exact: true }),
   ).toBeVisible();
   await expect(
-    page.getByTestId('channel-box-ch1').getByText('Fader'),
+    page
+      .getByTestId('channel-box-ch1')
+      .getByTestId('effect-box-builtin:fader')
+      .getByText('Fader', { exact: true }),
   ).toBeVisible();
 
   // Chain order: default fader first, EQ added after -> move EQ up.
@@ -273,7 +335,7 @@ test('test', async ({ page }) => {
   await page.reload();
   await page.getByRole('link', { name: 'mixer2' }).click().catch(() => undefined);
   await expect(
-    page.getByTestId('channel-box-ch1').getByText('3-Band Parametric EQ'),
+    page.getByTestId('channel-box-ch1').getByText('3-Band Parametric EQ', { exact: true }),
   ).toBeVisible({ timeout: 35_000 });
   await expect(
     page.getByTestId('param-row-low_gain').getByTestId('param-value'),

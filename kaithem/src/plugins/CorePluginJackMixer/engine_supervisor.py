@@ -16,19 +16,22 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import os
+import shutil
 import socket
 import struct
 import subprocess
 import sys
 import threading
 import time
+import wave
 from typing import Any
 
 import structlog
 from scullery import workers
 
-from kaithem.src import modules_state, tagpoints, widgets
+from kaithem.src import apps_page, modules_state, tagpoints, widgets
 from kaithem.src.plugins.CorePluginJackMixer import legacy_translate
 
 log = structlog.get_logger("system.mixer.engine")
@@ -36,6 +39,11 @@ log = structlog.get_logger("system.mixer.engine")
 TLV_LEVEL = 1
 TLV_METER = 2
 TLV_EVENT = 3
+
+# Telemetry EVENT kinds (engine -> supervisor -> browser pushes).
+EVENT_SCAN_STARTED = 10
+EVENT_SCAN_READY = 11
+EVENT_SCAN_FAILED = 12
 
 
 class UdsRestClient:
@@ -181,6 +189,23 @@ class RustMixingBoard:
         self.api = widgets.APIWidget()
         self.api.require("system_admin")
 
+        # Apps-page entry (legacy parity: boards appear under Apps).
+        # Construction can fail for modules not (yet) in ActiveModules
+        # (e.g. unit-test harnesses); the board must still come up.
+        self.app = None
+        try:
+            self.app = apps_page.App(
+                f"{module}:{resource}",
+                f"{resource}",
+                f"/settings/mixer/{module}:{resource}",
+                module=module,
+                resource=resource,
+            )
+            self.app.footer = "Mixing Board"
+            apps_page.add_app(self.app)
+        except Exception:
+            log.exception("failed to register mixer app page")
+
         # Legacy-visible channel dicts (new-format preset channels plus
         # Python-only side keys: soundFuse, label_image).
         self.channels: dict[str, dict[str, Any]] = {}
@@ -205,6 +230,13 @@ class RustMixingBoard:
         self.restart_count = 0
         self._monitor_latest: dict[int, bytes] = {}
         self._monitor_lock = threading.Lock()
+        # Last known LV2 scan status from the engine (dict shape
+        # mirrors the engine's ScanStatus JSON).
+        self._scan_status: dict[str, Any] = {"state": "idle"}
+        # Active mpv ding processes: channel -> (proc, connections).
+        self._dings: dict[str, tuple[subprocess.Popen, list[tuple[str, str]]]] = {}
+        self._ding_lock = threading.Lock()
+        self._ding_counter = 0
 
         self.api.attach(self.f)
 
@@ -457,44 +489,58 @@ class RustMixingBoard:
         srv = self.tlm_server
         if srv is None:
             return
-        conn = None
-        while self.running:
-            try:
-                conn, _ = srv.accept()
-                break
-            except TimeoutError:
-                if self.proc and self.proc.poll() is not None:
-                    return
-                continue
-            except OSError:
-                return
-        if conn is None:
-            return
-        conn.settimeout(0.5)
         buf = b""
         while self.running:
-            try:
-                data = conn.recv(65536)
-            except TimeoutError:
-                if self.proc and self.proc.poll() is not None:
+            # Accept (initial connect or engine reconnect after a
+            # dropped telemetry socket; the engine reconnects its
+            # sender transparently).
+            conn = None
+            while self.running:
+                try:
+                    conn, _ = srv.accept()
                     break
-                continue
+                except socket.timeout:
+                    if self.proc is not None and self.proc.poll() is not None:
+                        break
+                    continue
+                except OSError:
+                    return
+            if conn is None:
+                break
+            conn.settimeout(0.5)
+            buf = b""
+            disconnected = False
+            while self.running and not disconnected:
+                try:
+                    data = conn.recv(65536)
+                except socket.timeout:
+                    if self.proc is not None and self.proc.poll() is not None:
+                        disconnected = True
+                    continue
+                except OSError:
+                    disconnected = True
+                    continue
+                if not data:
+                    disconnected = True
+                    continue
+                buf += data
+                frames, buf = parse_tlv_stream(buf)
+                for ftype, payload in frames:
+                    self._handle_tlv(ftype, payload)
+            try:
+                conn.close()
             except OSError:
-                break
-            if not data:
-                break
-            buf += data
-            frames, buf = parse_tlv_stream(buf)
-            for ftype, payload in frames:
-                self._handle_tlv(ftype, payload)
-        # Engine died or socket closed: respawn if we still want to run.
-        if self.running and self.proc and self.proc.poll() is not None:
-            log.warning(
-                "mixer engine died", board=self.key, rc=self.proc.returncode
-            )
-            self._push_status_all("engine died, restarting")
-            with self.lock:
-                self._schedule_restart()
+                pass
+            if self.proc is not None and self.proc.poll() is not None:
+                # Engine process died: respawn path owns recovery.
+                if self.running:
+                    log.warning("mixer engine died", board=self.key,
+                                rc=self.proc.returncode)
+                    with self.lock:
+                        self._schedule_restart()
+                return
+            # Engine alive but telemetry dropped: loop to accept its
+            # reconnect (sender reconnects on next frame).
 
     def _handle_tlv(self, ftype: int, payload: bytes):
         if ftype == TLV_LEVEL and len(payload) >= 12:
@@ -513,6 +559,29 @@ class RustMixingBoard:
             slot = int.from_bytes(payload[4:6], "little")
             (value,) = struct.unpack_from("<f", payload, 6)
             self.api.send(["meter", eff_hash, slot, value])
+        elif ftype == TLV_EVENT and len(payload) >= 9:
+            kind = payload[0]
+            generation = int.from_bytes(payload[1:9], "little")
+            try:
+                status = json.loads(payload[9:].decode())
+            except (ValueError, UnicodeDecodeError):
+                status = {}
+            if kind in (EVENT_SCAN_STARTED, EVENT_SCAN_READY, EVENT_SCAN_FAILED):
+                if not isinstance(status, dict) or not status:
+                    status = {
+                        "state": {
+                            EVENT_SCAN_STARTED: "running",
+                            EVENT_SCAN_READY: "ready",
+                            EVENT_SCAN_FAILED: "failed",
+                        }[kind],
+                        "generation": generation,
+                    }
+                self._scan_status = status
+                # Catalog changed: legacy templates must rebuild.
+                self._effect_types_cache = None
+                self.api.send(["effectScanStatus", status])
+                if kind == EVENT_SCAN_READY:
+                    self.api.send(["effectTypes", self._legacy_effect_types()])
         elif ftype >= 128:
             with self._monitor_lock:
                 self._monitor_latest[ftype] = payload
@@ -608,9 +677,16 @@ class RustMixingBoard:
         ]
         self.api.send(["inports", {p: {} for p in inports}])
         self.api.send(["outports", {p: {} for p in outports}])
-        self.api.send(["midiinports", {}])
-        self.api.send(["midioutports", {}])
-        self.api.send(["effectTypes", self._legacy_effect_types()])
+        midiin = ports.get("midiInputs") or []
+        midiout = ports.get("midiOutputs") or []
+        self.api.send(["midiinports", {p: {} for p in midiin}])
+        self.api.send(["midioutports", {p: {} for p in midiout}])
+        self.api.send(["effectScanStatus", self._scan_status])
+        # While the LV2 scan runs, /effects only holds natives;
+        # pushing partial legacy templates would freeze a partial
+        # catalog into the old UI. The scan-ready event re-pushes.
+        if self._scan_status.get("state") != "running":
+            self.api.send(["effectTypes", self._legacy_effect_types()])
         self.send_channels()
         for name in self.channels:
             self._push_status(name)
@@ -625,11 +701,13 @@ class RustMixingBoard:
         return "midi" not in low and "alsa" not in low
 
     def _legacy_effect_types(self) -> dict:
-        # Catalog is static per engine process; transform once.
+        """Manifest-derived templates in the legacy shape for the old UI."""
+        # Catalog is static per engine process/scan generation;
+        # transform once, but never cache a partial (pre-scan)
+        # result as final.
         cached = getattr(self, "_effect_types_cache", None)
         if cached is not None:
             return cached
-        """Manifest-derived templates in the legacy shape for the old UI."""
         templates: dict[str, Any] = {
             "fader": {
                 "type": "fader",
@@ -676,13 +754,21 @@ class RustMixingBoard:
                 },
             },
         }
+        scan_ready = self._scan_status.get("state") == "ready"
         try:
             code, body = self.client.get("/effects")
         except OSError:
-            self._effect_types_cache = templates
-        return templates
-        if code != 200 or not isinstance(body, dict):
+            if scan_ready:
+                self._effect_types_cache = templates
             return templates
+        if code != 200 or not isinstance(body, dict):
+            if scan_ready:
+                self._effect_types_cache = templates
+            return templates
+        scan = body.get("scan")
+        if isinstance(scan, dict):
+            self._scan_status = scan
+            scan_ready = scan.get("state") == "ready"
         for eff in body.get("effects", []):
             uri = eff.get("uri", "")
             if uri in ("builtin:fader", "builtin:send", "builtin:volume"):
@@ -715,6 +801,8 @@ class RustMixingBoard:
                 "help": "",
                 "params": params,
             }
+        if scan_ready:
+            self._effect_types_cache = templates
         return templates
 
     # -- legacy APIWidget commands ---------------------------------------
@@ -877,7 +965,20 @@ class RustMixingBoard:
                 self.send_channels()
 
             elif cmd == "test":
-                pass  # legacy test-tone; Phase 7 UI replaces
+                # Legacy ding: channel as data[1] if given, else
+                # the first channel. Runs mpv in a thread.
+                chan = data[1] if len(data) > 1 else None
+                if chan is None and self.channels:
+                    chan = sorted(self.channels)[0]
+                if chan is not None:
+                    def _ding_now(c=chan):
+                        try:
+                            self.ding(c)
+                        except Exception as e:
+                            log.exception("ding failed")
+                            self.api.send(["dingStatus", c, f"error: {e}"])
+
+                    threading.Thread(target=_ding_now, daemon=True).start()
 
             else:
                 raise ValueError(f"Unknown command: {cmd}")
@@ -913,16 +1014,23 @@ class RustMixingBoard:
         self.send_channels()
 
     def _structural_change(self, mutate):
-        """Channel add/remove changes app IO counts: restart engine
-        with the mutated preset as the desired state."""
+        """Channel add/remove: engine syncs JACK ports and republishes
+        in-process (fast). Falls back to restart only if the engine
+        rejects the preset outright."""
         preset = self._current_preset()
         mutate(preset)
         self._desired = preset
         self._sync_channel_dicts(preset)
-        for name in self.channels:
-            self._push_status(name, "restarting")
         self.send_channels()
-        self._restart_with_preset(preset)
+        try:
+            self._apply_preset(preset)
+        except Exception as e:
+            log.exception("in-process structural change failed; restarting engine")
+            for name in self.channels:
+                self._push_status(name, f"applying failed: {e}")
+            self._restart_with_preset(preset)
+            return
+        self.send_state()
 
     def _restart_with_preset(self, preset: dict):
         with self.lock:
@@ -1015,6 +1123,186 @@ class RustMixingBoard:
                 {"action": "record-stop"},
             )
         self.api.send(["recordingStatus", "off"])
+
+    # -- mpv ding (external end-to-end test tone) ---------------------------
+
+    @staticmethod
+    def _ding_wav_path() -> str:
+        from kaithem.src import directories
+
+        d = os.path.join(directories.vardir, "mixer-ding")
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, "ding.wav")
+        if not os.path.exists(path):
+            rate = 48000
+            frames = int(rate * 1.2)
+            with wave.open(path, "wb") as w:
+                w.setnchannels(2)
+                w.setsampwidth(2)
+                w.setframerate(rate)
+                buf = bytearray()
+                for i in range(frames):
+                    t = i / rate
+                    # 880 Hz ping with exponential decay, stereo.
+                    env = math.exp(-3.0 * t)
+                    v = int(0.7 * env * 32767 * math.sin(2 * math.pi * 880 * t))
+                    v2 = int(0.7 * env * 32767 * math.sin(2 * math.pi * 1320 * t) * 0.5)
+                    buf += struct.pack("<hh", v, v2)
+                w.writeframes(bytes(buf))
+        return path
+
+    def _engine_ports(self) -> dict[str, Any]:
+        try:
+            code, body = self.client.get("/ports")
+        except OSError:
+            return {}
+        if code == 200 and isinstance(body, dict):
+            return body
+        return {}
+
+    def _channel_engine_in_ports(self, channel: str, own_ports: list[str]) -> list[str]:
+        ports = []
+        for full in own_ports:
+            short = full.split(":", 1)[1] if ":" in full else full
+            if short.startswith(f"{channel}_in:"):
+                ports.append(full)
+        ports.sort()
+        return ports
+
+    def ding(self, channel: str) -> dict[str, Any]:
+        """Play a test tone through mpv (external JACK client)
+        into the channel's engine input. Returns a status dict;
+        raises RuntimeError with a user-visible message on failure.
+        """
+        if channel not in self.channels:
+            raise RuntimeError(f"unknown channel {channel}")
+        mpv = shutil.which("mpv")
+        if mpv is None:
+            raise RuntimeError("mpv not found on PATH")
+        with self._ding_lock:
+            self._ding_counter += 1
+            n = self._ding_counter
+        client_name = f"mixer-ding-{n}"
+        wav = self._ding_wav_path()
+        cmd = [
+            mpv,
+            "--ao=jack",
+            "--jack-connect=no",
+            f"--jack-name={client_name}",
+            "--no-video",
+            "--loop=inf",
+            "--really-quiet",
+            wav,
+        ]
+        env = dict(os.environ)
+        if os.environ.get("KAITHEM_AUDIO_API", "pipewire").lower() == "pipewire":
+            cmd = ["pw-jack", mpv, *cmd[1:]]
+        log.info("mixer ding", channel=channel, cmd=" ".join(cmd))
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+        )
+        connections: list[tuple[str, str]] = []
+        try:
+            # Wait for mpv's JACK output ports to appear.
+            deadline = time.time() + 8
+            mpv_ports: list[str] = []
+            while time.time() < deadline:
+                if proc.poll() is not None:
+                    raise RuntimeError(
+                        f"mpv exited early with code {proc.returncode}"
+                    )
+                ports = self._engine_ports()
+                outs = ports.get("audioOutputs") or ports.get("outputs") or []
+                mpv_ports = sorted(
+                    p for p in outs if p.startswith(f"{client_name}:")
+                )
+                if mpv_ports:
+                    break
+                time.sleep(0.15)
+            if not mpv_ports:
+                proc.terminate()
+                raise RuntimeError("mpv JACK ports never appeared")
+            ports = self._engine_ports()
+            own = ports.get("ownPorts") or []
+            targets = self._channel_engine_in_ports(channel, own)
+            if not targets:
+                proc.terminate()
+                raise RuntimeError(
+                    f"engine has no input ports for channel {channel}"
+                )
+            for i, dst in enumerate(targets):
+                src = mpv_ports[min(i, len(mpv_ports) - 1)]
+                code, _body = self.client.post(
+                    "/jack/connect", {"src": src, "dst": dst}
+                )
+                if code == 200:
+                    connections.append((src, dst))
+            if not connections:
+                proc.terminate()
+                raise RuntimeError("failed to connect mpv into channel input")
+        except Exception:
+            self._teardown_ding_connections(connections)
+            try:
+                proc.poll() is None and proc.terminate()
+            except Exception:
+                pass
+            raise
+        with self._ding_lock:
+            self._dings[channel] = (proc, connections)
+        self.api.send(["dingStatus", channel, "playing"])
+        threading.Thread(
+            target=self._watch_ding,
+            args=(channel, proc, connections),
+            daemon=True,
+            name=f"mixer-ding-watch-{channel}",
+        ).start()
+        return {"ok": True, "channel": channel, "client": client_name}
+
+    def _teardown_ding_connections(self, connections: list[tuple[str, str]]):
+        for src, dst in connections:
+            try:
+                self.client.post(
+                    "/jack/disconnect", {"src": src, "dst": dst}
+                )
+            except OSError:
+                pass
+
+    def _watch_ding(self, channel, proc, connections):
+        # mpv loops forever; give the tone ~2.5 s to be heard,
+        # then stop it ourselves. External termination is the
+        # normal path, not an error.
+        try:
+            rc = proc.wait(timeout=2.5)
+            status = "done" if rc == 0 else f"mpv exited {rc}"
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+            status = "done"
+        self._teardown_ding_connections(connections)
+        with self._ding_lock:
+            current = self._dings.get(channel)
+            if current is not None and current[0] is proc:
+                del self._dings[channel]
+        self.api.send(["dingStatus", channel, status])
+
+    def _stop_all_dings(self):
+        with self._ding_lock:
+            dings = list(self._dings.values())
+            self._dings.clear()
+        for proc, connections in dings:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            self._teardown_ding_connections(connections)
 
     # -- presets -----------------------------------------------------------
 
@@ -1117,4 +1405,10 @@ class RustMixingBoard:
             for tags in list(self.channel_tags.values()):
                 tags.close()
             self.channel_tags.clear()
+            self._stop_all_dings()
             self._stop_process()
+            if self.app is not None:
+                try:
+                    apps_page.remove_app(self.app)
+                except Exception:
+                    pass

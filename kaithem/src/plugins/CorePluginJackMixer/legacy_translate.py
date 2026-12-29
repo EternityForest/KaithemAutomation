@@ -274,6 +274,7 @@ def translate_channel(name: str, ch: dict) -> tuple[dict[str, Any], list[str]]:
         fader_db = -999.0
 
     saw_fader = False
+    prev_addr = f"channel/{name}/input"
     for fx in ch.get("effects") or []:
         ftype = fx.get("type", "")
         if ftype == "fader":
@@ -282,6 +283,14 @@ def translate_channel(name: str, ch: dict) -> tuple[dict[str, Any], list[str]]:
         if new_fx is None:
             skipped.append(ftype or "?")
             continue
+        if fx.get("sidechain"):
+            # Legacy sidechain: parallel tap fed from the chain signal
+            # before this effect; its output did not continue the main
+            # chain. Route port 0 from prev and do not advance prev.
+            new_fx["input_routes"] = {"0": [prev_addr]}
+            new_fx["inputs"] = []
+        elif new_fx["uri"] != "builtin:send":
+            prev_addr = f"channel/{name}/effect/{new_fx['id']}"
         effects.append(new_fx)
 
     if not saw_fader:

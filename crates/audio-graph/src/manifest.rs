@@ -88,12 +88,39 @@ pub fn lv2_manifest(info: &PluginInfo) -> Value {
             "unit": "dB"
         }))
     }).collect();
+    let audio_port = |idx: &usize| -> Value {
+        let p = info.ports.iter().find(|p| p.index == *idx);
+        json!({
+            "index": idx,
+            "symbol": p.map(|p| p.symbol.clone()).unwrap_or_default(),
+            "name": p.map(|p| if p.name.is_empty() { p.symbol.clone() } else { p.name.clone() }).unwrap_or_default(),
+            "designation": p.and_then(|p| p.designation.clone()),
+        })
+    };
+    let kind = if info.is_midi_only() {
+        "midi-processor"
+    } else if info.is_instrument() {
+        "instrument"
+    } else if !info.has_audio() && !info.midi_out_ports.is_empty() {
+        "midi-generator"
+    } else if info.has_midi() {
+        "audio+midi"
+    } else {
+        "audio"
+    };
     json!({
         "uri": info.uri,
         "name": info.name,
         "source": "lv2",
+        "kind": kind,
         "audioIn": info.audio_in_ports.len(),
         "audioOut": info.audio_out_ports.len(),
+        "midiIn": info.midi_in_ports.len(),
+        "midiOut": info.midi_out_ports.len(),
+        "audioInputs": info.audio_in_ports.iter().map(audio_port).collect::<Vec<_>>(),
+        "audioOutputs": info.audio_out_ports.iter().map(audio_port).collect::<Vec<_>>(),
+        "midiInputs": info.midi_in_ports.iter().map(audio_port).collect::<Vec<_>>(),
+        "midiOutputs": info.midi_out_ports.iter().map(audio_port).collect::<Vec<_>>(),
         "latencyPort": info.latency_port,
         "supported": info.supported,
         "unsupportedReason": info.unsupported_reason,
@@ -147,12 +174,19 @@ pub fn faust_manifest(spec: &crate::faustfx::FaustSpec) -> Value {
             "unit": "dB"
         })
     }).collect();
+    let faust_ports = |n: i32, kind: &str| -> Vec<Value> {
+        (0..n)
+            .map(|i| json!({"index": i, "symbol": format!("{kind}{i}"), "name": format!("{kind} {}", i + 1)}))
+            .collect()
+    };
     json!({
         "uri": spec.uri,
         "name": spec.name,
         "source": "faust",
         "audioIn": spec.dsp_inputs,
         "audioOut": spec.dsp_outputs,
+        "audioInputs": faust_ports(spec.dsp_inputs, "in"),
+        "audioOutputs": faust_ports(spec.dsp_outputs, "out"),
         "controls": controls,
         "meters": meters,
     })
@@ -230,7 +264,20 @@ pub fn manifest_for(uri: &str) -> Option<Value> {
     }
 }
 
+/// Effects-list JSON cached per catalog generation. `list_effects_json`
+/// must stay cheap: the UI polls effects while a scan runs, and the
+/// supervisor reads it during state pushes.
+static EFFECTS_CACHE: std::sync::Mutex<Option<(u64, String)>> = std::sync::Mutex::new(None);
+
 pub fn list_effects_json() -> String {
+    let generation = crate::lv2host::catalog()
+        .map(|c| c.generation())
+        .unwrap_or(0);
+    if let Some((gen, body)) = EFFECTS_CACHE.lock().unwrap().as_ref() {
+        if *gen == generation {
+            return body.clone();
+        }
+    }
     let uris = [
         URI_VOLUME,
         URI_FADER,
@@ -243,14 +290,22 @@ pub fn list_effects_json() -> String {
     for spec in crate::faustfx::all_specs() {
         manifests.push(faust_manifest(spec));
     }
-    if let Some(cat) = catalog() {
+    if let Some(cat) = crate::lv2host::catalog() {
         for info in cat.all_infos() {
             if info.supported {
                 manifests.push(lv2_manifest(&info));
             }
         }
     }
-    serde_json::to_string(&json!({"effects": manifests})).unwrap_or_else(|_| "{}".into())
+    let scan = serde_json::to_value(crate::lv2host::scan_status()).unwrap_or(Value::Null);
+    let body = serde_json::to_string(&json!({
+        "effects": manifests,
+        "scan": scan,
+        "catalogGeneration": generation,
+    }))
+    .unwrap_or_else(|_| "{}".into());
+    *EFFECTS_CACHE.lock().unwrap() = Some((generation, body.clone()));
+    body
 }
 
 pub fn manifest_json(uri: &str) -> String {

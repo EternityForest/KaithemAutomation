@@ -45,6 +45,31 @@ pub struct EffectState {
     /// Send destination JACK port name (send effects only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
+    /// Per-graph-input-port source lists for multi-input effects
+    /// (e.g. sidechain inputs). Keys are graph input port indexes
+    /// (0 = first plugin input group). When present and non-empty,
+    /// supersedes `inputs`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub input_routes: BTreeMap<String, Vec<String>>,
+    /// Graph output port index feeding the chain (multi-output
+    /// effects, e.g. crossovers). Default 0. Other outputs remain
+    /// addressable as `.../effect/<id>/out<N>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<usize>,
+    /// MIDI/event input source addresses summed into the effect's
+    /// first MIDI input port. Empty = previous MIDI source in the
+    /// channel's MIDI chain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub midi_inputs: Vec<String>,
+    /// Per-MIDI-input-port source lists (multi-input plugins).
+    /// Keys are MIDI input port indexes. Supersedes `midi_inputs`
+    /// for the ports it names.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub midi_routes: BTreeMap<String, Vec<String>>,
+    /// MIDI/event output port index that feeds the downstream
+    /// MIDI chain. Default 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_output: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -55,6 +80,15 @@ pub struct ChannelState {
     pub input: Option<String>,
     #[serde(default)]
     pub outputs: Vec<String>,
+    /// External JACK MIDI source (`jack/<client>:<port>`) or a
+    /// graph address (`channel/<other>/midi-output`) feeding this
+    /// channel's MIDI chain head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_input: Option<String>,
+    /// External JACK MIDI destination receiving the channel's
+    /// final MIDI chain (`jack/<client>:<port>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_output: Option<String>,
     #[serde(default)]
     pub effects: Vec<EffectState>,
     /// Fader level in dB (-inf represented as -999.0).
@@ -93,14 +127,31 @@ impl Preset {
 pub enum Address {
     ChannelInput { channel: String },
     ChannelOutput { channel: String },
+    /// Channel MIDI chain head source (`channel/<n>/midi`).
+    ChannelMidiInput { channel: String },
+    /// Channel MIDI chain tail (`channel/<n>/midi-output`).
+    ChannelMidiOutput { channel: String },
     /// Effect node output port (whole effect wet output).
     EffectOutput { channel: String, effect: String },
     /// Effect audio input port by symbol/index-string ("in", "0", "1"...).
     EffectInput { channel: String, effect: String, port: String },
+    /// Specific graph output port of a multi-output effect: `out<N>`.
+    EffectOutputPort { channel: String, effect: String, port: usize },
+    /// Effect MIDI output (whole / selected): `.../effect/<id>/midi`.
+    EffectMidiOutput { channel: String, effect: String },
+    /// Specific MIDI output port: `.../effect/<id>/midi<N>`.
+    EffectMidiOutputPort { channel: String, effect: String, port: usize },
+    /// Effect MIDI input port: `.../effect/<id>/midi-in<N>`.
+    EffectMidiInput { channel: String, effect: String, port: usize },
     Jack { port: String },
+    /// External JACK MIDI endpoint: `jack-midi/<client>:<port>`.
+    JackMidi { port: String },
 }
 
 pub fn parse_address(addr: &str) -> Option<Address> {
+    if let Some(rest) = addr.strip_prefix("jack-midi/") {
+        return Some(Address::JackMidi { port: rest.to_string() });
+    }
     if let Some(rest) = addr.strip_prefix("jack/") {
         return Some(Address::Jack { port: rest.to_string() });
     }
@@ -108,15 +159,54 @@ pub fn parse_address(addr: &str) -> Option<Address> {
     match parts.as_slice() {
         ["channel", name, "input"] => Some(Address::ChannelInput { channel: name.to_string() }),
         ["channel", name, "output"] => Some(Address::ChannelOutput { channel: name.to_string() }),
+        ["channel", name, "midi"] => Some(Address::ChannelMidiInput { channel: name.to_string() }),
+        ["channel", name, "midi-output"] => {
+            Some(Address::ChannelMidiOutput { channel: name.to_string() })
+        }
         ["channel", name, "effect", id] => Some(Address::EffectOutput {
             channel: name.to_string(),
             effect: id.to_string(),
         }),
-        ["channel", name, "effect", id, port] => Some(Address::EffectInput {
-            channel: name.to_string(),
-            effect: id.to_string(),
-            port: port.to_string(),
-        }),
+        ["channel", name, "effect", id, port] => {
+            if let Some(rest) = port.strip_prefix("midi-in") {
+                if let Ok(n) = rest.parse::<usize>() {
+                    return Some(Address::EffectMidiInput {
+                        channel: name.to_string(),
+                        effect: id.to_string(),
+                        port: n,
+                    });
+                }
+            }
+            if *port == "midi" {
+                return Some(Address::EffectMidiOutput {
+                    channel: name.to_string(),
+                    effect: id.to_string(),
+                });
+            }
+            if let Some(rest) = port.strip_prefix("midi") {
+                if let Ok(n) = rest.parse::<usize>() {
+                    return Some(Address::EffectMidiOutputPort {
+                        channel: name.to_string(),
+                        effect: id.to_string(),
+                        port: n,
+                    });
+                }
+            }
+            if let Some(rest) = port.strip_prefix("out") {
+                if let Ok(n) = rest.parse::<usize>() {
+                    return Some(Address::EffectOutputPort {
+                        channel: name.to_string(),
+                        effect: id.to_string(),
+                        port: n,
+                    });
+                }
+            }
+            Some(Address::EffectInput {
+                channel: name.to_string(),
+                effect: id.to_string(),
+                port: port.to_string(),
+            })
+        }
         _ => None,
     }
 }
@@ -128,8 +218,17 @@ pub fn channel_input(channel: &str) -> String {
 pub fn channel_output(channel: &str) -> String {
     format!("channel/{channel}/output")
 }
+pub fn channel_midi_input(channel: &str) -> String {
+    format!("channel/{channel}/midi")
+}
+pub fn channel_midi_output(channel: &str) -> String {
+    format!("channel/{channel}/midi-output")
+}
 pub fn effect_output(channel: &str, effect: &str) -> String {
     format!("channel/{channel}/effect/{effect}")
+}
+pub fn effect_midi_output(channel: &str, effect: &str) -> String {
+    format!("channel/{channel}/effect/{effect}/midi")
 }
 
 /// Native builtin URIs available without LV2/Faust (Phase 2). Faust and

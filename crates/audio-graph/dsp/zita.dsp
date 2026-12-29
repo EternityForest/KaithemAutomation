@@ -10,4 +10,4 @@ f2_hz       = hslider("f2_hz", 2500, 20, 10000, 1);
 t60dc_s     = hslider("t60dc_s", 2.5, 0.1, 10, 0.01);
 t60m_s      = hslider("t60m_s", 2.0, 0.1, 10, 0.01);
 
-process = _, _ : re.zita_rev1_stereo(predelay_ms, f1_hz, f2_hz, t60dc_s, t60m_s, 0.5);
+process = _, _ : re.zita_rev1_stereo(predelay_ms, f1_hz, f2_hz, t60dc_s, t60m_s, 192000.0);

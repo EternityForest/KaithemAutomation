@@ -4,15 +4,32 @@
 // outbound change events. Dispatches `smooth-input` CustomEvents.
 
 import { LitElement, html } from 'lit';
-import { property } from 'lit/decorators.js';
 
 export class SmoothRange extends LitElement {
-  @property({ type: Number }) value = 0;
-  @property({ type: Number }) min = 0;
-  @property({ type: Number }) max = 1;
-  @property({ type: Number }) step = 0;
-  @property({ type: String }) vtitle = '';
-  @property({ type: Boolean, reflect: true }) disabled = false;
+  static properties = {
+    value: { type: Number },
+    min: { type: Number },
+    max: { type: Number },
+    step: { type: Number },
+    vtitle: { type: String },
+    disabled: { type: Boolean, reflect: true },
+  };
+  declare value: number;
+  declare min: number;
+  declare max: number;
+  declare step: number;
+  declare vtitle: string;
+  declare disabled: boolean;
+
+  constructor() {
+    super();
+    this.value = 0;
+    this.min = 0;
+    this.max = 1;
+    this.step = 0;
+    this.vtitle = '';
+    this.disabled = false;
+  }
 
   private lastUserChange = 0;
   private bgWorker: ReturnType<typeof globalThis.setTimeout> | null = null;

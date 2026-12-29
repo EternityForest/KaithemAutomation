@@ -24,19 +24,22 @@ pub const TYPE_MONITOR_BASE: u8 = 128;
 
 pub struct TelemetrySender {
     stream: Option<UnixStream>,
+    path: Option<String>,
+    scratch: Vec<u8>,
 }
 
 impl TelemetrySender {
     pub fn new() -> Self {
-        Self { stream: None }
+        Self { stream: None, path: None, scratch: Vec::with_capacity(2048) }
     }
 
     /// Connect (or reconnect) to the host-owned telemetry socket.
-    /// Called from the control thread; never from the audio thread.
+    /// Called from control threads; never from the audio thread.
     pub fn connect(&mut self, path: &str) -> io::Result<()> {
         let stream = UnixStream::connect(path)?;
         stream.set_nonblocking(true)?;
         self.stream = Some(stream);
+        self.path = Some(path.to_string());
         Ok(())
     }
 
@@ -44,23 +47,50 @@ impl TelemetrySender {
         self.stream.is_some()
     }
 
-    /// Send one TLV frame. Drops silently on WouldBlock.
-    /// Safe to call from the audio thread: no allocation beyond the
-    /// fixed stack header + caller-provided payload slice.
+    fn reconnect(&mut self) {
+        let Some(path) = self.path.clone() else { return };
+        match UnixStream::connect(&path) {
+            Ok(stream) => {
+                let _ = stream.set_nonblocking(true);
+                self.stream = Some(stream);
+            }
+            Err(_) => {
+                self.stream = None;
+            }
+        }
+    }
+
+    /// Send one TLV frame as a SINGLE write().
+    ///
+    /// Multiple write_all calls on a non-blocking socket can
+    /// partially complete (header out, payload dropped), which
+    /// permanently desyncs the receiver's TLV framing. A single
+    /// write() of the full frame is atomic w.r.t. the stream for
+    /// frames up to the socket buffer: either all bytes land or
+    /// (short/WouldBlock) we drop the connection and let the next
+    /// send reconnect — never complete a partial frame later.
+    /// Called from control threads (ticker/encoder), not the audio
+    /// thread; scratch reuse avoids per-frame allocation.
     pub fn send(&mut self, ty: u8, payload: &[u8]) {
+        if self.stream.is_none() {
+            self.reconnect();
+        }
         let Some(stream) = self.stream.as_mut() else {
             return;
         };
-        let mut header = [0u8; 3];
-        header[0] = ty;
-        header[1..3].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+        self.scratch.clear();
+        self.scratch.push(ty);
+        self.scratch.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        self.scratch.extend_from_slice(payload);
         use std::io::Write;
-        // Single write of header+payload would need a buffer copy; two
-        // writes are fine for a stream socket and avoid allocation.
-        if stream.write_all(&header).is_err() || stream.write_all(payload).is_err() {
-            // Broken pipe etc.: drop the connection; control thread
-            // reconnects. Never block or retry here.
-            self.stream = None;
+        match stream.write(&self.scratch) {
+            Ok(n) if n == self.scratch.len() => {}
+            _ => {
+                // Short write / would-block / error: framing is
+                // unrecoverable on this connection. Drop it; the
+                // next send reconnects.
+                self.stream = None;
+            }
         }
     }
 

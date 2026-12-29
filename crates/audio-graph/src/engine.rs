@@ -24,6 +24,7 @@ pub struct Engine {
     sample_rate: Option<u32>,
     recorders: HashMap<String, Arc<crate::recorder::RecorderControl>>,
     taps: crate::monitor::TapMap,
+    midi_queues: crate::midi::MidiQueueMap,
     shutdown: Arc<AtomicBool>,
     /// Last telemetry emission per channel id (rate policy).
     last_level_at: HashMap<u32, Instant>,
@@ -42,6 +43,7 @@ impl Engine {
             sample_rate: None,
             recorders: HashMap::new(),
             taps: HashMap::new(),
+            midi_queues: HashMap::new(),
             shutdown: Arc::new(AtomicBool::new(false)),
             last_level_at: HashMap::new(),
             last_level_db: HashMap::new(),
@@ -51,6 +53,10 @@ impl Engine {
 
     pub fn board_name(&self) -> &str {
         &self.board_name
+    }
+
+    pub fn has_preset_content(&self) -> bool {
+        !self.preset.channels.is_empty()
     }
 
     pub fn sample_rate(&self) -> Option<u32> {
@@ -73,7 +79,7 @@ impl Engine {
             probe_sample_rate(&self.board_name).unwrap_or(48_000)
         });
         let (mut desc, layout) =
-            build_description(&self.preset, rate, &mut self.recorders, &mut self.taps);
+            build_description(&self.preset, rate, &mut self.recorders, &mut self.taps, &mut self.midi_queues)?;
         let carried = carried_params(&self.preset, &layout);
         for (node, index, value) in &carried {
             desc.set_initial_param(*node, *index, *value);
@@ -83,11 +89,11 @@ impl Engine {
             let rate = probe_sample_rate(&self.board_name)?;
             self.sample_rate = Some(rate);
             let mut config = leyline::Config::new(rate, 8192);
-            // App IO counts come from the layout (sum of channel widths
-            // + send destinations); Leyline defaults (2) reject any
-            // board with more than one stereo channel.
-            config.input_channels = layout.total_inputs.max(1);
-            config.output_channels = layout.total_outputs.max(1);
+            // Generous fixed app-IO caps: channel add/remove must be
+            // in-process (no restart), so size once for up to 128
+            // channels in and out and let layouts use subsets.
+            config.input_channels = 128;
+            config.output_channels = 128;
             let (control, audio) = leyline::new::<GNode>(config).map_err(|e| e.to_string())?;
             self.control = Some(control);
             let jack = JackEngine::start(
@@ -108,6 +114,7 @@ impl Engine {
             control.publish(desc, When::Asap).map_err(|e| e.to_string())?;
         }
         if let Some(jack) = self.jack.clone() {
+            jack.sync_ports(&self.preset, &layout)?;
             jack.reconcile(&self.preset);
         }
         Ok(())
@@ -389,6 +396,38 @@ impl Engine {
 
     pub fn is_shutdown(&self) -> bool {
         self.shutdown.load(Ordering::Relaxed)
+    }
+
+    /// Inject MIDI events into a graph target queue (virtual
+    /// piano). Targets are queue addresses:
+    /// `channel/<n>/midi`, `.../effect/<id>/midi-in<N>`, or
+    /// `jack-midi/<port>` for external-source queues. Ephemeral:
+    /// nothing here is stored in the preset.
+    pub fn inject_midi(
+        &self,
+        target: &str,
+        events: &[crate::midi::MidiEvent],
+    ) -> Result<usize, String> {
+        let queue = self
+            .layout
+            .midi_queues
+            .get(target)
+            .cloned()
+            .or_else(|| self.midi_queues.get(target).cloned())
+            .ok_or_else(|| format!("unknown midi target {target}"))?;
+        // Timestamp at the current engine frame so events land
+        // in the next block or two, not at time zero.
+        let now_frame = self
+            .jack
+            .as_ref()
+            .map(|j| j.frame_counter())
+            .unwrap_or(0);
+        let mut pushed = 0usize;
+        for ev in events {
+            queue.push(now_frame, *ev);
+            pushed += 1;
+        }
+        Ok(pushed)
     }
 }
 

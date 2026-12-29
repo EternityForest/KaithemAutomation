@@ -173,3 +173,15 @@ def test_full_preset():
     delay = keys["effects"][0]
     assert delay["uri"].endswith("/delay")
     assert delay["params"]["time_ms"] == 300
+
+
+def test_sidechain_tap_routing():
+    fx_comp = _fx("e1", "sc1Compressor", **{"threshold-level": -20})
+    fx_gate = _fx("e2", "3beqp", **{"0:gain": 3})
+    fx_gate["sidechain"] = True
+    ch = {"effects": [fx_comp, fx_gate, _fx("f1", "fader")]}
+    new, skipped = translate_channel("vox", ch)
+    assert skipped == []
+    gate = next(e for e in new["effects"] if e["id"] == "e2")
+    assert gate["input_routes"] == {"0": ["channel/vox/effect/e1"]}
+    assert gate["inputs"] == []

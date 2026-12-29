@@ -40,6 +40,7 @@ struct Health<'a> {
     board: &'a str,
     version: &'a str,
     jack: bool,
+    scan: crate::lv2host::ScanStatus,
 }
 
 fn now_ms() -> u64 {
@@ -69,6 +70,7 @@ fn handle(state: &EngineState, method: &str, raw_target: &str, body: &[u8]) -> (
                     board: eng.board_name(),
                     version: env!("CARGO_PKG_VERSION"),
                     jack: eng.jack.is_some(),
+                    scan: crate::lv2host::scan_status(),
                 })
                 .unwrap(),
             )
@@ -89,6 +91,7 @@ fn handle(state: &EngineState, method: &str, raw_target: &str, body: &[u8]) -> (
             eng.preset = preset;
             match eng.rebuild_graph() {
                 Ok(()) => (200, "{\"ok\":true}".to_string()),
+                Err(e) if e.starts_with("DAG:") => err(400, &e),
                 Err(e) => err(500, &e),
             }
         }
@@ -128,6 +131,8 @@ fn handle(state: &EngineState, method: &str, raw_target: &str, body: &[u8]) -> (
                     input,
                     outputs,
                     effects: Vec::new(),
+                    midi_input: None,
+                    midi_output: None,
                     fader_db: 0.0,
                 },
             );
@@ -196,12 +201,27 @@ fn handle(state: &EngineState, method: &str, raw_target: &str, body: &[u8]) -> (
             }
             // Normalize param storage: destination is EffectState.destination.
             let destination = value["destination"].as_str().map(|s| s.to_string());
+            let input_routes: std::collections::BTreeMap<String, Vec<String>> =
+                serde_json::from_value(value["input_routes"].clone()).unwrap_or_default();
+            let output = value["output"].as_u64().map(|v| v as usize);
+            let midi_inputs: Vec<String> = value["midi_inputs"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            let midi_routes: std::collections::BTreeMap<String, Vec<String>> =
+                serde_json::from_value(value["midi_routes"].clone()).unwrap_or_default();
+            let midi_output = value["midi_output"].as_u64().map(|v| v as usize);
             ch.effects.push(EffectState {
                 id: id.clone(),
                 uri,
                 inputs,
                 params,
                 destination,
+                input_routes,
+                output,
+                midi_inputs,
+                midi_routes,
+                midi_output,
             });
             if let Some(pos) = value["position"].as_u64().map(|v| v as usize) {
                 let fx = ch.effects.pop().unwrap();
@@ -252,6 +272,26 @@ fn handle(state: &EngineState, method: &str, raw_target: &str, body: &[u8]) -> (
         ("GET", ["effects"]) => {
             (200, crate::manifest::list_effects_json())
         }
+        ("GET", ["effects", "scan-status"]) => {
+            let status = crate::lv2host::scan_status();
+            (
+                200,
+                serde_json::to_string(&status).unwrap_or_else(|_| "{}".into()),
+            )
+        }
+        ("POST", ["effects", "rescan"]) => {
+            // Manual rescan only; coalesced while one is running.
+            let started = crate::lv2host::start_scan_async();
+            let status = crate::lv2host::scan_status();
+            (
+                200,
+                format!(
+                    "{{\"started\":{},\"scan\":{}}}",
+                    started,
+                    serde_json::to_string(&status).unwrap_or_else(|_| "{}".into())
+                ),
+            )
+        }
         ("GET", ["effects", "manifest"]) => {
             // LV2 URIs contain '/' and ':'; pass ?uri=<urlencoded>.
             let uri = query_param(path, "uri").unwrap_or_default();
@@ -270,16 +310,106 @@ fn handle(state: &EngineState, method: &str, raw_target: &str, body: &[u8]) -> (
             let eng = state.engine.lock().unwrap();
             match eng.jack.clone() {
                 Some(jack) => {
-                    let (inputs, outputs) = crate::jack_io::list_ports(jack_client_of(&jack));
+                    let by_kind = crate::jack_io::list_ports_typed(jack_client_of(&jack));
+                    let own = jack.own_port_names();
+                    let json_str = |v: &[String]| {
+                        serde_json::to_string(v).unwrap_or_else(|_| "[]".into())
+                    };
                     (
                         200,
                         format!(
-                            "{{\"inputs\":{:?},\"outputs\":{:?}}}",
-                            inputs, outputs
+                            "{{\"inputs\":{},\"outputs\":{},\"audioInputs\":{},\"audioOutputs\":{},\"midiInputs\":{},\"midiOutputs\":{},\"ownPorts\":{}}}",
+                            json_str(&by_kind.audio_inputs),
+                            json_str(&by_kind.audio_outputs),
+                            json_str(&by_kind.audio_inputs),
+                            json_str(&by_kind.audio_outputs),
+                            json_str(&by_kind.midi_inputs),
+                            json_str(&by_kind.midi_outputs),
+                            json_str(&own),
                         ),
                     )
                 }
-                None => (200, "{\"inputs\":[],\"outputs\":[]}".to_string()),
+                None => (
+                    200,
+                    "{\"inputs\":[],\"outputs\":[],\"audioInputs\":[],\"audioOutputs\":[],\"midiInputs\":[],\"midiOutputs\":[],\"ownPorts\":[]}".to_string(),
+                ),
+            }
+        }
+        ("POST", ["midi", "inject"]) => {
+            // Virtual piano / debug inject. Body:
+            // {"target": "channel/<n>/midi" | ".../effect/<id>/midi-in<N>",
+            //  "events": [{"note": 60, "velocity": 100, "off": false}...]
+            //  | "bytes": [0x90, 60, 100]}
+            // Ephemeral: never stored in the preset.
+            let value: serde_json::Value = match serde_json::from_slice(body) {
+                Ok(v) => v,
+                Err(e) => return err(400, &e.to_string()),
+            };
+            let target = value["target"].as_str().unwrap_or("").to_string();
+            if target.is_empty() {
+                return err(400, "missing target");
+            }
+            let mut events: Vec<crate::midi::MidiEvent> = Vec::new();
+            if let Some(arr) = value["events"].as_array() {
+                for e in arr {
+                    let note = e["note"].as_u64().unwrap_or(60) as u8;
+                    if e["off"].as_bool().unwrap_or(false) {
+                        events.push(crate::midi::MidiEvent::note_off(note));
+                    } else if e["all_off"].as_bool().unwrap_or(false) {
+                        events.push(crate::midi::MidiEvent::all_notes_off());
+                    } else {
+                        let vel = e["velocity"].as_u64().unwrap_or(100) as u8;
+                        events.push(crate::midi::MidiEvent::note_on(note, vel));
+                    }
+                }
+            } else if let Some(bytes) = value["bytes"].as_array() {
+                let raw: Vec<u8> = bytes
+                    .iter()
+                    .filter_map(|v| v.as_u64().map(|n| n as u8))
+                    .collect();
+                match crate::midi::MidiEvent::new(&raw) {
+                    Some(ev) => events.push(ev),
+                    None => return err(400, "bad midi bytes"),
+                }
+            } else {
+                return err(400, "missing events/bytes");
+            }
+            let eng = state.engine.lock().unwrap();
+            match eng.inject_midi(&target, &events) {
+                Ok(n) => (200, format!("{{\"ok\":true,\"injected\":{}}}", n)),
+                Err(e) => err(400, &e),
+            }
+        }
+        ("POST", ["jack", "connect"]) => {
+            let value: serde_json::Value = match serde_json::from_slice(body) {
+                Ok(v) => v,
+                Err(e) => return err(400, &e.to_string()),
+            };
+            let src = value["src"].as_str().unwrap_or("").to_string();
+            let dst = value["dst"].as_str().unwrap_or("").to_string();
+            let eng = state.engine.lock().unwrap();
+            match eng.jack.clone() {
+                Some(jack) => {
+                    let ok = jack.connect_by_name(&src, &dst);
+                    (200, format!("{{\"ok\":{}}}", ok))
+                }
+                None => err(503, "jack not started"),
+            }
+        }
+        ("POST", ["jack", "disconnect"]) => {
+            let value: serde_json::Value = match serde_json::from_slice(body) {
+                Ok(v) => v,
+                Err(e) => return err(400, &e.to_string()),
+            };
+            let src = value["src"].as_str().unwrap_or("").to_string();
+            let dst = value["dst"].as_str().unwrap_or("").to_string();
+            let eng = state.engine.lock().unwrap();
+            match eng.jack.clone() {
+                Some(jack) => {
+                    let ok = jack.disconnect_by_name(&src, &dst);
+                    (200, format!("{{\"ok\":{}}}", ok))
+                }
+                None => err(503, "jack not started"),
             }
         }
         ("POST", ["channels", name, "effects", id, "action"]) => {
@@ -451,14 +581,23 @@ pub fn serve_uds(path: &str, state: Arc<EngineState>) -> Result<(), String> {
     // Telemetry ticker: emits channel levels at the policy rate.
     {
         let ticker_state = Arc::clone(&state);
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(25));
-            // Best-effort lock; skip tick if busy.
-            if let Ok(mut eng) = ticker_state.engine.try_lock() {
-                if eng.is_shutdown() {
-                    break;
+        std::thread::spawn(move || {
+            let mut last_ensure = std::time::Instant::now();
+            loop {
+                std::thread::sleep(Duration::from_millis(25));
+                // Best-effort lock; skip tick if busy.
+                if let Ok(mut eng) = ticker_state.engine.try_lock() {
+                    if eng.is_shutdown() {
+                        break;
+                    }
+                    eng.emit_levels(&ticker_state.telemetry);
+                    if last_ensure.elapsed() >= Duration::from_secs(1) {
+                        last_ensure = std::time::Instant::now();
+                        if let Some(jack) = eng.jack.clone() {
+                            jack.ensure_connections(&eng.preset);
+                        }
+                    }
                 }
-                eng.emit_levels(&ticker_state.telemetry);
             }
         });
     }
@@ -476,6 +615,57 @@ pub fn serve_uds(path: &str, state: Arc<EngineState>) -> Result<(), String> {
             let now = now_ms();
             if let Ok(mut leases) = sweep_state.monitors.lock() {
                 leases.retain(|_, (_, expiry)| *expiry > now);
+            }
+        });
+    }
+    // LV2 scan watcher: emits telemetry events on scan transitions
+    // and rebuilds the graph when a scan completes after startup so
+    // LV2 effects that fell back to passthrough get instantiated.
+    {
+        let watch_state = Arc::clone(&state);
+        std::thread::spawn(move || {
+            use crate::lv2host::ScanState;
+            let mut last = crate::lv2host::scan_status();
+            loop {
+                std::thread::sleep(Duration::from_millis(200));
+                let current = crate::lv2host::scan_status();
+                if current.state == last.state && current.generation == last.generation {
+                    continue;
+                }
+                let entered_running = current.state == ScanState::Running
+                    && last.state != ScanState::Running;
+                let entered_ready = current.state == ScanState::Ready
+                    && last.state != ScanState::Ready;
+                let entered_failed = current.state == ScanState::Failed
+                    && last.state != ScanState::Failed;
+                if entered_running || entered_ready || entered_failed {
+                    let payload = serde_json::to_string(&current).unwrap_or_default();
+                    if let Ok(mut sender) = watch_state.telemetry.lock() {
+                        let kind = match current.state {
+                            ScanState::Running => 10u8,
+                            ScanState::Ready => 11u8,
+                            ScanState::Failed => 12u8,
+                            ScanState::Idle => 10u8,
+                        };
+                        let mut body = vec![kind];
+                        body.extend_from_slice(&current.generation.to_le_bytes());
+                        body.extend_from_slice(payload.as_bytes());
+                        sender.send(crate::telemetry::TYPE_EVENT, &body);
+                    }
+                }
+                if entered_ready {
+                    // Rebuild so effects added before the scan
+                    // finished (stored as passthrough) instantiate
+                    // against the fresh catalog.
+                    if let Ok(mut eng) = watch_state.engine.try_lock() {
+                        if eng.has_preset_content() {
+                            if let Err(e) = eng.rebuild_graph() {
+                                eprintln!("post-scan rebuild failed: {e}");
+                            }
+                        }
+                    }
+                }
+                last = current;
             }
         });
     }

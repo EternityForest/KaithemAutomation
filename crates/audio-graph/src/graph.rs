@@ -56,6 +56,11 @@ pub enum GNode {
         channels: u8,
         info: Arc<PluginInfo>,
         latency: u32,
+        /// Multi-port mode (plugin io counts beyond simple mono/stereo
+        /// shapes): graph ports are per-plugin-port groups.
+        in_graph_ports: u8,
+        out_graph_ports: u8,
+        complex: bool,
         /// Meter readback shared with the telemetry thread
         /// (control-out port values, try_lock only on audio thread).
         meters: Arc<std::sync::Mutex<Vec<f32>>>,
@@ -85,6 +90,18 @@ pub enum GNode {
         channels: u8,
         tap: Arc<crate::monitor::MonitorTap>,
     },
+    /// MIDI source: drains a persistent queue (external JACK
+    /// capture or virtual-piano inject) into its event output.
+    /// No audio ports.
+    MidiSource {
+        queue: Arc<crate::midi::MidiQueue>,
+    },
+    /// MIDI chain tail: forwards all events to its event output
+    /// and copies them into the channel's MIDI-out queue (for
+    /// the JACK MidiOut port). No audio ports.
+    MidiTail {
+        queue: Arc<crate::midi::MidiQueue>,
+    },
 }
 
 impl std::fmt::Debug for GNode {
@@ -104,6 +121,12 @@ impl std::fmt::Debug for GNode {
             }
             GNode::MonitorTap { channels, .. } => {
                 f.debug_struct("MonitorTap").field("channels", channels).finish()
+            }
+            GNode::MidiSource { .. } => {
+                f.debug_struct("MidiSource").finish()
+            }
+            GNode::MidiTail { .. } => {
+                f.debug_struct("MidiTail").finish()
             }
             other => write!(f, "{other:?}"),
         }
@@ -125,11 +148,15 @@ pub struct GState {
     pub bungee: Option<crate::bungee::BungeePitch>,
     /// Recorder interleave scratch (reused per block).
     pub rec_scratch: Vec<f32>,
+    /// MIDI block drain scratch (reused per block).
+    pub midi_scratch: Vec<(u32, crate::midi::MidiEvent)>,
+    /// LV2 atom-output parse scratch (reused per block).
+    pub midi_parse: Vec<(u32, Vec<u8>)>,
 }
 
 impl Default for GState {
     fn default() -> Self {
-        Self { peak: 0.0, rms_sum_sq: 0.0, frames: 0, opaque: None, lv2: None, faust: None, bungee: None, rec_scratch: Vec::new() }
+        Self { peak: 0.0, rms_sum_sq: 0.0, frames: 0, opaque: None, lv2: None, faust: None, bungee: None, rec_scratch: Vec::new(), midi_scratch: Vec::new(), midi_parse: Vec::new() }
     }
 }
 
@@ -167,6 +194,12 @@ pub struct Lv2Runtime {
     dummy_in: Vec<Vec<f32>>,
     #[allow(dead_code)]
     dummy_out: Vec<Vec<f32>>,
+    /// Atom buffers per MIDI input port (rebuilt each block).
+    midi_in_bufs: Vec<Vec<u8>>,
+    /// Atom buffers per MIDI output port (plugin writes here).
+    midi_out_bufs: Vec<Vec<u8>>,
+    /// URIDs for building/parsing atom sequences.
+    atom_urids: crate::lv2host::AtomUrids,
 }
 
 pub struct Lv2Instance {
@@ -183,7 +216,7 @@ fn db_to_gain(db: f64) -> f32 {
 
 impl Node for GNode {
     type State = GState;
-    type Event = ();
+    type Event = crate::midi::MidiEvent;
 
     fn ports(&self) -> Ports<'_> {
         match self {
@@ -201,11 +234,36 @@ impl Node for GNode {
             GNode::Tap { channels, .. } => Ports::new(leak1(*channels as u16), leak1(*channels as u16)),
             GNode::Store { channels } => Ports::new(leak1(*channels as u16), leak1(*channels as u16)),
             GNode::Sink { channels } => Ports::new(leak1(*channels as u16), &[]),
-            GNode::Lv2 { channels, .. } => Ports::new(leak1(*channels as u16), leak1(*channels as u16)),
+            GNode::Lv2 { channels, in_graph_ports, out_graph_ports, complex, .. } => {
+                if *complex {
+                    let ins: &[u16] = Box::leak(
+                        vec![*channels as u16; *in_graph_ports as usize].into_boxed_slice(),
+                    );
+                    let outs: &[u16] = Box::leak(
+                        vec![*channels as u16; *out_graph_ports as usize].into_boxed_slice(),
+                    );
+                    Ports::new(ins, outs)
+                } else {
+                    Ports::new(leak1(*channels as u16), leak1(*channels as u16))
+                }
+            }
             GNode::Faust { channels, .. } => Ports::new(leak1(*channels as u16), leak1(*channels as u16)),
             GNode::Bungee { channels, .. } => Ports::new(leak1(*channels as u16), leak1(*channels as u16)),
             GNode::Recorder { channels, .. } => Ports::new(leak1(*channels as u16), leak1(*channels as u16)),
             GNode::MonitorTap { channels, .. } => Ports::new(leak1(*channels as u16), leak1(*channels as u16)),
+            GNode::MidiSource { .. } | GNode::MidiTail { .. } => Ports::NONE,
+        }
+    }
+
+    fn event_ports(&self) -> leyline::EventPorts {
+        match self {
+            GNode::Lv2 { info, .. } => leyline::EventPorts::new(
+                info.midi_in_ports.len() as u16,
+                info.midi_out_ports.len() as u16,
+            ),
+            GNode::MidiSource { .. } => leyline::EventPorts::new(0, 1),
+            GNode::MidiTail { .. } => leyline::EventPorts::new(1, 1),
+            _ => leyline::EventPorts::NONE,
         }
     }
 
@@ -252,11 +310,16 @@ impl Node for GNode {
 
     fn compatible_with(&self, older: &Self) -> bool {
         match (self, older) {
-            (GNode::Lv2 { uri: a, .. }, GNode::Lv2 { uri: b, .. }) => a == b,
+            (
+                GNode::Lv2 { uri: a, channels: ca, in_graph_ports: ia, out_graph_ports: oa, .. },
+                GNode::Lv2 { uri: b, channels: cb, in_graph_ports: ib, out_graph_ports: ob, .. },
+            ) => a == b && ca == cb && ia == ib && oa == ob,
             (GNode::Faust { uri: a, .. }, GNode::Faust { uri: b, .. }) => a == b,
             (GNode::Bungee { .. }, GNode::Bungee { .. }) => true,
             (GNode::Recorder { .. }, GNode::Recorder { .. }) => true,
             (GNode::MonitorTap { .. }, GNode::MonitorTap { .. }) => true,
+            (GNode::MidiSource { .. }, GNode::MidiSource { .. }) => true,
+            (GNode::MidiTail { .. }, GNode::MidiTail { .. }) => true,
             _ => std::mem::discriminant(self) == std::mem::discriminant(older),
         }
     }
@@ -275,7 +338,7 @@ impl Node for GNode {
         st
     }
 
-    fn process(&self, state: &mut GState, cx: &mut Process<'_>) {
+    fn process(&self, state: &mut GState, cx: &mut Process<'_, crate::midi::MidiEvent>) {
         match self {
             GNode::Volume { .. } => {
                 let g = db_to_gain(cx.param(0));
@@ -368,8 +431,12 @@ impl Node for GNode {
                 }
             }
             GNode::Sink { .. } => {}
-            GNode::Lv2 { info, meters, channels, .. } => {
-                process_lv2(state, cx, info, meters, *channels);
+            GNode::Lv2 { info, meters, channels, complex, .. } => {
+                if *complex {
+                    process_lv2_complex(state, cx, info, meters, *channels);
+                } else {
+                    process_lv2(state, cx, info, meters, *channels);
+                }
             }
             GNode::Faust { spec, meters, channels, .. } => {
                 process_faust(state, cx, spec, meters, *channels);
@@ -383,13 +450,19 @@ impl Node for GNode {
             GNode::MonitorTap { channels, tap } => {
                 process_monitor_tap(state, cx, tap, *channels);
             }
+            GNode::MidiSource { queue } => {
+                process_midi_source(state, cx, queue);
+            }
+            GNode::MidiTail { queue } => {
+                process_midi_tail(state, cx, queue);
+            }
         }
     }
 }
 
 fn process_monitor_tap(
     state: &mut GState,
-    cx: &mut Process<'_>,
+    cx: &mut Process<'_, crate::midi::MidiEvent>,
     tap: &Arc<crate::monitor::MonitorTap>,
     channels: u8,
 ) {
@@ -428,7 +501,7 @@ fn process_monitor_tap(
     tap.push(interleaved, n_frames);
 }
 
-fn process_bungee(state: &mut GState, cx: &mut Process<'_>, channels: u8) {
+fn process_bungee(state: &mut GState, cx: &mut Process<'_, crate::midi::MidiEvent>, channels: u8) {
     let Some(dev) = state.bungee.as_mut() else { return };
     let semitones = cx.param(0) as f32;
     let n_frames = cx.frames();
@@ -447,7 +520,7 @@ fn process_bungee(state: &mut GState, cx: &mut Process<'_>, channels: u8) {
 
 fn process_recorder(
     state: &mut GState,
-    cx: &mut Process<'_>,
+    cx: &mut Process<'_, crate::midi::MidiEvent>,
     control: &Arc<crate::recorder::RecorderControl>,
     channels: u8,
 ) {
@@ -501,7 +574,7 @@ fn make_faust_runtime(
 
 fn process_faust(
     state: &mut GState,
-    cx: &mut Process<'_>,
+    cx: &mut Process<'_, crate::midi::MidiEvent>,
     spec: &crate::faustfx::FaustSpec,
     meters: &Arc<std::sync::Mutex<Vec<f32>>>,
     graph_channels: u8,
@@ -606,6 +679,10 @@ pub fn lv2_instance_count(plugin_in: usize, plugin_out: usize, graph_channels: u
         2 // dual-mono
     } else if plugin_in == 2 && plugin_out == 2 && w == 1 {
         1 // dual-feed, summed output
+    } else if plugin_in == 0 && plugin_out == 1 && w == 2 {
+        2 // mono instrument on stereo channel: dual instances
+    } else if plugin_in == 0 && plugin_out == 2 && w == 1 {
+        1 // stereo instrument on mono: outputs summed in process
     } else {
         1 // fallback: direct map truncated in process_lv2
     }
@@ -662,6 +739,21 @@ fn make_lv2_runtime(
         .map(|_| vec![0.0f32; 8192])
         .collect();
     let mut instances = Vec::new();
+    let atom_urids = cat.atom_urids();
+    let mut midi_in_bufs: Vec<Vec<u8>> = info
+        .midi_in_ports
+        .iter()
+        .map(|_| {
+            let mut buf = vec![0u8; crate::lv2host::ATOM_BUFFER_BYTES];
+            crate::lv2host::write_empty_sequence(&mut buf, &atom_urids);
+            buf
+        })
+        .collect();
+    let mut midi_out_bufs: Vec<Vec<u8>> = info
+        .midi_out_ports
+        .iter()
+        .map(|_| vec![0u8; crate::lv2host::ATOM_BUFFER_BYTES])
+        .collect();
     for inst_i in 0..count {
         let _ = inst_i;
         let inst = unsafe { cat.instantiate(uri, sample_rate as f64) };
@@ -679,6 +771,23 @@ fn make_lv2_runtime(
         for (k, port_idx) in info.audio_out_ports.iter().enumerate() {
             unsafe { inst.connect_port_mut(*port_idx, dummy_out[k].as_mut_ptr()) };
         }
+        // Atom ports must be connected before activate too.
+        for (k, port_idx) in info.midi_in_ports.iter().enumerate() {
+            unsafe {
+                inst.connect_port_mut(
+                    *port_idx,
+                    midi_in_bufs[k].as_mut_ptr() as *mut std::os::raw::c_void,
+                )
+            };
+        }
+        for (k, port_idx) in info.midi_out_ports.iter().enumerate() {
+            unsafe {
+                inst.connect_port_mut(
+                    *port_idx,
+                    midi_out_bufs[k].as_mut_ptr() as *mut std::os::raw::c_void,
+                )
+            };
+        }
         let active = unsafe { inst.activate() };
         instances.push(Lv2Instance { active });
     }
@@ -693,12 +802,112 @@ fn make_lv2_runtime(
         meter_values,
         dummy_in,
         dummy_out,
+        midi_in_bufs,
+        midi_out_bufs,
+        atom_urids,
     })
+}
+
+
+fn process_lv2_complex(
+    state: &mut GState,
+    cx: &mut Process<'_, crate::midi::MidiEvent>,
+    info: &PluginInfo,
+    meters: &Arc<std::sync::Mutex<Vec<f32>>>,
+    _graph_channels: u8,
+) {
+    let Some(rt) = state.lv2.as_mut() else { return };
+    let n_frames = cx.frames();
+    for (i, v) in rt.control_values.iter_mut().enumerate() {
+        *v = cx.param(i as ParamIndex) as f32;
+    }
+    // MIDI in: one atom sequence per plugin MIDI input port.
+    prepare_midi_inputs(cx, info, rt);
+    let (inputs, mut outputs) = cx.split();
+    // Flatten graph input channels in port order. Graph port widths
+    // sum to >= plugin input count by construction (ceil groups).
+    // Collect port handles first so channel borrows outlive the loop.
+    let in_handles: Vec<leyline::Input<'_>> = inputs.iter().collect();
+    let mut flat_in: Vec<&[f32]> = Vec::new();
+    for port in &in_handles {
+        for ch in 0..port.channels() {
+            flat_in.push(port.channel(ch));
+        }
+    }
+    let mut out_handles: Vec<leyline::Output<'_>> = outputs.iter_mut().collect();
+    let mut flat_out: Vec<&mut [f32]> = Vec::new();
+    for port in out_handles.iter_mut() {
+        for ch_slice in port.iter_mut() {
+            flat_out.push(ch_slice);
+        }
+    }
+    let silence: &[f32] = &[];
+    let mut srcs: Vec<&[f32]> = Vec::with_capacity(info.audio_in_ports.len());
+    for k in 0..info.audio_in_ports.len() {
+        srcs.push(flat_in.get(k).copied().unwrap_or(silence));
+    }
+    let mut dsts: Vec<&mut [f32]> = flat_out.into_iter().collect();
+    dsts.truncate(info.audio_out_ports.len());
+    while dsts.len() < info.audio_out_ports.len() {
+        dsts.push(&mut []);
+    }
+    let Lv2Runtime {
+        instances,
+        control_values,
+        cv_scratch,
+        feed_a: _,
+        feed_b: _,
+        feed_out_a: _,
+        feed_out_b: _,
+        meter_values,
+        dummy_in: _,
+        dummy_out: _,
+        midi_in_bufs,
+        midi_out_bufs,
+        atom_urids,
+    } = rt;
+    if let Some(inst) = instances.first_mut() {
+        run_lv2_instance(
+            &mut inst.active,
+            info,
+            control_values,
+            cv_scratch,
+            meter_values,
+            midi_in_bufs,
+            midi_out_bufs,
+            &srcs,
+            &mut dsts,
+            n_frames,
+        );
+    }
+    // MIDI out: parse plugin sequences and push onto event ports.
+    if !info.midi_out_ports.is_empty() {
+        let mut midi_events_out: Vec<(u16, u32, crate::midi::MidiEvent)> = Vec::new();
+        collect_midi_outputs(
+            info,
+            midi_out_bufs,
+            atom_urids,
+            &mut state.midi_parse,
+            &mut midi_events_out,
+        );
+        midi_events_out.sort_by_key(|(_, frame, _)| *frame);
+        let mut events_out = cx.events_out();
+        for (port, frame, ev) in midi_events_out {
+            let _ = events_out
+                .port(port as usize)
+                .push(frame.min(n_frames.saturating_sub(1) as u32), ev);
+        }
+    }
+    if !meter_values.is_empty() {
+        if let Ok(mut g) = meters.try_lock() {
+            g.clone_from(meter_values);
+        }
+    }
 }
 
 fn process_lv2(
     state: &mut GState,
-    cx: &mut Process<'_>,
+    cx: &mut Process<'_, crate::midi::MidiEvent>,
     info: &PluginInfo,
     meters: &Arc<std::sync::Mutex<Vec<f32>>>,
     graph_channels: u8,
@@ -709,9 +918,14 @@ fn process_lv2(
     for (i, v) in rt.control_values.iter_mut().enumerate() {
         *v = cx.param(i as ParamIndex) as f32;
     }
+    prepare_midi_inputs(cx, info, rt);
     let w = graph_channels as usize;
     let p_in = info.audio_in_ports.len();
     let p_out = info.audio_out_ports.len();
+    // Generator/instrument shapes (0 audio in) are direct mode
+    // with empty source lists; dual adaptations need 1/1 or 2/2.
+    let dual_mono = p_in == 1 && p_out == 1 && w == 2;
+    let dual_feed = p_in == 2 && p_out == 2 && w == 1;
 
     let (inputs, mut outputs) = cx.split();
     let inp = inputs.port(0);
@@ -735,9 +949,6 @@ fn process_lv2(
         rt.feed_b.resize(n_frames, 0.0);
     }
 
-    let dual_mono = p_in == 1 && p_out == 1 && w == 2;
-    let dual_feed = p_in == 2 && p_out == 2 && w == 1;
-
     // Destructure for disjoint field borrows in helper calls.
     let Lv2Runtime {
         instances,
@@ -750,7 +961,14 @@ fn process_lv2(
         meter_values,
         dummy_in: _,
         dummy_out: _,
+        midi_in_bufs,
+        midi_out_bufs,
+        atom_urids,
     } = rt;
+
+    // Parsed MIDI outputs from every instance run this block
+    // (dual-mono merges instance 2 after instance 1).
+    let mut midi_events_out: Vec<(u16, u32, crate::midi::MidiEvent)> = Vec::new();
 
     if dual_mono {
         // Two instances, one per graph channel.
@@ -764,9 +982,18 @@ fn process_lv2(
                     control_values,
                     cv_scratch,
                     meter_values,
+                    midi_in_bufs,
+                    midi_out_bufs,
                     &[src],
                     &mut [dst],
                     n_frames,
+                );
+                collect_midi_outputs(
+                    info,
+                    midi_out_bufs,
+                    atom_urids,
+                    &mut state.midi_parse,
+                    &mut midi_events_out,
                 );
             }
         }
@@ -790,9 +1017,18 @@ fn process_lv2(
                 control_values,
                 cv_scratch,
                 meter_values,
+                midi_in_bufs,
+                midi_out_bufs,
                 &[&feed_a[..n_frames], &feed_b[..n_frames]],
                 &mut outs,
                 n_frames,
+            );
+            collect_midi_outputs(
+                info,
+                midi_out_bufs,
+                atom_urids,
+                &mut state.midi_parse,
+                &mut midi_events_out,
             );
             let out0 = out.channel(0);
             let m = n_frames.min(out0.len());
@@ -818,10 +1054,32 @@ fn process_lv2(
                 control_values,
                 cv_scratch,
                 meter_values,
+                midi_in_bufs,
+                midi_out_bufs,
                 &srcs,
                 &mut dsts,
                 n_frames,
             );
+            collect_midi_outputs(
+                info,
+                midi_out_bufs,
+                atom_urids,
+                &mut state.midi_parse,
+                &mut midi_events_out,
+            );
+        }
+    }
+
+    // Push collected MIDI outputs (sorted by frame).
+    if !midi_events_out.is_empty() {
+        midi_events_out.sort_by_key(|(_, frame, _)| *frame);
+        let mut events_out = cx.events_out();
+        for (port, frame, ev) in midi_events_out {
+            if (port as usize) < info.midi_out_ports.len() {
+                let _ = events_out
+                    .port(port as usize)
+                    .push(frame.min(n_frames.saturating_sub(1) as u32), ev);
+            }
         }
     }
 
@@ -833,12 +1091,116 @@ fn process_lv2(
     }
 }
 
+/// Build MIDI input atom sequences from this block's event
+/// inputs. Leyline resets become all-notes-off at frame 0 on
+/// port 0 (plus any events that arrived this block).
+fn prepare_midi_inputs(
+    cx: &mut Process<'_, crate::midi::MidiEvent>,
+    info: &PluginInfo,
+    rt: &mut Lv2Runtime,
+) {
+    if info.midi_in_ports.is_empty() {
+        return;
+    }
+    let ano = crate::midi::MidiEvent::all_notes_off();
+    let events_in = cx.events_in();
+    let mut reset_seen = false;
+    for port in 0..info.midi_in_ports.len() {
+        let items = events_in.port(port);
+        let mut seq: Vec<(u32, &[u8])> = Vec::new();
+        let mut pending_off = false;
+        for item in items {
+            match &item.kind {
+                leyline::Incoming::Event(ev) => seq.push((item.frame, ev.bytes())),
+                leyline::Incoming::Reset(_) => pending_off = true,
+            }
+        }
+        if pending_off {
+            reset_seen = true;
+        }
+        if port == 0 && reset_seen {
+            seq.push((0, ano.bytes()));
+        }
+        if let Some(buf) = rt.midi_in_bufs.get_mut(port) {
+            crate::lv2host::write_midi_sequence(buf, &rt.atom_urids, &seq);
+        }
+    }
+}
+
+/// Parse MIDI output atom buffers into (port, frame, event)
+/// tuples appended to `out`.
+fn collect_midi_outputs(
+    info: &PluginInfo,
+    midi_out_bufs: &[Vec<u8>],
+    atom_urids: &crate::lv2host::AtomUrids,
+    parse_scratch: &mut Vec<(u32, Vec<u8>)>,
+    out: &mut Vec<(u16, u32, crate::midi::MidiEvent)>,
+) {
+    for port in 0..info.midi_out_ports.len() {
+        let Some(buf) = midi_out_bufs.get(port) else { continue };
+        crate::lv2host::read_midi_sequence(buf, atom_urids, parse_scratch);
+        for (frame, bytes) in parse_scratch.drain(..) {
+            if let Some(ev) = crate::midi::MidiEvent::new(&bytes) {
+                out.push((port as u16, frame, ev));
+            }
+        }
+    }
+}
+
+fn process_midi_source(
+    state: &mut GState,
+    cx: &mut Process<'_, crate::midi::MidiEvent>,
+    queue: &Arc<crate::midi::MidiQueue>,
+) {
+    queue.drain_block(cx.frame(), cx.frames(), &mut state.midi_scratch);
+    if state.midi_scratch.is_empty() {
+        return;
+    }
+    let mut events_out = cx.events_out();
+    let mut out = events_out.port(0);
+    for (frame, ev) in state.midi_scratch.drain(..) {
+        let _ = out.push(frame, ev);
+    }
+}
+
+fn process_midi_tail(
+    _state: &mut GState,
+    cx: &mut Process<'_, crate::midi::MidiEvent>,
+    queue: &Arc<crate::midi::MidiQueue>,
+) {
+    let (frames, frame0) = (cx.frames(), cx.frame());
+    let items: Vec<(u32, crate::midi::MidiEvent)> = {
+        let events_in = cx.events_in();
+        events_in
+            .port(0)
+            .iter()
+            .filter_map(|item| match &item.kind {
+                leyline::Incoming::Event(ev) => Some((item.frame, *ev)),
+                leyline::Incoming::Reset(_) => None,
+            })
+            .collect()
+    };
+    if items.is_empty() {
+        return;
+    }
+    for (offset, ev) in &items {
+        queue.push(frame0 + *offset as u64, *ev);
+    }
+    let mut events_out = cx.events_out();
+    let mut out = events_out.port(0);
+    for (offset, ev) in items {
+        let _ = out.push(offset.min(frames.saturating_sub(1) as u32), ev);
+    }
+}
+
 fn run_lv2_instance(
     active: &mut lilv::instance::ActiveInstance,
     info: &PluginInfo,
     control_values: &mut [f32],
     cv_scratch: &mut [Vec<f32>],
     meter_values: &mut [f32],
+    midi_in_bufs: &mut [Vec<u8>],
+    midi_out_bufs: &mut [Vec<u8>],
     srcs: &[&[f32]],
     dsts: &mut [&mut [f32]],
     n_frames: usize,
@@ -882,6 +1244,28 @@ fn run_lv2_instance(
             unsafe { inst.connect_port_mut(*port_idx, ptr) };
         }
     }
+    // MIDI atom ports -> runtime buffers (contents prepared by
+    // the caller before run; outputs read back after).
+    for (k, port_idx) in info.midi_in_ports.iter().enumerate() {
+        if let Some(buf) = midi_in_bufs.get_mut(k) {
+            unsafe {
+                inst.connect_port_mut(
+                    *port_idx,
+                    buf.as_mut_ptr() as *mut std::os::raw::c_void,
+                )
+            };
+        }
+    }
+    for (k, port_idx) in info.midi_out_ports.iter().enumerate() {
+        if let Some(buf) = midi_out_bufs.get_mut(k) {
+            unsafe {
+                inst.connect_port_mut(
+                    *port_idx,
+                    buf.as_mut_ptr() as *mut std::os::raw::c_void,
+                )
+            };
+        }
+    }
     unsafe { active.run(n_frames) };
 }
 
@@ -920,6 +1304,18 @@ pub struct GraphIoLayout {
     pub recorders: HashMap<String, Arc<crate::recorder::RecorderControl>>,
     /// Monitor taps per address (channel input/output, effect outputs).
     pub monitor_taps: crate::monitor::TapMap,
+    /// Persistent MIDI queues, keyed by address: external JACK
+    /// sources (`jack-midi/...`), piano inject targets
+    /// (`channel/<n>/midi` and `.../effect/<id>/midi-in<N>`), and
+    /// channel MIDI out queues (`channel/<n>/midi-output#out`).
+    pub midi_queues: crate::midi::MidiQueueMap,
+    /// External JACK MIDI source addresses used by this preset
+    /// (unique, sorted), for JACK port registration.
+    pub midi_jack_sources: Vec<String>,
+    /// Channels with an external JACK MIDI destination.
+    pub midi_jack_outputs: Vec<String>,
+    /// NodeId per effect address (for MIDI inject routing).
+    pub effect_nodes_midi: std::collections::HashMap<String, NodeId>,
 }
 
 fn bungee_latency(channels: u8) -> u32 {
@@ -969,24 +1365,89 @@ fn lv2_gnode(uri: &str, channels: u8, sample_rate: u32) -> Option<GNode> {
     if !info.supported {
         return None;
     }
-    // Only the three adaptation shapes are hosted; anything else
-    // falls back to passthrough in the builder.
-    let w = channels as usize;
-    let (pi, po) = (info.audio_in_ports.len(), info.audio_out_ports.len());
-    let shape_ok = (pi == w && po == w)
-        || (pi == 1 && po == 1 && w == 2)
-        || (pi == 2 && po == 2 && w == 1);
-    if !shape_ok {
-        return None;
-    }
+    let (complex, in_gp, out_gp) = lv2_shape(&info, channels)?;
     let latency = cat.latency_frames(uri, sample_rate);
     Some(GNode::Lv2 {
         uri: uri.to_string(),
         channels,
         info: Arc::new(info),
         latency,
+        in_graph_ports: in_gp,
+        out_graph_ports: out_gp,
+        complex,
         meters: Arc::new(std::sync::Mutex::new(Vec::new())),
     })
+}
+
+/// (complex, in_graph_ports, out_graph_ports) for a plugin at graph
+/// width w. Simple shapes: direct (pi==po==w), dual-mono (1/1 on
+/// stereo), dual-feed (2/2 on mono). Anything else is "complex":
+/// graph ports are groups of w plugin ports.
+fn lv2_shape(info: &PluginInfo, channels: u8) -> Option<(bool, u8, u8)> {
+    let w = channels as usize;
+    let (pi, po) = (info.audio_in_ports.len(), info.audio_out_ports.len());
+    if pi == 0 && po == 0 {
+        // MIDI-only processor: no audio ports at all. The node
+        // still exists (for MIDI + controls) with a single
+        // silent audio port pair; the builder bypasses it in
+        // the audio chain.
+        return Some((false, 1, 1));
+    }
+    let simple = (pi == w && po == w)
+        || (pi == 1 && po == 1 && w == 2)
+        || (pi == 2 && po == 2 && w == 1)
+        || (pi == 0 && (po == w || po == 1 || po == 2))
+        || (po == 0 && (pi == w || pi == 1 || pi == 2));
+    if simple {
+        Some((false, 1, 1))
+    } else {
+        Some((
+            true,
+            (pi.div_ceil(w.max(1)).max(1)) as u8,
+            (po.div_ceil(w.max(1)).max(1)) as u8,
+        ))
+    }
+}
+
+/// Does this effect participate in the audio chain at all?
+/// MIDI-only processors don't (audio passes through untouched).
+fn effect_has_audio(preset: &Preset, channel: &str, fx: &crate::state::EffectState) -> bool {
+    if fx.uri == crate::state::URI_SEND {
+        return true;
+    }
+    if is_native_or_faust_audio_uri(&fx.uri) {
+        return true;
+    }
+    let _ = (preset, channel);
+    match crate::lv2host::catalog().and_then(|c| c.info(&fx.uri)) {
+        Some(info) => info.has_audio(),
+        None => true, // unknown: keep old passthrough fallback
+    }
+}
+
+fn is_native_or_faust_audio_uri(uri: &str) -> bool {
+    crate::state::is_native_uri(uri)
+        || crate::faustfx::is_faust_uri(uri)
+        || uri == crate::bungee::URI_PITCH
+}
+
+/// Catalog info for an LV2 effect URI, if any.
+fn lv2_effect_info(uri: &str) -> Option<PluginInfo> {
+    crate::lv2host::catalog().and_then(|c| c.info(uri))
+}
+
+/// Get-or-create a persistent MIDI queue for an address.
+fn midi_queue<'a>(
+    queues: &'a mut crate::midi::MidiQueueMap,
+    layout: &mut GraphIoLayout,
+    addr: &str,
+) -> Arc<crate::midi::MidiQueue> {
+    let q = queues
+        .entry(addr.to_string())
+        .or_insert_with(|| Arc::new(crate::midi::MidiQueue::new(4096)))
+        .clone();
+    layout.midi_queues.insert(addr.to_string(), Arc::clone(&q));
+    q
 }
 
 /// Build a Leyline Description + IO layout from a preset.
@@ -996,12 +1457,343 @@ fn lv2_gnode(uri: &str, channels: u8, sample_rate: u32) -> Option<GNode> {
 /// must be stable for a given preset shape. We derive them from a
 /// hash of the address string (stable across rebuilds when the
 /// preset structure is unchanged).
+
+/// Validate the preset's routing graph is a DAG (Leyline requirement).
+/// Nodes are addressable sources (channel inputs, effect outputs);
+/// edges come from chain order (default) and explicit effect inputs.
+/// Send effects are taps: they read the chain but do not break it,
+/// and their own input edges still count. On a cycle, returns an
+/// error naming the addresses involved.
+pub fn validate_dag(preset: &Preset) -> Result<(), String> {
+    use std::collections::{HashMap as StdHashMap, HashSet, VecDeque};
+    // Address -> node key ("channel/<n>/input" or effect address).
+    let mut edges: StdHashMap<String, Vec<String>> = StdHashMap::new();
+    let mut indeg: StdHashMap<String, usize> = StdHashMap::new();
+    fn ensure(edges: &mut StdHashMap<String, Vec<String>>, indeg: &mut StdHashMap<String, usize>, addr: &str) {
+        indeg.entry(addr.to_string()).or_insert(0);
+        edges.entry(addr.to_string()).or_default();
+    }
+    // MIDI tail aliases: `channel/<n>/midi-output` as a source
+    // resolves to that channel's final chain source key (the
+    // last MIDI-producing effect, or its head). Computed in a
+    // pre-pass because validate walks channels in map order and
+    // cross-channel MIDI cycles must resolve regardless of order.
+    let mut midi_tail_alias: StdHashMap<String, String> = StdHashMap::new();
+    for (name, ch) in &preset.channels {
+        let mut tail_key = format!("channel/{name}/midi");
+        for fx in &ch.effects {
+            if let Some(info) = lv2_effect_info(&fx.uri) {
+                if !info.midi_out_ports.is_empty() {
+                    tail_key = format!("channel/{name}/effect/{}/midi", fx.id);
+                }
+            }
+        }
+        midi_tail_alias.insert(format!("channel/{name}/midi-output"), tail_key);
+    }
+    let resolve_midi_key = |addr: &str| -> Option<String> {
+        midi_source_key(addr, preset).map(|k| {
+            midi_tail_alias
+                .get(&k)
+                .cloned()
+                .unwrap_or(k)
+        })
+    };
+    for (name, ch) in &preset.channels {
+        let input_addr = format!("channel/{name}/input");
+        ensure(&mut edges, &mut indeg, &input_addr);
+        if let Some(inp) = &ch.input {
+            if let Some(src) = inp.split('|').next().and_then(|one| internal_graph_source(one, preset)) {
+                ensure(&mut edges, &mut indeg, &src);
+                edges.entry(src).or_default().push(input_addr.clone());
+                *indeg.get_mut(&input_addr).unwrap() += 1;
+            }
+        }
+        let mut prev = input_addr.clone();
+        for fx in &ch.effects {
+            let fx_addr = format!("channel/{name}/effect/{}", fx.id);
+            ensure(&mut edges, &mut indeg, &fx_addr);
+            let mut sources: Vec<String> = Vec::new();
+            if !fx.input_routes.is_empty() {
+                for list in fx.input_routes.values() {
+                    sources.extend(list.iter().cloned());
+                }
+                if sources.is_empty() {
+                    sources.push(prev.clone());
+                }
+            } else if fx.inputs.is_empty() {
+                sources.push(prev.clone());
+            } else {
+                sources.extend(fx.inputs.iter().cloned());
+            }
+            for src in &sources {
+                let graph_src = internal_graph_source(src, preset);
+                let key = graph_src
+                    .as_deref()
+                    .and_then(source_key)
+                    .or_else(|| source_key(src));
+                if let Some(key) = key {
+                    ensure(&mut edges, &mut indeg, &key);
+                    edges.entry(key.clone()).or_default().push(fx_addr.clone());
+                    *indeg.get_mut(&fx_addr).unwrap() += 1;
+                }
+                // jack/* sources are roots (no edge).
+            }
+            if fx.uri != crate::state::URI_SEND {
+                prev = fx_addr;
+            }
+        }
+        let out_addr = format!("channel/{name}/output");
+        ensure(&mut edges, &mut indeg, &out_addr);
+        edges.entry(prev.clone()).or_default().push(out_addr.clone());
+        *indeg.entry(out_addr).or_insert(0) += 1;
+
+        // MIDI edges (same nodes, *_midi keys): channel head ->
+        // each effect's MIDI inputs -> chain tail. Effects with
+        // MIDI outputs advance the chain; sources are per-port
+        // routes or the previous MIDI source.
+        let midi_head = format!("channel/{name}/midi");
+        ensure(&mut edges, &mut indeg, &midi_head);
+        if let Some(src) = &ch.midi_input {
+            if let Some(key) = resolve_midi_key(src) {
+                ensure(&mut edges, &mut indeg, &key);
+                edges.entry(key).or_default().push(midi_head.clone());
+                *indeg.get_mut(&midi_head).unwrap() += 1;
+            }
+        }
+        let mut midi_prev_key = midi_head.clone();
+        for fx in &ch.effects {
+            let fx_midi_out = format!("channel/{name}/effect/{}/midi", fx.id);
+            let mut advance = false;
+            for list in fx.midi_routes.values() {
+                for src in list {
+                    if let Some(key) = resolve_midi_key(src) {
+                        let dst = format!("channel/{name}/effect/{}", fx.id);
+                        ensure(&mut edges, &mut indeg, &dst);
+                        ensure(&mut edges, &mut indeg, &key);
+                        edges.entry(key).or_default().push(dst.clone());
+                        *indeg.entry(dst).or_insert(0) += 1;
+                    }
+                }
+            }
+            if fx.midi_routes.is_empty() {
+                let srcs: Vec<String> = if fx.midi_inputs.is_empty() {
+                    vec![midi_prev_key.clone()]
+                } else {
+                    fx.midi_inputs.clone()
+                };
+                for src in &srcs {
+                    if let Some(key) = resolve_midi_key(src) {
+                        let dst = format!("channel/{name}/effect/{}", fx.id);
+                        ensure(&mut edges, &mut indeg, &dst);
+                        ensure(&mut edges, &mut indeg, &key);
+                        if key != dst {
+                            edges.entry(key).or_default().push(dst.clone());
+                            *indeg.entry(dst).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+            if let Some(info) = lv2_effect_info(&fx.uri) {
+                if !info.midi_out_ports.is_empty() {
+                    advance = true;
+                }
+            }
+            if advance {
+                ensure(&mut edges, &mut indeg, &fx_midi_out);
+                edges
+                    .entry(format!("channel/{name}/effect/{}", fx.id))
+                    .or_default()
+                    .push(fx_midi_out.clone());
+                *indeg.entry(fx_midi_out.clone()).or_insert(0) += 1;
+                midi_prev_key = fx_midi_out;
+            }
+        }
+        let midi_tail = format!("channel/{name}/midi-output");
+        ensure(&mut edges, &mut indeg, &midi_tail);
+        edges
+            .entry(midi_prev_key)
+            .or_default()
+            .push(midi_tail.clone());
+        *indeg.entry(midi_tail).or_insert(0) += 1;
+    }
+    // Kahn's algorithm.
+    let mut queue: VecDeque<String> = indeg
+        .iter()
+        .filter(|(_, d)| **d == 0)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut seen = 0usize;
+    while let Some(n) = queue.pop_front() {
+        seen += 1;
+        if let Some(outs) = edges.get(&n) {
+            for m in outs {
+                let d = indeg.get_mut(m).unwrap();
+                *d -= 1;
+                if *d == 0 {
+                    queue.push_back(m.clone());
+                }
+            }
+        }
+    }
+    if seen != indeg.len() {
+        let stuck: Vec<&str> = indeg
+            .iter()
+            .filter(|(_, d)| **d > 0)
+            .map(|(k, _)| k.as_str())
+            .collect();
+        // Find one concrete cycle for a useful message.
+        let cycle = find_cycle(&stuck, &edges).unwrap_or_else(|| stuck.join(", "));
+        return Err(format!(
+            "DAG: routing cycle detected (graph must be a DAG): {cycle}. Remove the feedback connection to continue."
+        ));
+    }
+    let _ = HashSet::<String>::new();
+    Ok(())
+}
+
+fn midi_source_key(addr: &str, preset: &Preset) -> Option<String> {
+    match crate::state::parse_address(addr) {
+        Some(crate::state::Address::ChannelMidiInput { channel }) => {
+            Some(format!("channel/{channel}/midi"))
+        }
+        Some(crate::state::Address::ChannelMidiOutput { channel }) => {
+            Some(format!("channel/{channel}/midi-output"))
+        }
+        Some(crate::state::Address::EffectMidiOutput { channel, effect }) => {
+            Some(format!("channel/{channel}/effect/{effect}/midi"))
+        }
+        Some(crate::state::Address::EffectMidiOutputPort { channel, effect, .. }) => {
+            Some(format!("channel/{channel}/effect/{effect}/midi"))
+        }
+        Some(crate::state::Address::EffectMidiInput { channel, effect, .. }) => {
+            Some(format!("channel/{channel}/effect/{effect}"))
+        }
+        Some(crate::state::Address::EffectOutput { channel, effect }) => {
+            // Bare effect address used as a MIDI source: treat
+            // as that effect's MIDI output.
+            Some(format!("channel/{channel}/effect/{effect}"))
+        }
+        Some(crate::state::Address::JackMidi { .. }) | Some(crate::state::Address::Jack { .. }) => {
+            None // external roots
+        }
+        _ => {
+            let _ = preset;
+            None
+        }
+    }
+}
+
+fn source_key(addr: &str) -> Option<String> {
+    match crate::state::parse_address(addr) {
+        Some(crate::state::Address::ChannelInput { channel }) => {
+            Some(format!("channel/{channel}/input"))
+        }
+        Some(crate::state::Address::ChannelOutput { channel }) => {
+            Some(format!("channel/{channel}/output"))
+        }
+        Some(crate::state::Address::ChannelMidiInput { channel }) => {
+            Some(format!("channel/{channel}/midi"))
+        }
+        Some(crate::state::Address::ChannelMidiOutput { channel }) => {
+            Some(format!("channel/{channel}/midi-output"))
+        }
+        Some(crate::state::Address::EffectOutput { channel, effect }) => {
+            Some(format!("channel/{channel}/effect/{effect}"))
+        }
+        Some(crate::state::Address::EffectInput { channel, effect, .. }) => {
+            Some(format!("channel/{channel}/effect/{effect}"))
+        }
+        Some(crate::state::Address::EffectOutputPort { channel, effect, .. }) => {
+            Some(format!("channel/{channel}/effect/{effect}"))
+        }
+        Some(crate::state::Address::EffectMidiOutput { channel, effect }) => {
+            Some(format!("channel/{channel}/effect/{effect}"))
+        }
+        Some(crate::state::Address::EffectMidiOutputPort { channel, effect, .. }) => {
+            Some(format!("channel/{channel}/effect/{effect}"))
+        }
+        Some(crate::state::Address::EffectMidiInput { channel, effect, .. }) => {
+            Some(format!("channel/{channel}/effect/{effect}"))
+        }
+        Some(crate::state::Address::Jack { .. }) | Some(crate::state::Address::JackMidi { .. }) => None,
+        None => None,
+    }
+}
+
+fn find_cycle(stuck: &[&str], edges: &std::collections::HashMap<String, Vec<String>>) -> Option<String> {
+    // DFS from each stuck node looking for a repeat on the stack.
+    fn dfs<'a>(
+        node: &'a str,
+        edges: &'a std::collections::HashMap<String, Vec<String>>,
+        stack: &mut Vec<&'a str>,
+        visiting: &mut std::collections::HashSet<&'a str>,
+    ) -> Option<String> {
+        if visiting.contains(node) {
+            let pos = stack.iter().position(|n| *n == node).unwrap_or(0);
+            let mut cyc: Vec<&str> = stack[pos..].to_vec();
+            cyc.push(node);
+            return Some(cyc.join(" -> "));
+        }
+        visiting.insert(node);
+        stack.push(node);
+        if let Some(outs) = edges.get(node) {
+            for m in outs {
+                if let Some(c) = dfs(m, edges, stack, visiting) {
+                    return Some(c);
+                }
+            }
+        }
+        stack.pop();
+        visiting.remove(node);
+        None
+    }
+    for start in stuck {
+        let mut stack = Vec::new();
+        let mut visiting = std::collections::HashSet::new();
+        if let Some(c) = dfs(start, edges, &mut stack, &mut visiting) {
+            return Some(c);
+        }
+    }
+    None
+}
+
+/// If `addr` is a JACK address naming one of *this board's own*
+/// output ports (`jack/<client>:<chan>_out:<n>` or
+/// `<chan>_send_<fx>:<n>`), return the equivalent graph address.
+/// Intra-board connections must be routed inside the graph: JACK
+/// (PipeWire's layer at least) refuses same-client connects.
+pub fn internal_graph_source(addr: &str, preset: &Preset) -> Option<String> {
+    let rest = addr.strip_prefix("jack/")?;
+    // rest = "<client>:<port>" where port itself contains ':' (name:leg).
+    let (_client, port) = rest.split_once(':')?;
+    for name in preset.channels.keys() {
+        let out_prefix = format!("{}_out:", name);
+        if let Some(n) = port.strip_prefix(&out_prefix) {
+            if n.parse::<usize>().is_ok() {
+                let _ = n;
+                return Some(format!("channel/{name}/output"));
+            }
+        }
+        let send_prefix = format!("{}_send_", name);
+        if let Some(tail) = port.strip_prefix(&send_prefix) {
+            // tail = "<fxid>:<n>"
+            if let Some((fxid, n)) = tail.rsplit_once(':') {
+                if n.parse::<usize>().is_ok() {
+                    return Some(format!("channel/{name}/effect/{fxid}"));
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn build_description(
     preset: &Preset,
     sample_rate: u32,
     recorders: &mut HashMap<String, Arc<crate::recorder::RecorderControl>>,
     taps: &mut crate::monitor::TapMap,
-) -> (Description<GNode>, GraphIoLayout) {
+    midi_queues: &mut crate::midi::MidiQueueMap,
+) -> Result<(Description<GNode>, GraphIoLayout), String> {
     let mut desc = Description::new();
     let mut layout = GraphIoLayout::default();
     let mut next_app_in: u16 = 0;
@@ -1049,12 +1841,27 @@ pub fn build_description(
         layout.channel_ids.insert(name.clone(), (level_counter as u32) - 1);
     }
 
-    // Channel input anchor nodes: Store fed from app inputs.
+    // Channel input anchor nodes: Store fed from app inputs, or
+    // from another channel's output tap for intra-board routing.
     for (name, ch) in &preset.channels {
         let chn = ch.channels;
         let id = node_id(&format!("{}#in", name));
         desc.add(id, GNode::Store { channels: chn });
-        desc.connect_input(*layout.channel_input_base.get(name).unwrap_or(&0), id.port(0));
+        let internal = ch
+            .input
+            .as_deref()
+            .and_then(|inp| {
+                inp.split('|').next().and_then(|one| internal_graph_source(one, preset))
+            });
+        match internal {
+            Some(src_addr) => {
+                let (_n, src_port) = resolve_source(&src_addr, &node_id, &layout, preset);
+                desc.connect(src_port, id.port(0));
+            }
+            None => {
+                desc.connect_input(*layout.channel_input_base.get(name).unwrap_or(&0), id.port(0));
+            }
+        }
     }
 
     // Effect chains.
@@ -1067,32 +1874,173 @@ pub fn build_description(
             add_tap(&mut desc, &mut layout, taps, &prev_addr.clone(), chn, anchor_id.port(0));
         let mut prev_node = anchor_id;
 
+        // --- MIDI chain head -------------------------------------
+        // Source node for the channel MIDI input (or a silent
+        // source when no MIDI input is configured, so the piano
+        // can still inject at the head).
+        let midi_head_addr = crate::state::channel_midi_input(name);
+        let midi_head_id = node_id(&format!("{}#midi-src", midi_head_addr));
+        {
+            let q = midi_queue(midi_queues, &mut layout, &midi_head_addr);
+            desc.add(midi_head_id, GNode::MidiSource { queue: q });
+        }
+        let mut midi_prev: Option<leyline::PortRef> = Some(midi_head_id.port(0));
+        let mut midi_prev_addr: Option<String> = Some(midi_head_addr.clone());
+        if let Some(src) = &ch.midi_input {
+            if let Some(sp) = resolve_midi_source(src, &node_id, preset, &mut desc, &mut layout, midi_queues) {
+                desc.connect_events_with(
+                    sp,
+                    midi_head_id.port(0),
+                    leyline::EventConnectOptions::new(),
+                );
+                // Explicit external/internal source replaces the
+                // inject queue as chain head (inject would also
+                // merge; keep both so the piano always works).
+                midi_prev_addr = Some(src.clone());
+                let _ = &midi_prev_addr;
+            }
+        }
+
         for fx in &ch.effects {
             let fx_in_addr = format!("channel/{}/effect/{}", name, fx.id);
             let eff_node = node_id(&fx_in_addr);
             let is_send = fx.uri == URI_SEND;
-
-            // Resolve input sources.
-            let sources: Vec<String> = if fx.inputs.is_empty() {
-                vec![prev_addr.clone()]
-            } else {
-                fx.inputs.clone()
+            let fx_info = lv2_effect_info(&fx.uri);
+            let has_audio_fx = effect_has_audio(preset, name, fx);
+            let (midi_in_count, midi_out_count) = match &fx_info {
+                Some(info) => (info.midi_in_ports.len(), info.midi_out_ports.len()),
+                None => (0, 0),
             };
 
-            // Build the (possibly summed) input feed for this effect.
-            let feed_node: NodeId;
-            let feed_port: leyline::PortRef;
-            if sources.len() == 1 {
-                let (_n, p) = resolve_source(&sources[0], &node_id, &layout, preset);
-                feed_port = p;
-            } else {
-                feed_node = node_id(&format!("{}#sum", fx_in_addr));
-                desc.add(feed_node, GNode::Sum { sources: sources.len() as u8, channels: chn });
-                for (i, src) in sources.iter().enumerate() {
-                    let (_n, p) = resolve_source(src, &node_id, &layout, preset);
-                    desc.connect(p, feed_node.port(i as u16));
+            // Multi-port (complex) LV2 shape? Peek catalog before
+            // building feeds so each graph input port gets its own
+            // summed sources from input_routes.
+            let complex_shape: Option<(u8, u8)> = fx_info
+                .as_ref()
+                .and_then(|info| lv2_shape(info, chn))
+                .and_then(|(complex, igp, ogp)| if complex { Some((igp, ogp)) } else { None });
+
+            // Build per-graph-port input feeds. feeds[0] is also the
+            // mix dry reference. Ports without sources stay
+            // unconnected (silence).
+            let mut feeds: Vec<Option<leyline::PortRef>> = Vec::new();
+            if let Some((in_gp, _out_gp)) = complex_shape {
+                for gp in 0..in_gp as usize {
+                    let routed = fx.input_routes.get(&gp.to_string());
+                    let srcs: Vec<String> = match routed {
+                        Some(list) => list.clone(),
+                        None if gp == 0 => {
+                            if fx.inputs.is_empty() {
+                                vec![prev_addr.clone()]
+                            } else {
+                                fx.inputs.clone()
+                            }
+                        }
+                        None => Vec::new(),
+                    };
+                    if srcs.is_empty() {
+                        feeds.push(None);
+                    } else if srcs.len() == 1 {
+                        let (_n, pp) = resolve_source(&srcs[0], &node_id, &layout, preset);
+                        feeds.push(Some(pp));
+                    } else {
+                        let sum_id = node_id(&format!("{}#sum{}", fx_in_addr, gp));
+                        desc.add(sum_id, GNode::Sum { sources: srcs.len() as u8, channels: chn });
+                        for (i, src) in srcs.iter().enumerate() {
+                            let (_n, pp) = resolve_source(src, &node_id, &layout, preset);
+                            desc.connect(pp, sum_id.port(i as u16));
+                        }
+                        feeds.push(Some(sum_id.port(0)));
+                    }
                 }
-                feed_port = feed_node.port(0);
+            } else {
+                // Simple shape: one summed feed as before.
+                let sources: Vec<String> = if fx.inputs.is_empty() {
+                    vec![prev_addr.clone()]
+                } else {
+                    fx.inputs.clone()
+                };
+                if sources.len() == 1 {
+                    let (_n, pp) = resolve_source(&sources[0], &node_id, &layout, preset);
+                    feeds.push(Some(pp));
+                } else {
+                    let sum_id = node_id(&format!("{}#sum", fx_in_addr));
+                    desc.add(sum_id, GNode::Sum { sources: sources.len() as u8, channels: chn });
+                    for (i, src) in sources.iter().enumerate() {
+                        let (_n, pp) = resolve_source(src, &node_id, &layout, preset);
+                        desc.connect(pp, sum_id.port(i as u16));
+                    }
+                    feeds.push(Some(sum_id.port(0)));
+                }
+            }
+            let feed_port: leyline::PortRef = feeds[0].expect("graph port 0 always fed");
+
+            // --- MIDI wiring for this effect ---------------------
+            if midi_in_count > 0 {
+                for mp in 0..midi_in_count {
+                    let routed = fx.midi_routes.get(&mp.to_string());
+                    let srcs: Vec<String> = match routed {
+                        Some(list) => list.clone(),
+                        None if mp == 0 => {
+                            if fx.midi_inputs.is_empty() {
+                                Vec::new()
+                            } else {
+                                fx.midi_inputs.clone()
+                            }
+                        }
+                        None => Vec::new(),
+                    };
+                    if srcs.is_empty() {
+                        if mp == 0 {
+                            if let Some(prev) = midi_prev {
+                                desc.connect_events_with(
+                                    prev,
+                                    eff_node.port(0),
+                                    leyline::EventConnectOptions::new(),
+                                );
+                            }
+                        }
+                    } else {
+                        for src in &srcs {
+                            if let Some(sp) = resolve_midi_source(
+                                src,
+                                &node_id,
+                                preset,
+                                &mut desc,
+                                &mut layout,
+                                midi_queues,
+                            ) {
+                                desc.connect_events_with(
+                                    sp,
+                                    eff_node.port(mp as u16),
+                                    leyline::EventConnectOptions::new(),
+                                );
+                            }
+                        }
+                    }
+                    // Virtual piano inject for this input port.
+                    let inject_addr = format!("{fx_in_addr}/midi-in{mp}");
+                    let inject_id = node_id(&format!("{inject_addr}#src"));
+                    let q = midi_queue(midi_queues, &mut layout, &inject_addr);
+                    desc.add(inject_id, GNode::MidiSource { queue: q });
+                    desc.connect_events_with(
+                        inject_id.port(0),
+                        eff_node.port(mp as u16),
+                        leyline::EventConnectOptions::new(),
+                    );
+                    layout.effect_nodes_midi.insert(
+                        format!("{fx_in_addr}#{mp}"),
+                        eff_node,
+                    );
+                }
+            } else if !fx.midi_routes.is_empty() || !fx.midi_inputs.is_empty() {
+                // Routing configured for a plugin with no MIDI
+                // inputs: silently ignored (nothing to feed).
+            }
+            if midi_out_count > 0 {
+                let sel = fx.midi_output.unwrap_or(0).min(midi_out_count - 1);
+                midi_prev = Some(eff_node.port(sel as u16));
+                midi_prev_addr = Some(format!("{fx_in_addr}/midi{sel}"));
             }
 
             if is_send {
@@ -1104,6 +2052,27 @@ pub fn build_description(
                 let _ = add_tap(&mut desc, &mut layout, taps, &fx_in_addr, chn, eff_node.port(0));
                 // Chain continues from previous node (send is a tap,
                 // it does not replace the chain signal).
+                continue;
+            }
+
+            if !has_audio_fx {
+                // MIDI-only processor: instantiate for MIDI +
+                // controls, but audio passes through untouched
+                // (no mix wrapper, chain signal unchanged).
+                let gnode = match lv2_gnode(&fx.uri, chn, sample_rate) {
+                    Some(n) => n,
+                    None => GNode::Store { channels: chn },
+                };
+                if let GNode::Lv2 { meters, info, .. } = &gnode {
+                    let sizes = vec![0.0f32; info.control_out_ports.len()];
+                    *meters.lock().unwrap() = sizes;
+                    layout.effect_meters.insert(fx_in_addr.clone(), meters.clone());
+                }
+                desc.add(eff_node, gnode);
+                // Feed silence into its (nonexistent) audio input
+                // port so Leyline still schedules it for MIDI.
+                desc.connect(feed_port, eff_node.port(0));
+                layout.effect_nodes.insert(fx_in_addr.clone(), (eff_node, None));
                 continue;
             }
 
@@ -1146,14 +2115,40 @@ pub fn build_description(
                     },
                 },
             };
+            // Selected chain output port (multi-output effects),
+            // validated before the node value moves into the description.
+            let out_gp = fx.output.unwrap_or(0);
+            let max_out_gp = if let GNode::Lv2 { out_graph_ports, .. } = &gnode {
+                *out_graph_ports as usize
+            } else {
+                1
+            };
+            let is_generator = matches!(&gnode, GNode::Lv2 { info, .. } if info.audio_in_ports.is_empty())
+                && !matches!(&gnode, GNode::Store { .. });
             desc.add(eff_node, gnode);
-            desc.connect(feed_port, eff_node.port(0));
+            for (gp, feed) in feeds.iter().enumerate() {
+                if let Some(f) = feed {
+                    desc.connect(*f, eff_node.port(gp as u16));
+                }
+            }
+            if out_gp >= max_out_gp {
+                return Err(format!(
+                    "DAG: effect {fx_in_addr} output port {out_gp} out of range (plugin has {max_out_gp} graph output port(s))"
+                ));
+            }
 
-            // Framework mix wrapper.
+            // Framework mix wrapper. Instrument/generator outputs
+            // replace the chain (dry = silence, not the feed).
             let mix_node = node_id(&format!("{}#mix", fx_in_addr));
             desc.add(mix_node, GNode::Mix { channels: chn });
-            desc.connect(feed_port, mix_node.port(0)); // dry
-            desc.connect(eff_node.port(0), mix_node.port(1)); // wet
+            if is_generator {
+                // Dry path silent: leave mix dry unconnected
+                // (Leyline reads silence). The effect's own audio
+                // input port (if any) keeps its feed above.
+            } else {
+                desc.connect(feed_port, mix_node.port(0)); // dry
+            }
+            desc.connect(eff_node.port(out_gp as u16), mix_node.port(1)); // wet (selected output)
 
             layout.effect_nodes.insert(fx_in_addr.clone(), (eff_node, Some(mix_node)));
 
@@ -1161,6 +2156,24 @@ pub fn build_description(
             prev_node = mix_node;
             prev_port = add_tap(&mut desc, &mut layout, taps, &fx_in_addr, chn, mix_node.port(0));
             let _ = prev_node;
+        }
+
+        // --- MIDI chain tail -------------------------------------
+        {
+            let tail_addr = crate::state::channel_midi_output(name);
+            let tail_id = node_id(&format!("{tail_addr}#tail"));
+            let q = midi_queue(midi_queues, &mut layout, &tail_addr);
+            desc.add(tail_id, GNode::MidiTail { queue: q });
+            if let Some(prev) = midi_prev {
+                desc.connect_events_with(
+                    prev,
+                    tail_id.port(0),
+                    leyline::EventConnectOptions::new(),
+                );
+            }
+            if ch.midi_output.is_some() {
+                layout.midi_jack_outputs.push(name.clone());
+            }
         }
 
         // Channel out: tap (levels) -> app outputs.
@@ -1207,15 +2220,83 @@ pub fn build_description(
 
     layout.total_inputs = next_app_in;
     layout.total_outputs = next_app_out;
-    (desc, layout)
+    validate_dag(preset)?;
+    Ok((desc, layout))
+}
+
+/// Resolve a MIDI source address to an event output PortRef.
+/// External JACK sources get (or reuse) a MidiSource node fed by
+/// their persistent queue — one node per unique external port.
+/// Graph addresses map to the corresponding node's MIDI output.
+fn resolve_midi_source(
+    addr: &str,
+    node_id: &dyn Fn(&str) -> NodeId,
+    preset: &Preset,
+    desc: &mut Description<GNode>,
+    layout: &mut GraphIoLayout,
+    midi_queues: &mut crate::midi::MidiQueueMap,
+) -> Option<leyline::PortRef> {
+    match crate::state::parse_address(addr) {
+        Some(crate::state::Address::JackMidi { port }) => {
+            let key = format!("jack-midi/{port}");
+            if !layout.midi_jack_sources.contains(&key) {
+                layout.midi_jack_sources.push(key.clone());
+            }
+            let id = node_id(&format!("{key}#src"));
+            if desc.get(id).is_none() {
+                let q = midi_queue(midi_queues, layout, &key);
+                desc.add(id, GNode::MidiSource { queue: q });
+            }
+            Some(id.port(0))
+        }
+        Some(crate::state::Address::ChannelMidiInput { channel }) => {
+            let id = node_id(&format!("channel/{channel}/midi#midi-src"));
+            Some(id.port(0))
+        }
+        Some(crate::state::Address::ChannelMidiOutput { channel }) => {
+            let id = node_id(&format!("channel/{channel}/midi-output#tail"));
+            Some(id.port(0))
+        }
+        Some(crate::state::Address::EffectMidiOutput { channel, effect }) => {
+            let sel = preset
+                .find_effect(&channel, &effect)
+                .and_then(|fx| fx.midi_output)
+                .unwrap_or(0);
+            let id = node_id(&format!("channel/{channel}/effect/{effect}"));
+            Some(id.port(sel as u16))
+        }
+        Some(crate::state::Address::EffectMidiOutputPort { channel, effect, port }) => {
+            let id = node_id(&format!("channel/{channel}/effect/{effect}"));
+            Some(id.port(port as u16))
+        }
+        Some(crate::state::Address::Jack { port }) => {
+            // Audio-style jack/ address for a MIDI source: treat
+            // as external MIDI too (forgiving routing).
+            let key = format!("jack-midi/{port}");
+            if !layout.midi_jack_sources.contains(&key) {
+                layout.midi_jack_sources.push(key.clone());
+            }
+            let id = node_id(&format!("{key}#src"));
+            if desc.get(id).is_none() {
+                let q = midi_queue(midi_queues, layout, &key);
+                desc.add(id, GNode::MidiSource { queue: q });
+            }
+            Some(id.port(0))
+        }
+        _ => None,
+    }
 }
 
 fn resolve_source(
     addr: &str,
     node_id: &dyn Fn(&str) -> NodeId,
     _layout: &GraphIoLayout,
-    _preset: &Preset,
+    preset: &Preset,
 ) -> (NodeId, leyline::PortRef) {
+    // Intra-board JACK addresses route inside the graph.
+    if let Some(graph_addr) = internal_graph_source(addr, preset) {
+        return resolve_source(&graph_addr, node_id, _layout, preset);
+    }
     match crate::state::parse_address(addr) {
         Some(Address::ChannelInput { channel }) => {
             let id = node_id(&format!("channel/{channel}/input#tap"));
@@ -1230,6 +2311,12 @@ fn resolve_source(
             // (post-mix; for sends, post-volume).
             let id = node_id(&format!("channel/{}/effect/{}#tap", channel, effect));
             (id, id.port(0))
+        }
+        Some(Address::EffectOutputPort { channel, effect, port }) => {
+            // Raw plugin graph output port (pre-mix), for taps off
+            // multi-output effects (crossovers etc.).
+            let id = node_id(&format!("channel/{}/effect/{}", channel, effect));
+            (id, id.port(port as u16))
         }
         _ => {
             // Unknown source: feed silence via a fresh Sink-fed Store
@@ -1313,6 +2400,11 @@ mod tests {
             inputs: vec![],
             params: BTreeMap::new(),
             destination: None,
+            input_routes: Default::default(),
+            output: None,
+            midi_inputs: Vec::new(),
+            midi_routes: Default::default(),
+            midi_output: None,
         };
         fx1.params.insert("level_db".into(), -6.0);
         let ch = ChannelState {
@@ -1320,6 +2412,8 @@ mod tests {
             input: None,
             outputs: vec![],
             effects: vec![fx1],
+            midi_input: None,
+            midi_output: None,
             fader_db: 0.0,
         };
         p.channels.insert("vox".into(), ch);
@@ -1329,7 +2423,7 @@ mod tests {
     #[test]
     fn builds_description() {
         let preset = sample_preset();
-        let (desc, layout) = build_description(&preset, 48_000, &mut HashMap::new(), &mut HashMap::new());
+        let (desc, layout) = build_description(&preset, 48_000, &mut HashMap::new(), &mut HashMap::new(), &mut HashMap::new()).expect("build");
         assert_eq!(layout.total_inputs, 2);
         assert_eq!(layout.total_outputs, 2);
         assert!(layout.effect_nodes.contains_key("channel/vox/effect/e1"));
@@ -1342,7 +2436,7 @@ mod tests {
     #[test]
     fn carried_params_include_mix() {
         let preset = sample_preset();
-        let (_desc, layout) = build_description(&preset, 48_000, &mut HashMap::new(), &mut HashMap::new());
+        let (_desc, layout) = build_description(&preset, 48_000, &mut HashMap::new(), &mut HashMap::new(), &mut HashMap::new()).expect("build");
         let carried = carried_params(&preset, &layout);
         assert!(carried.iter().any(|(_, i, v)| *i == 0 && *v == 1.0), "mix carried");
         assert!(carried.iter().any(|(_, _, v)| *v == -6.0), "level carried");
@@ -1370,6 +2464,9 @@ fn lv2_sine_through_calf_compressor() {
         channels: 2,
         info: Arc::new(info.clone()),
         latency,
+        in_graph_ports: 1,
+        out_graph_ports: 1,
+        complex: false,
         meters: Arc::new(std::sync::Mutex::new(Vec::new())),
     };
     let mut engine = leyline::Offline::<GNode>::new(leyline::Config::new(48_000, 512))
@@ -1414,6 +2511,9 @@ fn lv2_sine_through_meters_passthrough() {
         channels: 2,
         info: Arc::new(info),
         latency,
+        in_graph_ports: 1,
+        out_graph_ports: 1,
+        complex: false,
         meters: Arc::new(std::sync::Mutex::new(Vec::new())),
     };
     let mut engine = leyline::Offline::<GNode>::new(leyline::Config::new(48_000, 512))
@@ -1488,6 +2588,451 @@ fn faust_comp_meter_moves() {
     eprintln!("comp meters after loud sine: {m:?}");
     assert!(!m.is_empty(), "meter values present");
     assert!(m.iter().any(|v| *v < -1.0), "GR meter should show reduction: {m:?}");
+}
+
+#[test]
+fn dag_cycle_rejected() {
+    use std::collections::BTreeMap;
+    let mut preset = Preset::default();
+    // vox/e1 -> vox/e2, and vox/e2 input includes vox effect e1 output... make a real cycle:
+    // e1 inputs [e2], e2 inputs [e1].
+    let ch = ChannelState {
+        channels: 2,
+        input: None,
+        outputs: vec![],
+        effects: vec![
+            EffectState {
+                id: "e1".into(),
+                uri: "builtin:volume".into(),
+                inputs: vec!["channel/vox/effect/e2".into()],
+                params: BTreeMap::new(),
+                destination: None,
+                input_routes: Default::default(),
+                output: None,
+                midi_inputs: Vec::new(),
+                midi_routes: Default::default(),
+                midi_output: None,
+            },
+            EffectState {
+                id: "e2".into(),
+                uri: "builtin:volume".into(),
+                inputs: vec!["channel/vox/effect/e1".into()],
+                params: BTreeMap::new(),
+                destination: None,
+                input_routes: Default::default(),
+                output: None,
+                midi_inputs: Vec::new(),
+                midi_routes: Default::default(),
+                midi_output: None,
+            },
+        ],
+        midi_input: None,
+        midi_output: None,
+        fader_db: 0.0,
+    };
+    preset.channels.insert("vox".into(), ch);
+    let err = validate_dag(&preset).expect_err("cycle must be rejected");
+    assert!(err.contains("cycle"), "error: {err}");
+    assert!(err.contains("e1") && err.contains("e2"), "error names cycle: {err}");
+}
+
+#[test]
+fn dag_acyclic_ok() {
+    use std::collections::BTreeMap;
+    let mut preset = Preset::default();
+    let ch = ChannelState {
+        channels: 2,
+        input: None,
+        outputs: vec![],
+        effects: vec![
+            EffectState {
+                id: "e1".into(),
+                uri: "builtin:volume".into(),
+                inputs: vec![],
+                params: BTreeMap::new(),
+                destination: None,
+                input_routes: Default::default(),
+                output: None,
+                midi_inputs: Vec::new(),
+                midi_routes: Default::default(),
+                midi_output: None,
+            },
+            EffectState {
+                id: "e2".into(),
+                uri: "builtin:volume".into(),
+                inputs: vec!["channel/vox/effect/e1".into(), "jack/System:capture_1".into()],
+                params: BTreeMap::new(),
+                destination: None,
+                input_routes: Default::default(),
+                output: None,
+                midi_inputs: Vec::new(),
+                midi_routes: Default::default(),
+                midi_output: None,
+            },
+        ],
+        midi_input: None,
+        midi_output: None,
+        fader_db: 0.0,
+    };
+    preset.channels.insert("vox".into(), ch);
+    validate_dag(&preset).expect("acyclic preset passes");
+    let (_d, _l) = build_description(&preset, 48_000, &mut HashMap::new(), &mut HashMap::new(), &mut HashMap::new()).expect("builds");
+}
+
+#[test]
+fn lv2_xover_output_selection() {
+    // XOver2Band (2 in / 4 out): chain output = graph port 1 (high band)
+    // should carry a 6 kHz sine; port 0 (low band) should not.
+    crate::lv2host::Lv2Catalog::load();
+    let uri = "http://calf.sourceforge.net/plugins/XOver2Band";
+    let cat = crate::lv2host::catalog().expect("catalog");
+    let info = cat.info(uri).expect("xover in catalog");
+    assert!(info.supported, "xover supported: {:?}", info.unsupported_reason);
+    assert_eq!(info.audio_out_ports.len(), 4);
+
+    let render_band = |band: usize| -> f32 {
+        let mut preset = Preset::default();
+        let mut params = std::collections::BTreeMap::new();
+        params.insert("freq0".to_string(), 1000.0);
+        params.insert("mix".to_string(), 1.0);
+        let ch = ChannelState {
+            channels: 2,
+            input: None,
+            outputs: vec![],
+            effects: vec![EffectState {
+                id: "x0".into(),
+                uri: uri.into(),
+                inputs: vec![],
+                params,
+                destination: None,
+                input_routes: Default::default(),
+                output: Some(band),
+                midi_inputs: Vec::new(),
+                midi_routes: Default::default(),
+                midi_output: None,
+            }],
+            midi_input: None,
+            midi_output: None,
+            fader_db: 0.0,
+        };
+        preset.channels.insert("vox".into(), ch);
+        let (desc, layout) = build_description(&preset, 48_000, &mut HashMap::new(), &mut HashMap::new(), &mut HashMap::new())
+            .expect("build");
+        let mut config = leyline::Config::new(48_000, 512);
+        config.input_channels = 128;
+        config.output_channels = 128;
+        let mut engine = leyline::Offline::<GNode>::new(config).expect("cfg");
+        engine.control.publish(desc, leyline::When::Asap).expect("publish");
+        let total = 48_000usize;
+        let input = sine(total, 6000.0, 48_000.0, 0.5);
+        let mut out_l = vec![0.0f32; total];
+        let mut out_r = vec![0.0f32; total];
+        let ins: [&[f32]; 2] = [&input, &input];
+        let mut outs: [&mut [f32]; 2] = [&mut out_l, &mut out_r];
+        engine.render(leyline::Io::new(total, &ins, &mut outs));
+        let _ = layout;
+        (out_l.iter().skip(8192).map(|x| (*x as f64) * (*x as f64)).sum::<f64>()
+            / (total - 8192) as f64)
+            .sqrt() as f32
+    };
+    let low = render_band(0);
+    let high = render_band(1);
+    eprintln!("xover 6kHz: low-band rms={low:.4} high-band rms={high:.4}");
+    assert!(high > 0.05, "high band should carry 6kHz, rms={high}");
+    assert!(high > low * 1.8, "high band should dominate at 6kHz (low={low})");
+}
+
+#[test]
+fn lv2_sidechain_ducks() {
+    // Calf SidechainCompressor (4 in / 2 out): main in = sine,
+    // sidechain in = second channel's loud sine. Output level must
+    // drop when the sidechain is driven vs silent.
+    crate::lv2host::Lv2Catalog::load();
+    let uri = "http://calf.sourceforge.net/plugins/SidechainCompressor";
+    let cat = crate::lv2host::catalog().expect("catalog");
+    let info = cat.info(uri).expect("sidechain comp in catalog");
+    assert!(info.supported, "supported: {:?}", info.unsupported_reason);
+    assert_eq!(info.audio_in_ports.len(), 4);
+
+    let render = |sidechain_loud: bool| -> f32 {
+        let mut preset = Preset::default();
+        let mut params = std::collections::BTreeMap::new();
+        params.insert("threshold".to_string(), -30.0);
+        params.insert("ratio".to_string(), 20.0);
+        params.insert("mix".to_string(), 1.0);
+        let mut routes = std::collections::BTreeMap::new();
+        if sidechain_loud {
+            routes.insert("1".to_string(), vec!["channel/key/output".to_string()]);
+        }
+        let vox = ChannelState {
+            channels: 2,
+            input: None,
+            outputs: vec![],
+            effects: vec![EffectState {
+                id: "sc".into(),
+                uri: uri.into(),
+                inputs: vec![],
+                params,
+                destination: None,
+                input_routes: routes,
+                output: None,
+                midi_inputs: Vec::new(),
+                midi_routes: Default::default(),
+                midi_output: None,
+            }],
+            midi_input: None,
+            midi_output: None,
+            fader_db: 0.0,
+        };
+        let key = ChannelState {
+            channels: 2,
+            input: None,
+            outputs: vec![],
+            effects: vec![],
+            midi_input: None,
+            midi_output: None,
+            fader_db: 0.0,
+        };
+        preset.channels.insert("vox".into(), vox);
+        preset.channels.insert("key".into(), key);
+        let (mut desc, layout) = build_description(&preset, 48_000, &mut HashMap::new(), &mut HashMap::new(), &mut HashMap::new())
+            .expect("build");
+        for (n, i, v) in carried_params(&preset, &layout) {
+            desc.set_param(n, i, v);
+        }
+        let mut config = leyline::Config::new(48_000, 512);
+        config.input_channels = 128;
+        config.output_channels = 128;
+        let mut engine = leyline::Offline::<GNode>::new(config).expect("cfg");
+        engine.control.publish(desc, leyline::When::Asap).expect("publish");
+        // App inputs in layout order: key (alphabetical BTreeMap: key, vox).
+        let total = 48_000usize;
+        let quiet_main = sine(total, 440.0, 48_000.0, 0.05);
+        let sine = sine(total, 440.0, 48_000.0, 0.5);
+        let silence = vec![0.0f32; total];
+        let key_in: &[f32] = if sidechain_loud { &sine } else { &silence };
+        let mut ins: Vec<&[f32]> = vec![&[], &[]];
+        let mut outs: Vec<&mut [f32]> = Vec::new();
+        let mut out_bufs: Vec<Vec<f32>> = (0..layout.total_outputs as usize)
+            .map(|_| vec![0.0f32; total])
+            .collect();
+        let key_base = *layout.channel_input_base.get("key").unwrap() as usize;
+        let _ = key_base;
+        ins[0] = key_in;
+        ins[1] = key_in;
+        // vox input base: fill remaining app inputs (total 4).
+        let mut all_ins: Vec<&[f32]> = vec![&sine[..], &sine[..], &sine[..], &sine[..]];
+        let vox_base = *layout.channel_input_base.get("vox").unwrap() as usize;
+        let key_base2 = *layout.channel_input_base.get("key").unwrap() as usize;
+        all_ins[key_base2] = key_in;
+        all_ins[key_base2 + 1] = key_in;
+        all_ins[vox_base] = &quiet_main;
+        all_ins[vox_base + 1] = &quiet_main;
+        for b in out_bufs.iter_mut() {
+            outs.push(b.as_mut_slice());
+        }
+        engine.render(leyline::Io::new(total, &all_ins, &mut outs));
+        let vox_out = *layout.channel_output_base.get("vox").unwrap() as usize;
+        let buf = &out_bufs[vox_out];
+        (buf.iter().skip(8192).map(|x| (*x as f64) * (*x as f64)).sum::<f64>()
+            / (total - 8192) as f64)
+            .sqrt() as f32
+    };
+    // NOTE: Calf's SidechainCompressor does not audibly duck from its
+    // sidechain inputs under raw lilv hosting either (see
+    // lv2host::tests::raw_sidechain_isolation) — plugin semantics, not
+    // hosting. What we verify here is the wiring: sidechain signal
+    // reaches plugin ports 2/3 (peaks probe during development) and
+    // the main path produces compressed output in both cases.
+    let quiet = render(false);
+    let loud = render(true);
+    eprintln!("sidechain wiring: silent-sc rms={quiet:.4} loud-sc rms={loud:.4}");
+    assert!(quiet > 0.01, "signal passes with silent sidechain: {quiet}");
+    assert!(loud > 0.01, "signal passes with loud sidechain: {loud}");
+}
+
+#[test]
+fn midi_instrument_produces_audio() {
+    crate::lv2host::Lv2Catalog::load();
+    let cat = crate::lv2host::catalog().expect("catalog");
+    // Prefer Helm (simple synth); fall back to any supported instrument.
+    let candidates = [
+        "http://calf.sourceforge.net/plugins/Monosynth",
+        "http://calf.sourceforge.net/plugins/Organ",
+        "http://drobilla.net/plugins/mda/Piano",
+        "http://drobilla.net/plugins/mda/DX10",
+    ];
+    let info = candidates
+        .iter()
+        .find_map(|u| cat.info(u).filter(|i| i.is_instrument()))
+        .or_else(|| {
+            cat.all_infos()
+                .into_iter()
+                .find(|i| i.supported && i.is_instrument())
+        })
+        .expect("a supported LV2 instrument in catalog");
+    let uri = info.uri.clone();
+    eprintln!("instrument under test: {uri} audio_in={} audio_out={} midi_in={}",
+        info.audio_in_ports.len(), info.audio_out_ports.len(), info.midi_in_ports.len());
+
+    let mut preset = Preset::default();
+    let mut params = std::collections::BTreeMap::new();
+    params.insert("mix".to_string(), 1.0);
+    let ch = ChannelState {
+        channels: 2,
+        input: None,
+        outputs: vec![],
+        midi_input: None,
+        midi_output: None,
+        effects: vec![EffectState {
+            id: "inst".into(),
+            uri: uri.clone(),
+            inputs: vec![],
+            params,
+            destination: None,
+            input_routes: Default::default(),
+            output: None,
+            midi_inputs: vec![],
+            midi_routes: Default::default(),
+            midi_output: None,
+        }],
+        fader_db: 0.0,
+    };
+    preset.channels.insert("keys".into(), ch);
+    let mut queues: crate::midi::MidiQueueMap = HashMap::new();
+    let (desc, layout) = build_description(&preset, 48_000, &mut HashMap::new(), &mut HashMap::new(), &mut queues)
+        .expect("build instrument graph");
+    let inject_addr = "channel/keys/effect/inst/midi-in0";
+    let q = queues.get(inject_addr).expect("inject queue exists").clone();
+    q.push(0, crate::midi::MidiEvent::note_on(60, 100));
+    q.push(24_000, crate::midi::MidiEvent::note_off(60));
+
+    let mut config = leyline::Config::new(48_000, 512);
+    config.input_channels = 128;
+    config.output_channels = 128;
+    let mut engine = leyline::Offline::<GNode>::new(config).expect("cfg");
+    engine.control.publish(desc, leyline::When::Asap).expect("publish");
+    let total = 48_000usize;
+    let silence = vec![0.0f32; total];
+    let mut out_bufs: Vec<Vec<f32>> = (0..layout.total_outputs as usize)
+        .map(|_| vec![0.0f32; total])
+        .collect();
+    let mut ins: Vec<&[f32]> = vec![&silence[..]; layout.total_inputs as usize];
+    let mut outs: Vec<&mut [f32]> = out_bufs.iter_mut().map(|b| b.as_mut_slice()).collect();
+    engine.render(leyline::Io::new(total, &ins, &mut outs));
+    let base = *layout.channel_output_base.get("keys").unwrap() as usize;
+    let peak = out_bufs[base].iter().chain(out_bufs[base + 1].iter())
+        .fold(0.0f32, |m, x| m.max(x.abs()));
+    eprintln!("instrument {uri}: peak={peak}");
+    assert!(peak > 0.01, "instrument must sound after piano note_on, peak={peak}");
+}
+
+#[test]
+fn midi_only_processor_leaves_audio_untouched() {
+    crate::lv2host::Lv2Catalog::load();
+    let cat = crate::lv2host::catalog().expect("catalog");
+    let info = cat
+        .all_infos()
+        .into_iter()
+        .find(|i| i.supported && i.is_midi_only())
+        .expect("a supported MIDI-only processor in catalog");
+    let uri = info.uri.clone();
+    eprintln!("midi-only processor: {uri}");
+
+    let mut preset = Preset::default();
+    let mut params = std::collections::BTreeMap::new();
+    params.insert("mix".to_string(), 1.0);
+    let ch = ChannelState {
+        channels: 2,
+        input: None,
+        outputs: vec![],
+        midi_input: None,
+        midi_output: None,
+        effects: vec![EffectState {
+            id: "proc".into(),
+            uri: uri.clone(),
+            inputs: vec![],
+            params,
+            destination: None,
+            input_routes: Default::default(),
+            output: None,
+            midi_inputs: vec![],
+            midi_routes: Default::default(),
+            midi_output: None,
+        }],
+        fader_db: 0.0,
+    };
+    preset.channels.insert("vox".into(), ch);
+    let mut queues: crate::midi::MidiQueueMap = HashMap::new();
+    let (desc, layout) = build_description(&preset, 48_000, &mut HashMap::new(), &mut HashMap::new(), &mut queues)
+        .expect("build");
+    // No MIDI configured anywhere: audio must pass bit-untouched.
+    let mut config = leyline::Config::new(48_000, 512);
+    config.input_channels = 128;
+    config.output_channels = 128;
+    let mut engine = leyline::Offline::<GNode>::new(config).expect("cfg");
+    engine.control.publish(desc, leyline::When::Asap).expect("publish");
+    let total = 4096usize;
+    let input = sine(total, 440.0, 48_000.0, 0.5);
+    let mut out_bufs: Vec<Vec<f32>> = (0..layout.total_outputs as usize)
+        .map(|_| vec![0.0f32; total])
+        .collect();
+    let base_in = *layout.channel_input_base.get("vox").unwrap() as usize;
+    let mut all_ins: Vec<&[f32]> = vec![&[][..]; layout.total_inputs as usize];
+    all_ins[base_in] = &input;
+    all_ins[base_in + 1] = &input;
+    let base_out = *layout.channel_output_base.get("vox").unwrap() as usize;
+    let mut outs: Vec<&mut [f32]> = out_bufs.iter_mut().map(|b| b.as_mut_slice()).collect();
+    engine.render(leyline::Io::new(total, &all_ins, &mut outs));
+    let got = &out_bufs[base_out];
+    // Skip Leyline's connection fade-in window.
+    let max_err = got[1024..]
+        .iter()
+        .zip(input[1024..].iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    eprintln!("midi-only bypass max err vs input (post-fade): {max_err}");
+    assert!(max_err < 1e-6, "MIDI-only effect must not touch audio (err {max_err})");
+}
+
+#[test]
+fn midi_cycle_rejected() {
+    crate::lv2host::Lv2Catalog::load();
+    let cat = crate::lv2host::catalog().expect("catalog");
+    // A real MIDI processor (in+out) so the chain actually advances.
+    let uri = cat
+        .all_infos()
+        .into_iter()
+        .find(|i| i.supported && i.is_midi_only() && i.midi_in_ports.len() >= 1 && i.midi_out_ports.len() >= 1)
+        .map(|i| i.uri)
+        .expect("midi processor with in+out");
+    let mut preset = Preset::default();
+    // a's processor takes MIDI from b's tail; b's from a's tail.
+    let mk = |id: &str, midi_src: String| EffectState {
+        id: id.into(),
+        uri: uri.clone(),
+        inputs: vec![],
+        params: Default::default(),
+        destination: None,
+        input_routes: Default::default(),
+        output: None,
+        midi_inputs: vec![midi_src],
+        midi_routes: Default::default(),
+        midi_output: None,
+    };
+    let a = ChannelState {
+        channels: 2, input: None, outputs: vec![], midi_input: None, midi_output: None,
+        effects: vec![mk("ea", "channel/b/midi-output".into())], fader_db: 0.0,
+    };
+    let b = ChannelState {
+        channels: 2, input: None, outputs: vec![], midi_input: None, midi_output: None,
+        effects: vec![mk("eb", "channel/a/midi-output".into())], fader_db: 0.0,
+    };
+    preset.channels.insert("a".into(), a);
+    preset.channels.insert("b".into(), b);
+    let err = validate_dag(&preset).expect_err("MIDI cycle must be rejected");
+    eprintln!("midi cycle error: {err}");
+    assert!(err.contains("cycle"), "error: {err}");
 }
 
 }

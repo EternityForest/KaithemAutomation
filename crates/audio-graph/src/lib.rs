@@ -18,6 +18,7 @@ pub mod graph;
 pub mod jack_io;
 pub mod lv2host;
 pub mod manifest;
+pub mod midi;
 pub mod monitor;
 pub mod recorder;
 pub mod rest;
@@ -67,9 +68,11 @@ pub fn serve(
     if Path::new(rest_uds_path).exists() {
         let _ = std::fs::remove_file(rest_uds_path);
     }
-    // Preload the LV2 catalog (~seconds for system bundles) so the
-    // first preset load does not stall.
-    let _ = lv2host::Lv2Catalog::load();
+    // Kick off the LV2 scan in the background: engine startup and
+    // /health must not wait ~10 s for system bundles. The scan
+    // watcher in rest.rs announces completion over telemetry and
+    // rebuilds the graph if a preset was already applied.
+    let _ = lv2host::start_scan_async();
     let state = rest::EngineState::new(board_name.to_string(), telemetry_uds_path.to_string());
     rest::serve_uds(rest_uds_path, state)
 }
