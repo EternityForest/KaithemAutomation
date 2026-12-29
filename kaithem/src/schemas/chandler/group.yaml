@@ -41,6 +41,14 @@ properties:
   default_next:
     type: string
 
+  default_screen:
+    type: string
+    default: ""
+    description: |
+      Global screen_id of the presentation screen that "screen:"
+      outputs (with no screen named) and this group's virtual screen
+      resolve to.  Empty means this group's own virtual screen.
+
   midi_source:
     type: string
     description: |

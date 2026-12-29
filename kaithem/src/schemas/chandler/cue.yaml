@@ -235,6 +235,71 @@ properties:
     type: integer
     default: 0
 
+  media_commands:
+    type: array
+    default: []
+    description: |
+      Timed media commands for this cue (play/stop/volume), executed
+      relative to when the cue is entered.  All fields except op are
+      optional; empty string means unset.  Replaces the legacy
+      sound/slide fields above, which are auto-migrated on load.
+
+    items:
+      type: object
+      additionalProperties: true
+      properties:
+        op:
+          type: string
+          description: play, stop, or volume
+        offset:
+          type: number
+          description: Seconds after cue entry this command fires
+        channel:
+          type: string
+          description: Media channel name; empty is the group default channel
+        file:
+          type: string
+          description: Media file or URL to play
+        output:
+          type: string
+          description: |
+            jack:<device>, screen:<screen_id or empty for the group
+            default screen>, or web: for the group web player.  Empty
+            means the group default output.
+        crossfade:
+          type: number
+          description: |
+            Fade in seconds.  Empty on play means cue fade_in, then
+            group crossfade.
+        volume:
+          type: number
+          description: |
+            Raw volume (before group alpha).  On play this is the
+            starting volume; on volume it is the destination volume;
+            on stop it is the volume at the end of the fade.
+        fade:
+          type: number
+          description: Fade seconds for stop/volume commands
+        wind_up:
+          type: number
+          description: Seconds of speed ramp-up at play start
+        wind_down:
+          type: number
+          description: Seconds of speed ramp-down at the end
+        loops:
+          type: number
+          description: Times to repeat the file; omit for once
+        loop_forever:
+          type: boolean
+          default: false
+          description: Loop forever; overrides loops when true
+        start:
+          type: number
+          description: Start position in seconds into the file
+        speed:
+          type: number
+          description: Playback speed multiplier
+
   trigger_shortcut:
     type: string
     default: ''

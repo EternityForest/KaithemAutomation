@@ -338,6 +338,7 @@ class Cue:
         self.media_wind_up: str
         self.media_wind_down: str
         self.probability: float | str
+        self.media_commands: list[dict[str, Any]] = []
 
         self.lighting_effects: list[EffectData]
         """
@@ -451,6 +452,7 @@ class Cue:
                 )
 
         self._rules = self.validate_rules(self._rules)
+        self._migrate_legacy_media()
 
         # Now unused
         # self.script = script
@@ -512,6 +514,145 @@ class Cue:
     @provider.setter
     def provider(self, value: str):
         raise RuntimeError("Provider is read only")
+
+    def _migrate_legacy_media(self):
+        """Turn legacy sound/slide fields into media_commands, once.
+
+        Runs at load: a cue that already has media_commands keeps them
+        as-is.  Otherwise a legacy sound becomes a play command on the
+        default channel and a legacy slide becomes a play command on
+        the "slide" channel, both routed to screen: outputs (the
+        group's default screen, typically its virtual screen) unless
+        the legacy sound_output named a JACK device.  The legacy
+        fields are then cleared so the next save drops them; cue-exit
+        fades (sound_fade_out/media_wind_down) have no equivalent and
+        are dropped, replaced by explicit stop commands.
+        """
+        if self.media_commands:
+            return
+        if not (self._sound or self._slide):
+            return
+
+        commands: list[dict[str, Any]] = []
+
+        if self._sound and self._sound != "__keep__":
+            cmd: dict[str, Any] = {"op": "play", "file": self._sound}
+            out = str(getattr(self, "sound_output", "") or "")
+            if out == "groupwebplayer":
+                cmd["output"] = "screen:"
+            elif out:
+                cmd["output"] = "jack:" + out
+            if getattr(self, "sound_volume", 1) not in (1, "1", ""):
+                cmd["volume"] = self.sound_volume
+            loops = getattr(self, "_sound_loops", 0)
+            if loops and (loops < 0 or loops > 900_000_000):
+                # Legacy "-1" was stored as a huge sentinel by the
+                # sound_loops setter; both spell forever.
+                cmd["loop_forever"] = True
+            elif loops and loops > 1:
+                cmd["loops"] = loops
+            if getattr(self, "sound_start_position", 0) not in (0, "0", ""):
+                cmd["start"] = self.sound_start_position
+            if getattr(self, "media_speed", 1) not in (1, "1", ""):
+                cmd["speed"] = self.media_speed
+            if getattr(self, "media_wind_up", 0) not in (0, "0", ""):
+                cmd["wind_up"] = self.media_wind_up
+            fade_in = getattr(self, "sound_fade_in", 0)
+            if fade_in not in (0, "0", ""):
+                # -1 meant "no fade, ignore group crossfade"; in the
+                # new model that is an explicit crossfade of 0.
+                cmd["crossfade"] = (
+                    0 if float(fade_in or 0) < 0 else fade_in
+                )
+            commands.append(cmd)
+
+        if self._slide:
+            commands.append(
+                {"op": "play", "channel": "slide", "file": self._slide,
+                 "output": "screen:"}
+            )
+
+        self.media_commands = commands
+        self._sound = ""
+        self._slide = ""
+        logging.info(
+            "Migrated legacy media on cue %s to media_commands", self.name
+        )
+
+    def _sync_legacy_media_to_commands(self):
+        """Reflect post-construction legacy sound/slide writes as commands.
+
+        Load-time migration runs in __init__; scripts and tests that
+        assign cue.sound/cue.slide afterwards must still take effect.
+        The first play command on the default/slide channel is
+        created or updated from the legacy fields; clearing a legacy
+        field removes its command.
+        """
+        if not hasattr(self, "media_commands"):
+            return
+
+        def upsert(channel: str, build):
+            for cmd in self.media_commands:
+                if cmd.get("op") == "play" and cmd.get("channel", "") == channel:
+                    built = build()
+                    if built is None:
+                        self.media_commands.remove(cmd)
+                    else:
+                        cmd.update(built)
+                        cmd.pop("loop_forever", None) if not built.get("loop_forever") else None
+                    return
+            built = build()
+            if built is not None:
+                self.media_commands.append(built)
+
+        def sound_cmd():
+            if not self._sound or self._sound == "__keep__":
+                return None
+            cmd: dict[str, Any] = {"op": "play", "file": self._sound}
+            out = str(getattr(self, "sound_output", "") or "")
+            cmd["output"] = (
+                "screen:" if out == "groupwebplayer"
+                else ("jack:" + out if out else "screen:")
+                if not self.media_commands else out or "screen:"
+            )
+            # Preserve any output already chosen on the existing
+            # command; only the legacy spelling routes here.
+            for existing in self.media_commands:
+                if existing.get("op") == "play" and not existing.get("channel"):
+                    cmd["output"] = existing.get("output", cmd["output"])
+                    break
+            if getattr(self, "sound_volume", 1) not in (1, "1", ""):
+                cmd["volume"] = self.sound_volume
+            loops = getattr(self, "_sound_loops", 0)
+            if loops and (loops < 0 or loops > 900_000_000):
+                cmd["loop_forever"] = True
+            elif loops and loops > 1:
+                cmd["loops"] = loops
+            if getattr(self, "sound_start_position", 0) not in (0, "0", ""):
+                cmd["start"] = self.sound_start_position
+            if getattr(self, "media_speed", 1) not in (1, "1", ""):
+                cmd["speed"] = self.media_speed
+            if getattr(self, "media_wind_up", 0) not in (0, "0", ""):
+                cmd["wind_up"] = self.media_wind_up
+            fade_in = getattr(self, "sound_fade_in", 0)
+            if fade_in not in (0, "0", ""):
+                cmd["crossfade"] = (
+                    0 if float(fade_in or 0) < 0 else fade_in
+                )
+            return cmd
+
+        def slide_cmd():
+            if not self._slide:
+                return None
+            return {
+                "op": "play",
+                "channel": "slide",
+                "file": self._slide,
+                "output": "screen:",
+            }
+
+        upsert("", sound_cmd)
+        upsert("slide", slide_cmd)
 
     def get_fixture_keypoint(
         self, effect: str, fixture: str
@@ -635,14 +776,6 @@ class Cue:
         if not s == self._markdown:
             self._markdown = s
             self.push(["markdown"])
-            group = self.group()
-            if group:
-                group.media_link_socket.send(
-                    [
-                        "text",
-                        self._markdown,
-                    ]
-                )
 
     @property
     def length(self):
@@ -857,7 +990,12 @@ class Cue:
 
     @property
     def slide(self):
-        return self._slide
+        if self._slide:
+            return self._slide
+        for cmd in getattr(self, "media_commands", []) or []:
+            if cmd.get("op") == "play" and cmd.get("channel") == "slide":
+                return str(cmd.get("file") or "")
+        return ""
 
     @slide.setter
     def slide(self, val: str):
@@ -877,11 +1015,18 @@ class Cue:
                 break
 
         self._slide = s
+        self._sync_legacy_media_to_commands()
         self.push(["slide"])
 
     @property
     def sound(self):
-        return self._sound
+        if self._sound:
+            return self._sound
+        # Fallback for legacy readers: the default channel's play file.
+        for cmd in getattr(self, "media_commands", []) or []:
+            if cmd.get("op") == "play" and not cmd.get("channel"):
+                return str(cmd.get("file") or "")
+        return ""
 
     @sound.setter
     def sound(self, val: str):
@@ -911,7 +1056,7 @@ class Cue:
             )
 
         self._sound = s
-
+        self._sync_legacy_media_to_commands()
         self.push(["sound"])
 
     def close(self):

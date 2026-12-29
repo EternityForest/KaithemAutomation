@@ -1,5 +1,3 @@
-<style scoped></style>
-
 <template>
   <div
     v-if="props.currentcue && props.editinggroup"
@@ -9,7 +7,7 @@
     ontoggle="globalThis.handleDialogState(event)">
     <header>
       <div class="tool-bar">
-        <h4>{{ props.currentcue.name }} Sound</h4>
+        <h4>{{ props.currentcue.name }} Media</h4>
         <button
           class="nogrow"
           type="button"
@@ -21,43 +19,33 @@
       </div>
     </header>
 
-    <p>
-      <a :href="'./webmediadisplay?group=' + props.editinggroup.id"
-        >Web Media Display</a
-      >
-    </p>
+    <div class="flex-row gaps padding">
+      <section class="card w-sm-full grow">
+        <media-commands
+          :no_edit="props.no_edit"
+          :currentcue="props.currentcue"
+          :soundcards="props.soundcards"
+          :testsoundcard="props.testsoundcard"
+          :setcueproperty="props.setcueproperty"></media-commands>
 
-    <div class="flex-row gaps">
-      <div class="card w-sm-full">
-        <header>
-          <h3>Cue Media</h3>
-        </header>
-        <div class="stacked-form">
-          <label
-            >Sound
-            <input
-              data-testid="cue-sound-control"
-              :disabled="no_edit"
-              placeholder="No sound file"
-              v-bind:value="props.currentcue.sound"
-              v-on:change="
-                setCueProperty(props.currentcue.id, 'sound', $event.target.value)
-              " />
+        <div class="stacked-form margin">
+          <label>
+            Cue length mode
+            <span class="flex-row gaps">
+              <label>
+                <input
+                  :disabled="props.no_edit"
+                  type="checkbox"
+                  v-on:change="
+                    setCueProperty(props.currentcue.id, 'relLength', $event.target.checked)
+                  "
+                  v-bind:checked="props.currentcue.relLength" />
+                Length after all media ends
+              </label>
+            </span>
           </label>
-          <label
-            >Web player slide
-            <input
-              data-testid="cue-slide-control"
-              :disabled="no_edit"
-              placeholder="No media file"
-              v-bind:value="props.currentcue.slide"
-              v-on:change="
-                setCueProperty(props.currentcue.id, 'slide', $event.target.value)
-              " />
-          </label>
-
-          <label
-            >Label Image
+          <label>
+            Label Image
             <input
               :disabled="props.no_edit"
               placeholder="No picture file"
@@ -78,213 +66,48 @@
               Draw
             </button>
           </label>
-          <label v-if="props.currentcue.labelImage.length > 0"
-            >Label Image Preview
+          <label v-if="props.currentcue.labelImage.length > 0">
+            Label Image Preview
             <img
               :src="
                 '/chandler/WebMediaServer?labelImg=' +
                 encodeURIComponent(props.currentcue.id) +
-                '&timestamp=' +
+                '&amp;timestamp=' +
                 encodeURIComponent(props.currentcue.labelImageTimestamp)
               "
               class="h-center"
               style="max-height: 4em" />
           </label>
-
-          <p>
-            <label
-              >Sound start
-              <input
-                :disabled="props.no_edit"
-                v-bind:value="props.currentcue.soundStartPosition"
-                v-on:change="
-                  setCueProperty(
-                    props.currentcue.id,
-                    'soundStartPosition',
-                    $event.target.value
-                  )
-                " />s into file.
-            </label>
-
-            <label
-              >Media Speed
-              <input
-                :disabled="props.no_edit"
-                type="number"
-                v-bind:value="props.currentcue.mediaSpeed"
-                step="0.1"
-                v-on:change="
-                  setCueProperty(
-                    props.currentcue.id,
-                    'mediaSpeed',
-                    $event.target.value
-                  )
-                " />
-            </label>
-          </p>
-
-          <p>
-            <label
-              >Windup
-              <input
-                :disabled="props.no_edit"
-                type="number"
-                v-bind:value="props.currentcue.mediaWindUp"
-                step="0.1"
-                v-on:change="
-                  setCueProperty(
-                    props.currentcue.id,
-                    'mediaWindUp',
-                    $event.target.value
-                  )
-                " />
-            </label>
-
-            <label
-              >Winddown
-              <input
-                :disabled="props.no_edit"
-                type="number"
-                v-bind:value="props.currentcue.mediaWindDown"
-                step="0.1"
-                v-on:change="
-                  setCueProperty(
-                    props.currentcue.id,
-                    'mediaWindDown',
-                    $event.target.value
-                  )
-                " />
-            </label>
-          </p>
-
-          <label
-            >Device
-
-            <datalist id="props.soundcards">
-              <option value="groupwebplayer">
-                Play media file in web player
-              </option>
-              <option
-                v-for="i of props.soundcards"
-                v-bind:key="i"
-                v-bind:value="i"></option>
-              <option value="@auto"></option>
-              <option value="@pulse:hw:0,0"></option>
-              <option value="@alsa:hw:0,0"></option>
-            </datalist>
-
-            <input
-              title="Using mplayer -ao syntax, or one of kaithem's device aliases, set the output device"
-              v-on:change="
-                setCueProperty(
-                  props.currentcue.id,
-                  'soundOutput',
-                  $event.target.value
-                )
-              "
-              v-bind:value="props.currentcue.soundOutput"
-              placeholder="default"
-              list="props.soundcards" />
-          </label>
-
-          <p>
-            <label
-              >Relative length
-              <input
-                :disabled="props.no_edit"
-                type="checkbox"
-                v-on:change="
-                  setCueProperty(
-                    props.currentcue.id,
-                    'relLength',
-                    $event.target.checked
-                  )
-                "
-                v-bind:checked="props.currentcue.relLength"
-                title="If checked, the length parameter is interpreted as a delay after the sound cue ends." />
-            </label>
-
-            <label
-              >Fade sound after end
-              <input
-                :disabled="props.no_edit"
-                type="number"
-                step="0.1"
-                v-on:change="
-                  setCueProperty(
-                    props.currentcue.id,
-                    'soundFadeOut',
-                    $event.target.value
-                  )
-                "
-                min="0"
-                v-bind:value="props.currentcue.soundFadeOut"
-                title="Sound should fade out starting when the cue ends, taking this long." />
-            </label>
-          </p>
-
-          <p>
-            <label
-              >Sound fadein:
-              <input
-                :disabled="props.no_edit"
-                type="number"
-                step="0.1"
-                v-on:change="
-                  setCueProperty(
-                    props.currentcue.id,
-                    'soundFadeIn',
-                    $event.target.value
-                  )
-                "
-                min="-1"
-                v-bind:value="props.currentcue.soundFadeIn"
-                title="Sound should fade in if starting from, taking this long. Use -1 to override and disable a global group crossfade." />
-            </label>
-
-            <label
-              >Cue Volume
-              <input
-                :disabled="props.no_edit"
-                v-on:change="
-                  setCueProperty(
-                    props.currentcue.id,
-                    'soundVolume',
-                    $event.target.value
-                  )
-                "
-                min="0"
-                v-bind:value="props.currentcue.soundVolume" />
-            </label>
-
-            <label
-              >Loops
-              <input
-                :disabled="props.no_edit"
-                title="-1 means forever"
-                v-on:change="
-                  setCueProperty(
-                    props.currentcue.id,
-                    'soundLoops',
-                    $event.target.value
-                  )
-                "
-                min="-1"
-                v-bind:value="props.currentcue.soundLoops" />
-            </label>
-          </p>
         </div>
-      </div>
-      <div
+
+        <p class="padding">
+          <a
+            class="button"
+            target="_blank"
+            :href="'/chandler/media-channels/' + props.editinggroup.id">
+            <i class="mdi mdi-monitor-eye"></i>Live media channels
+          </a>
+          <a
+            class="button"
+            target="_blank"
+            :href="'/virtual-screen/viewer/' + props.editinggroup.id">
+            <i class="mdi mdi-monitor"></i>Group screen viewer
+          </a>
+        </p>
+      </section>
+
+      <section
         class="w-sm-double flex-col gaps"
         data-testid="media-browser-container">
         <media-browser :no_edit="props.no_edit" :selectfolders="false">
           <template v-slot="slotProps">
             <button
-              v-on:click="
-                setCueProperty(props.currentcue.id, 'sound', slotProps.filename)
-              ">
-              Set(sound)
+              v-on:click="addPlayCommand(slotProps.filename, '')">
+              Add play
+            </button>
+            <button
+              v-on:click="addPlayCommand(slotProps.filename, 'screen:')">
+              Add play (screen)
             </button>
             <button v-on:click="newCueFromSound(props.groupname, slotProps.filename)">
               New(sound)
@@ -292,16 +115,9 @@
             <button v-on:click="previewSound(slotProps.filename)">
               Preview
             </button>
-            <button
-              v-on:click="
-                setCueProperty(props.currentcue.id, 'slide', slotProps.filename)
-              ">
-              Set(slide)
-            </button>
             <button v-on:click="newCueFromSlide(props.groupname, slotProps.filename)">
               New(slide)
             </button>
-
             <button
               v-on:click="
                 setCueProperty(
@@ -322,73 +138,7 @@
             </button>
           </template>
         </media-browser>
-        <div class="max-h-12rem flex-col border card">
-          <header>
-            <h4>Sound Outputs</h4>
-          </header>
-          <details class="help">
-            <summary><i class="mdi mdi-help-circle-outline"></i></summary>
-            To use play videos, you must use the web remote display feature. Cue
-            videos will play in the browser on connected remote displays.
-          </details>
-          <div class="scroll">
-            <dl>
-              <dt>Web Player</dt>
-              <dd>
-                <div class="tool-bar">
-                  <button
-                    v-on:click="
-                      setCueProperty(
-                        props.currentcue.id,
-                        'soundOutput',
-                        'groupwebplayer'
-                      )
-                    ">
-                    Set for Cue
-                  </button>
-                  <button
-                    v-on:click="
-                      props.setgroupproperty(
-                        props.groupname,
-                        'soundOutput',
-                        'groupwebplayer'
-                      )
-                    ">
-                    Set as Group Default
-                  </button>
-                </div>
-              </dd>
-
-              <template v-for="i of props.soundcards" v-bind:key="i">
-                <dt>{{ i || "UNSET" }}</dt>
-                <dd>
-                  <div class="tool-bar">
-                    <button
-                      type="button"
-                      v-on:click="
-                        setCueProperty(props.currentcue.id, 'soundOutput', i)
-                      ">
-                      Set for Cue
-                    </button>
-                    <button
-                      type="button"
-                      v-on:click="
-                        props.setgroupproperty(props.groupname, 'soundOutput', i)
-                      ">
-                      Set as Group Default
-                    </button>
-                    <button
-                      type="button"
-                      v-on:click="props.testsoundcard(i, 0, 48000)">
-                      Test
-                    </button>
-                  </div>
-                </dd>
-              </template>
-            </dl>
-          </div>
-        </div>
-      </div>
+      </section>
     </div>
   </div>
 </template>
@@ -402,6 +152,7 @@ import {
 } from "./boardapi.mjs";
 
 import MediaBrowser from "./media-browser.vue";
+import MediaCommands from "./media-commands.vue";
 
 const props = defineProps([
   "no_edit",
@@ -412,6 +163,14 @@ const props = defineProps([
   "setgroupproperty",
   "testsoundcard",
 ]);
+
+function addPlayCommand(filename, output) {
+  const commands = [...(props.currentcue.mediaCommands || [])];
+  const cmd = { op: "play", file: filename };
+  if (output) cmd.output = output;
+  commands.push(cmd);
+  setCueProperty(props.currentcue.id, "mediaCommands", commands);
+}
 
 function previewSound(s) {
   document.querySelector("#soundpreviewdialog").show();

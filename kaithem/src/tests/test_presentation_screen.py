@@ -219,8 +219,16 @@ def _squash_state_broadcasts(monkeypatch):
     from kaithem.src.plugins import CorePluginPresentationScreen as plugin
 
     sent: list[dict] = []
+
+    def fake_broadcast(self, payload):  # noqa: ANN001 - test double
+        sent.append(payload)
+        if not self.is_virtual:
+            plugin._current_states[(self.module, self.resource)] = dict(
+                payload.get("state") or {}
+            )
+
     monkeypatch.setattr(
-        plugin, "_broadcast", lambda _m, _r, payload: sent.append(payload)
+        plugin.ScreenRuntimeState, "_broadcast", fake_broadcast
     )
     return sent
 
@@ -301,6 +309,7 @@ async def test_default_state_is_stored_in_the_resource(monkeypatch, screen):
     assert stored["default_state"] == playing
 
     # Without a live state (e.g. after a restart) the default is used.
+    plugin.get_resource_runtime(module, "screen").clear_current()
     plugin._current_states.pop((module, "screen"), None)
     body = await (await client.get(_api(module, "/state"))).get_json()
     assert body["state"] == playing
@@ -367,7 +376,7 @@ async def test_websocket_broadcasts_state_to_all_viewers(screen):
     )
     assert response.status_code == 200
 
-    stopped = {"action": "state", "state": {"type": "none"}}
+    stopped = {"action": "state", "state": {"type": "none"}, "volume": 1.0}
     url = f"/presentation-screen/ws/{module}/screen"
     async with admin.websocket(url) as first:
         # A fresh viewer starts from the server's state.
@@ -410,6 +419,7 @@ async def test_websocket_viewing_respects_locked_setting(screen):
         assert json.loads(await connection.receive()) == {
             "action": "state",
             "state": {"type": "none"},
+            "volume": 1.0,
         }
         assert connection.accepted is True
 
@@ -708,3 +718,181 @@ def test_sanitize_bookmark_name():
     for bad in ("", "   ", "a/b", "a\\b", "x" * 65, "tab\there"):
         with pytest.raises(ValueError):
             sanitize_bookmark_name(bad)
+
+
+# ---------------------------------------------------------------------------
+# URL states, __default__, screen_id, virtual screens, playMedia
+# ---------------------------------------------------------------------------
+
+
+async def test_url_state_roundtrip_and_validation(monkeypatch, screen):
+    module, _ = screen
+    client = await make_client()
+    sent = _squash_state_broadcasts(monkeypatch)
+
+    url_state = {
+        "type": "url",
+        "url": "https://example.com/clip.mp4",
+        "crossfade": 2.5,
+        "volume": 0.7,
+    }
+    response = await client.post(_api(module, "/state"), json=url_state)
+    assert response.status_code == 200
+    assert sent == [{"action": "state", "state": url_state}]
+
+    body = await (await client.get(_api(module, "/state"))).get_json()
+    assert body["state"] == url_state
+
+    for bad in (
+        {"type": "url"},
+        {"type": "url", "url": ""},
+        {"type": "url", "url": "https://x", "crossfade": "soon"},
+        {"type": "url", "url": "https://x", "volume": True},
+    ):
+        response = await client.post(_api(module, "/state"), json=bad)
+        assert response.status_code == 400
+
+    # Nothing invalid was published.
+    assert len(sent) == 1
+
+
+async def test_default_file_sentinel_restores_default(monkeypatch, screen):
+    module, _ = screen
+    client = await make_client()
+    sent = _squash_state_broadcasts(monkeypatch)
+    await _save_deck(client, module)
+
+    # Default = a specific slide; live state starts there, then moves.
+    playing = {"type": "pptx", "file": "deck.pptx", "slide": 3}
+    await client.post(_api(module, "/state"), json=playing)
+    await client.post(_api(module, "/state-default"))
+    await client.post(
+        _api(module, "/state"),
+        json={"type": "url", "url": "https://example.com/other"},
+    )
+    sent.clear()
+
+    response = await client.post(
+        _api(module, "/state"),
+        json={"type": "url", "url": "__default__"},
+    )
+    assert response.status_code == 200
+    assert sent == [{"action": "state", "state": playing}]
+
+    # The play-media API resolves __default__ the same way.
+    from kaithem.src.plugins import CorePluginPresentationScreen as plugin
+
+    await client.post(
+        _api(module, "/state"), json={"type": "none"}
+    )
+    state = plugin.get_resource_runtime(module, "screen").play_media(
+        "__default__"
+    )
+    assert state == playing
+
+
+async def test_screen_id_config_unique_and_lookup(monkeypatch, screen):
+    module, _ = screen
+    client = await make_client()
+    _squash_state_broadcasts(monkeypatch)
+
+    response = await client.post(
+        _api(module, "/config"), json={"screen_id": "main_hall"}
+    )
+    assert response.status_code == 200
+    assert (await response.get_json())["screen_id"] == "main_hall"
+
+    from kaithem.src.plugins import CorePluginPresentationScreen as plugin
+
+    runtime = plugin.find_screen_by_id("main_hall")
+    assert runtime is not None
+    assert runtime.module == module
+
+    # playMedia by ID: a URL becomes a url state on that screen.
+    state = plugin.play_media(
+        "main_hall", "https://example.com/a.mp4", crossfade=1.0
+    )
+    assert state["type"] == "url"
+    assert state["url"] == "https://example.com/a.mp4"
+    assert state["crossfade"] == 1.0
+
+    with pytest.raises(KeyError):
+        plugin.play_media("no_such_screen", "https://example.com/a.mp4")
+
+    # Re-setting the same ID on the same screen is fine; junk is not.
+    response = await client.post(
+        _api(module, "/config"), json={"screen_id": "main_hall"}
+    )
+    assert response.status_code == 200
+    response = await client.post(
+        _api(module, "/config"), json={"screen_id": "has space"}
+    )
+    assert response.status_code == 400
+
+    # The screens listing includes this screen with its ID.
+    response = await client.get("/presentation-screen/api/screens")
+    assert response.status_code == 200
+    screens = (await response.get_json())["screens"]
+    mine = [s for s in screens if s["screen_id"] == "main_hall"]
+    assert len(mine) == 1
+    assert mine[0]["kind"] == "resource"
+
+
+def test_virtual_screen_runtime(monkeypatch):
+    from kaithem.src.plugins import CorePluginPresentationScreen as plugin
+
+    sent = _squash_state_broadcasts(monkeypatch)
+    runtime = plugin.get_group_virtual_screen("group-123", "My Group")
+    assert runtime.is_virtual
+    assert runtime.screen_id == ""
+    assert plugin.get_group_virtual_screen("group-123") is runtime
+
+    state = runtime.play_media(
+        "https://example.com/bg.mp4", crossfade=2.0, volume=0.5
+    )
+    assert state["type"] == "url"
+    assert runtime.volume == 0.5
+    assert sent[-1]["action"] == "state"
+
+    runtime.set_volume(0.25)
+    assert runtime.volume == 0.25
+    assert sent[-1] == {
+        "action": "volume",
+        "volume": 0.25,
+        "crossfade": 0.0,
+    }
+
+    runtime.stop_media()
+    assert runtime.effective_state() == {"type": "none"}
+    assert sent[-1]["action"] == "stop"
+
+    # Virtual screens appear for pickers, addressed by group.
+    listed = [
+        s.to_dict()
+        for s in plugin.list_screens()
+        if s.group_id == "group-123"
+    ]
+    assert len(listed) == 1
+    assert listed[0]["kind"] == "virtual"
+
+
+async def test_play_by_id_endpoint(monkeypatch, screen):
+    module, _ = screen
+    client = await make_client()
+    _squash_state_broadcasts(monkeypatch)
+    await client.post(_api(module, "/config"), json={"screen_id": "by_id"})
+
+    response = await client.post(
+        "/presentation-screen/api/play/by_id",
+        json={"file": "https://example.com/z.mp4", "crossfade": 3},
+    )
+    assert response.status_code == 200
+    body = await response.get_json()
+    assert body["state"]["type"] == "url"
+    assert body["state"]["crossfade"] == 3.0
+
+    response = await client.post(
+        "/presentation-screen/api/play/missing_screen",
+        json={"file": "https://example.com/z.mp4"},
+    )
+    assert response.status_code == 404

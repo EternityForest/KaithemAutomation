@@ -293,13 +293,13 @@ class WebConsole(ChandlerConsole.ChandlerConsole):
                 print(traceback.format_exc())
 
             try:
-                for j in s.media_link.slideshow_telemetry:
+                for j in s.slideshow_telemetry:
                     # TODO send more stuff to just the target
                     self.linkSendTo(
                         [
                             "slideshow_telemetry",
                             j,
-                            s.media_link.slideshow_telemetry[j],
+                            s.slideshow_telemetry[j],
                         ],
                         sessionid,
                     )
@@ -626,9 +626,9 @@ class WebConsole(ChandlerConsole.ChandlerConsole):
             )
 
         elif cmd_name == "mediaLinkCommand":
-            self.groups_by_name[msg[1]].media_link_socket.send_to(
-                msg[3], msg[2]
-            )
+            # Legacy web-player socket is gone; virtual-screen viewers
+            # are presentation-screen viewers now.  Kept as a no-op so
+            # old clients fail quietly instead of erroring.
             return
 
         elif cmd_name == "newFromSound":
@@ -661,10 +661,11 @@ class WebConsole(ChandlerConsole.ChandlerConsole):
                         break
                 if not s:
                     raise RuntimeError("Unknown, linter said was possible")
-                groups.groups[msg[1]].cues[bn].sound = s
-                groups.groups[msg[1]].cues[bn].named_for_sound = True
+                _cue = groups.groups[msg[1]].cues[bn]
+                _cue.media_commands = [{"op": "play", "file": s}]
+                _cue.named_for_sound = True
 
-                self.pushCueMeta(groups.groups[msg[1]].cues[bn].id)
+                self.pushCueMeta(_cue.id)
 
         elif cmd_name == "newFromSlide":
             bn = os.path.basename(msg[2])
@@ -687,13 +688,21 @@ class WebConsole(ChandlerConsole.ChandlerConsole):
                         s = s[len(i) :]
                         break
                 assert s
-                groups.groups[msg[1]].cues[bn].slide = s
+                _cue = groups.groups[msg[1]].cues[bn]
+                _cue.media_commands = [
+                    {
+                        "op": "play",
+                        "channel": "slide",
+                        "file": s,
+                        "output": "screen:",
+                    }
+                ]
 
                 if not groups.is_static_media(s):
-                    groups.groups[msg[1]].cues[bn].rel_length = True
-                    groups.groups[msg[1]].cues[bn].length = 0.01
+                    _cue.rel_length = True
+                    _cue.length = 0.01
 
-                self.pushCueMeta(groups.groups[msg[1]].cues[bn].id)
+                self.pushCueMeta(_cue.id)
 
         elif cmd_name == "rmcue":
             c = cues[msg[1]]

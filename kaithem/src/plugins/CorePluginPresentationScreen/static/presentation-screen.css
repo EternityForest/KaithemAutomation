@@ -317,6 +317,34 @@ body {
   height: 100%;
 }
 
+/* Crossfading layers: the PPTX engine container and the generic media
+   container stack absolutely; opacity (with transition) does the fade. */
+
+.ps-viewer__pptx,
+.ps-viewer__media {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+}
+
+.ps-viewer__pptx > *,
+.ps-viewer__media > * {
+  width: 100%;
+  height: 100%;
+}
+
+.ps-viewer__media-el {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  border: 0;
+  background: #000;
+}
+
+.ps-viewer__media iframe.ps-viewer__media-el {
+  object-fit: fill;
+}
+
 .ps-viewer__empty {
   position: absolute;
   inset: 0;

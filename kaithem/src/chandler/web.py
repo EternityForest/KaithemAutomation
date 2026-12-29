@@ -240,21 +240,18 @@ async def media():
             if kwargs.get("file") == "1x1.png":
                 return os.path.join(directories.datadir, "static/img/1x1.png")
 
-            if (
-                "group" in kwargs
-                and groups.groups[
-                    kwargs["group"]
-                ].media_link.allowed_remote_media_url
-                == kwargs["file"]
-            ):
-                return kwargs["file"]
-            elif (
-                "group" in kwargs
-                and groups.groups[kwargs["group"]].cue.slide == kwargs["file"]
-            ):
-                return groups.groups[kwargs["group"]].resolve_media(
-                    kwargs["file"]
-                )
+            grp = groups.groups.get(kwargs.get("group", "")) if "group" in kwargs else None
+            if grp is not None:
+                # A media channel currently playing this file on a
+                # screen output, or the active cue's migrated slide
+                # command, may reference it by its stored name.
+                interp = grp.media_interpreter
+                for ch in interp.list_channels():
+                    if ch.get("playing") and ch.get("file") == kwargs["file"]:
+                        return grp.resolve_media(kwargs["file"])
+                slide = grp.cue.slide if grp.cue else ""
+                if slide and slide == kwargs["file"]:
+                    return grp.resolve_media(kwargs["file"])
             # elif 'group' in kwargs and kwargs['file'] in groups.groups[kwargs['group']].musicVisualizations:
             #     return(kwargs['file'],name= os.path.basename(kwargs['file']))
             else:

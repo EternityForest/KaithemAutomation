@@ -1,6 +1,7 @@
 import json
 import uuid
 
+import quart
 import quart.ctx
 import structlog
 from jsonschema import Draft202012Validator
@@ -564,3 +565,217 @@ async def set_preset(board: str):
     kw = json.loads(await request.body)
     boards[board].cl_set_preset(kw["name"], kw.get("data"))
     return {"success": True}
+
+
+# ---------------------------------------------------------------------------
+# Media channels (live override page + outputs listing)
+# ---------------------------------------------------------------------------
+
+_MEDIA_CHANNELS_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Media channels</title>
+<link rel="stylesheet" href="/api/style/style.css" />
+<style>
+  body { margin: 1rem; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { border: var(--thin-border); padding: 0.35rem 0.5rem; text-align: left; }
+  .playing { color: var(--success-fg); font-weight: bold; }
+  .idle { color: var(--warning-fg); }
+  input[type="number"] { width: 5.5rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Media channels — <span id="groupName">…</span></h1>
+  <p>
+    Every channel this group has used. Volume overrides set the raw
+    (pre-alpha) volume; group alpha still multiplies on top.
+  </p>
+  <p>
+    <button id="refreshBtn" type="button">Refresh</button>
+    <a id="viewerLink" class="button" href="#" target="_blank">Group screen viewer</a>
+    <span id="summary" class="subtle"></span>
+  </p>
+  <table>
+    <thead>
+      <tr>
+        <th>Channel</th><th>State</th><th>File</th><th>Output</th>
+        <th>Raw volume</th><th>Ends</th><th>Actions</th>
+      </tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+  <p id="error" class="error"></p>
+</main>
+<script type="module">
+const params = new URLSearchParams(location.search);
+const groupId = params.get("group");
+const rowsEl = document.getElementById("rows");
+const errorEl = document.getElementById("error");
+
+function fmtTime(ts) {
+  if (!ts) return "—";
+  return new Date(ts * 1000).toLocaleTimeString();
+}
+
+async function load() {
+  errorEl.textContent = "";
+  try {
+    const resp = await fetch("/chandler/api/media-channels/" + encodeURIComponent(groupId));
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    const data = await resp.json();
+    document.getElementById("groupName").textContent = data.group_name || groupId;
+    document.getElementById("viewerLink").href = "/virtual-screen/viewer/" + encodeURIComponent(groupId);
+    document.getElementById("summary").textContent =
+      data.is_playing ? "something is playing" : "nothing playing";
+    rowsEl.replaceChildren();
+    for (const ch of data.channels) {
+      const tr = document.createElement("tr");
+      const stateCell = document.createElement("td");
+      stateCell.textContent = ch.playing ? "▶ playing" : "idle";
+      stateCell.className = ch.playing ? "playing" : "idle";
+      tr.append(
+        cell(ch.channel || "(default)"),
+        stateCell,
+        cell(ch.file || "—"),
+        cell(ch.output || "—"),
+      );
+      const volCell = document.createElement("td");
+      const volInput = document.createElement("input");
+      volInput.type = "number";
+      volInput.step = "0.1";
+      volInput.min = "0";
+      volInput.value = ch.raw_volume;
+      volInput.dataset.channel = ch.channel;
+      volCell.append(volInput);
+      tr.appendChild(volCell);
+      tr.appendChild(cell(ch.end_time ? fmtTime(ch.end_time) : (ch.playing ? "no planned end" : "—")));
+
+      const actions = document.createElement("td");
+      const setBtn = document.createElement("button");
+      setBtn.type = "button";
+      setBtn.textContent = "Set volume";
+      setBtn.addEventListener("click", () => override(ch.channel, { volume: parseFloat(volInput.value) }));
+      const stopBtn = document.createElement("button");
+      stopBtn.type = "button";
+      stopBtn.textContent = "Stop";
+      stopBtn.disabled = !ch.playing;
+      stopBtn.addEventListener("click", () => override(ch.channel, { stop: true }));
+      actions.append(setBtn, " ", stopBtn);
+      tr.appendChild(actions);
+      rowsEl.appendChild(tr);
+    }
+    if (!data.channels.length) {
+      const tr = document.createElement("tr");
+      tr.appendChild(cell("No channels used yet"));
+      rowsEl.appendChild(tr);
+    }
+  } catch (e) {
+    errorEl.textContent = String(e);
+  }
+}
+
+function cell(text) {
+  const td = document.createElement("td");
+  td.textContent = text;
+  return td;
+}
+
+async function override(channel, body) {
+  const resp = await fetch(
+    "/chandler/api/media-channels/" + encodeURIComponent(groupId) + "/" + encodeURIComponent(channel),
+    { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }
+  );
+  if (!resp.ok) {
+    errorEl.textContent = "Override failed: HTTP " + resp.status;
+    return;
+  }
+  await load();
+}
+
+document.getElementById("refreshBtn").addEventListener("click", load);
+load();
+setInterval(load, 5000);
+</script>
+</body>
+</html>
+"""
+
+
+@quart_app.route("/chandler/media-channels/<group_id>")
+async def media_channels_page(group_id: str):
+    """Iframe-embeddable live view of a group's media channels."""
+    require("chandler_operator")
+    return quart.Response(_MEDIA_CHANNELS_PAGE, mimetype="text/html")
+
+
+@quart_app.route("/chandler/api/media-channels/<group_id>")
+async def media_channels_list(group_id: str):
+    require("chandler_operator")
+    group = groups[group_id]
+    return {
+        "group_id": group_id,
+        "group_name": group.name,
+        "is_playing": group.media_interpreter.is_playing(),
+        "planned_end": group.media_interpreter.planned_end(),
+        "channels": group.media_interpreter.list_channels(),
+    }
+
+
+@quart_app.route(
+    "/chandler/api/media-channels/<group_id>/<channel>", methods=["PUT"]
+)
+async def media_channel_override(group_id: str, channel: str):
+    """Manually override one channel: {volume?, stop?, play_file?, output?}"""
+    require("chandler_operator")
+    group = groups[group_id]
+    kw = json.loads(await request.body)
+
+    @quart.ctx.copy_current_request_context
+    def f():
+        state = group.media_interpreter.override_channel(
+            channel,
+            volume=kw.get("volume"),
+            stop=bool(kw.get("stop")),
+            play_file=kw.get("play_file"),
+            output=kw.get("output"),
+        )
+        return {"success": True, "channel": state}
+
+    return await f()
+
+
+@quart_app.route("/chandler/api/media-outputs")
+async def media_outputs_list():
+    """All selectable outputs: JACK devices and presentation screens."""
+    require("chandler_operator")
+
+    from kaithem.src.plugins.CorePluginPresentationScreen import list_screens
+
+    from .soundmanager import list_outputs
+
+    screens = []
+    for runtime in list_screens():
+        screens.append(
+            {
+                "key": runtime.key,
+                "kind": runtime.viewer_kind(),
+                "title": runtime.title,
+                "screen_id": runtime.screen_id,
+                "module": runtime.module or "",
+                "resource": runtime.resource or "",
+                "group_id": runtime.group_id or "",
+                "output": (
+                    f"screen:{runtime.screen_id}"
+                    if runtime.screen_id
+                    else "screen:"
+                ),
+            }
+        )
+    return {
+        "jack_outputs": list_outputs(),
+        "screens": screens,
+    }

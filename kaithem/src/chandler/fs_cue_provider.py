@@ -75,6 +75,30 @@ class FilesystemCueProvider(CueProvider):
             if cue.slide and cue.slide != value:
                 raise RuntimeError("Slide is linked to imported file")
 
+        if prop == "media_commands":
+            # The file this cue was imported from must stay the
+            # default-channel (or slide-channel) play target.
+            def play_files(commands):
+                files = []
+                for cmd in commands or []:
+                    if isinstance(cmd, dict) and cmd.get("op") == "play":
+                        files.append(
+                            (cmd.get("channel", ""), str(cmd.get("file") or ""))
+                        )
+                return files
+
+            new_files = play_files(value)
+            for channel, expected in (("", cue.sound), ("slide", cue.slide)):
+                if not expected:
+                    continue
+                current = next(
+                    (f for ch, f in new_files if ch == channel), ""
+                )
+                if current != expected:
+                    raise RuntimeError(
+                        "Media file is linked to imported file"
+                    )
+
         if prop == "number":
             fn = self.cue_source_files[cue.id]
             n = get_number_from_fn(fn)
@@ -215,9 +239,22 @@ class FilesystemCueProvider(CueProvider):
 
         if fn.split(".")[-1] in video_extensions:
             d.pop("slide", None)
+            d.pop("media_commands", None)
 
         if fn.split(".")[-1] in sound_extensions:
             d.pop("sound", None)
+            # The imported file itself is the play target; commands
+            # that only re-state it are regenerated on import.
+            cmds = d.get("media_commands") or []
+            keep = []
+            for cmd in cmds:
+                if isinstance(cmd, dict) and cmd.get("op") == "play" and not cmd.get("channel"):
+                    continue
+                keep.append(cmd)
+            if keep:
+                d["media_commands"] = keep
+            else:
+                d.pop("media_commands", None)
 
         # Number set by the filename
         if cue.number == get_number_from_fn(fn):

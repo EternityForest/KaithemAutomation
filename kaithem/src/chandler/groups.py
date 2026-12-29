@@ -22,6 +22,7 @@ import structlog
 from icemedia import sound_player
 from scullery import messagebus, ratelimits, workers
 
+import kaithem.api.widgets as _widgets_mod
 from kaithem.api import tags
 from kaithem.src.midilistener import MidiListener, make_client_name
 from kaithem.src.validation_util import validate_args
@@ -34,7 +35,6 @@ from .. import (
 )
 from . import (
     core,
-    group_media,
     mqtt,
     persistance,
     scriptbindings_integration,
@@ -53,7 +53,7 @@ from .group_context_commands import rootContext
 from .group_lighting import GroupLightingManager
 from .group_scheduling import get_schedule_jump_point
 from .mathutils import ease, number_to_note
-from .signage import MediaLinkManager
+from .media_commands import MediaCommandInterpreter
 from .universes import get_on_demand_universe, getUniverse, mapChannel
 
 logger = structlog.get_logger(__name__)
@@ -267,6 +267,7 @@ class Group:
         cue_providers: list[str] | None = [],
         enable_timing: bool = True,
         enable_midi: bool = False,
+        default_screen: str = "",
         **_ignoredParams,
     ):
         """
@@ -287,7 +288,12 @@ class Group:
         # Used by blend modes
         self._blend_args: dict[str, float | int | bool | str] = blend_args or {}
 
-        self.media_player = group_media.GroupMediaPlayer(self)
+        self.default_screen = default_screen
+        self.media_interpreter = MediaCommandInterpreter(self)
+        # Legacy alias; GroupMediaPlayer is retired in favour of the
+        # interpreter above.  Kept so any external reference resolves
+        # to the same object instead of a stale second player.
+        self.media_player = self.media_interpreter
         self.lighting_manager = GroupLightingManager(self)
 
         self.enable_timing = enable_timing
@@ -338,8 +344,53 @@ class Group:
 
         self.id: str = id or uuid.uuid4().hex
 
-        self.media_link = MediaLinkManager(self)
-        self.media_link_socket = self.media_link.media_link_socket
+        # Viewer telemetry for this group's virtual screen, keyed by
+        # connection id.  Populated by the telemetry API widget below;
+        # the editor's Displays panel reads it.
+        self.slideshow_telemetry: collections.OrderedDict[
+            str, dict[str, Any]
+        ] = collections.OrderedDict()
+        self._telemetry_ratelimit = ratelimits.RateLimiter(0.5, 50)
+
+        def _handle_virtual_telemetry(u, v, cid):
+            if v[0] == "telemetry":
+                if not self._telemetry_ratelimit.limit():
+                    return
+                try:
+                    ip = _widgets_mod.peer_info_for_connection(cid).address
+                except Exception:
+                    ip = "?"
+                name = str(v[1].get("name", ip + "@" + self.name))[:128]
+                if v[1]["status"] == "disconnect":
+                    self.slideshow_telemetry.pop(cid, None)
+                    for b in core.iter_boards():
+                        b.linkSend(["slideshow_telemetry", cid, None])
+                    return
+                self.slideshow_telemetry[cid] = {
+                    "status": str(v[1]["status"])[:128],
+                    "name": name,
+                    "ip": ip,
+                    "id": cid,
+                    "ts": time.time(),
+                    "group": self.name,
+                }
+                self.slideshow_telemetry.move_to_end(cid)
+                if len(self.slideshow_telemetry) > 256:
+                    k, _x = self.slideshow_telemetry.popitem(False)
+                    for b in core.iter_boards():
+                        b.linkSend(["slideshow_telemetry", k, None])
+                for b in core.iter_boards():
+                    b.linkSend(
+                        ["slideshow_telemetry", cid, self.slideshow_telemetry[cid]]
+                    )
+            elif v[0] in ("ask", "initial"):
+                pass
+
+        self._virtual_widget = _widgets_mod.APIWidget(
+            id=self.id + "-virtual-screen"
+        )
+        self._virtual_widget.echo = False
+        self._virtual_widget.attach2(_handle_virtual_telemetry)
 
         self.slide_overlay_url: str = slide_overlay_url
 
@@ -365,6 +416,9 @@ class Group:
             "__stopped__", "Group", 50, annotation="GroupObject"
         )
 
+        # Kept for SpeakCommand: the active cue's evaluated
+        # sound_volume.  Media channels track their own raw volumes
+        # in the interpreter and ignore this.
         self.cueVolume = 1.0
 
         self.error_codes = {}
@@ -771,23 +825,25 @@ class Group:
     def check_sound_state(self):
         if not self.active:
             return
-        # If the cuelen isn't 0 it means we are using the
-        # newer version that supports randomizing lengths.
-        # We keep this in case we get a sound format we
-        # can'r read the length of in advance
-        if self.cuelen == 0:
-            # Forbid any crazy error loopy business with too short sounds
-            if (time.time() - self.entered_cue) > 1 / 5:
-                if self.cue.sound and self.cue.rel_length:
-                    if not self.media_ended_at:
-                        if not icemedia.sound_player.is_playing(str(self.id)):
-                            self.media_ended_at = time.time()
-                    cuelen = self.evalExprFloat(self.cue.length)
-                    if self.media_ended_at and (
-                        time.time() - self.media_ended_at > (cuelen * self.bpm)
-                    ):
-                        if self.enable_timing:
-                            self.next_cue(cause="sound")
+        # Keep channel playing states honest (expiry, early end).
+        self.media_interpreter.tick()
+        # Fallback for rel_length cues whose media duration could not
+        # be known in advance: once every channel this cue started
+        # has ended, wait out the cue's length setting, then advance.
+        # Forbid any crazy error loopy business with too short sounds
+        if (time.time() - self.entered_cue) > 1 / 5:
+            if self.cue.rel_length and self.cue.media_commands:
+                # Only trust the interpreter once this cue's commands
+                # have all fired and nothing is playing any more.
+                if not self.media_ended_at:
+                    if not self.media_interpreter.is_playing():
+                        self.media_ended_at = time.time()
+                cuelen = self.evalExprFloat(self.cue.length)
+                if self.media_ended_at and (
+                    time.time() - self.media_ended_at > (cuelen * self.bpm)
+                ):
+                    if self.enable_timing:
+                        self.next_cue(cause="sound")
 
     def __del__(self):
         pass
@@ -1466,8 +1522,7 @@ class Group:
             self.push_to_frontend(statusOnly=True)
 
             self.preload_next_cue_sound()
-            self.media_player.next(previous_cue, self.cues[cue])
-            self.media_link.next(self.cues[cue])
+            self.media_interpreter.on_cue_enter(self.cues[cue], entered)
 
             # Do this last because it's what we use for the rate limiting
             self.entered_cue_frame_number = core.started_frame_number
@@ -1493,23 +1548,7 @@ class Group:
                 next_cue = self.cue.next_cue
 
         if next_cue and next_cue in self.cues:
-            c = self.cues[next_cue]
-            sound = c.sound
-            try:
-                sound = self.resolve_media(sound, c)
-            except Exception:
-                return
-            if os.path.isfile(sound):
-                out = c.sound_output
-                if not out:
-                    out = self.sound_output
-                if not out:
-                    out = "@auto"
-
-                try:
-                    sound_player.preload(sound)
-                except Exception:
-                    print(traceback.format_exc())
+            self.media_interpreter.preload_cue(self.cues[next_cue])
 
     def resolve_media(self, sound: str, cue_scope: Cue | None = None) -> str:
         f = copy.copy(self.board.media_folders)
@@ -1553,113 +1592,24 @@ class Group:
 
         else:
             v = float(v)
-            if len(self.cue.sound) and self.cue.rel_length:
-                path = self.resolve_media(
-                    self.cue.sound or self.cue.slide, self.cue
-                )
-                if core.is_img_file(path):
-                    v = 0
-                else:
-                    try:
-                        # If we are doing crossfading,
-                        # we have to stop slightly early for
-                        # The crossfade to work
-                        # TODO this should not stop early
-                        # if the next cue overrides
-                        duration = core.get_audio_duration(path) or 0
-                        loops_temp = self.script_context.preprocessArgument(
-                            self.cue.sound_loops
-                        )
-                        if not isinstance(loops_temp, (int, float)):
-                            raise TypeError("Bad sound_loops value")
-
-                        loops: int = int(loops_temp) or 0
-                        if loops > 1:
-                            duration = duration * loops
-
-                        # Dummy very long time for endless looping.
-                        if loops < 0:
-                            duration = 2**31
-
-                        if duration > 0:
-                            start = (
-                                self.script_context.preprocessArgument(
-                                    self.cue.sound_start_position
-                                )
-                                or 0
-                            )
-                            start = float(start)
-
-                            # Account for media speed
-                            spd = (
-                                self.script_context.preprocessArgument(
-                                    self.cue.media_speed
-                                )
-                                or 1
-                            )
-                            spd = float(spd)
-
-                            windup = (
-                                self.script_context.preprocessArgument(
-                                    self.cue.media_speed
-                                )
-                                or 0
-                            )
-                            windup = float(spd)
-
-                            avg_speed_during_windup = (0.1 + spd) / 2
-                            covered_by_windup = avg_speed_during_windup * windup
-
-                            duration = duration - start
-
-                            duration = duration - covered_by_windup
-
-                            duration = duration / spd
-
-                            duration += windup
-
-                            slen = (duration - self.crossfade) + float(cuelen)
-                            v = max(0, self.randomizeModifier + slen)
-                        else:
-                            raise RuntimeError("Failed to get length")
-                    except Exception:
-                        logger.exception(
-                            "Error getting length for sound " + str(path)
-                        )
-                        # Default to 5 mins just so it's obvious there
-                        # is a problem, and so that the
-                        #  cue actually does end eventually
-                        self.cuelen = 300.0
-                        return
-
-            if len(self.cue.slide) and self.cue.rel_length:
-                path = self.resolve_media(self.cue.slide, self.cue)
-                if core.is_img_file(path):
-                    pass
-                else:
-                    try:
-                        # If we are doing crossfading,
-                        #  we have to stop slightly early for
-                        # The crossfade to work
-                        # TODO this should not stop early
-                        #  if the next cue overrides
-                        duration = core.get_audio_duration(path) or 0
-                        if duration > 0:
-                            slen = (duration - self.crossfade) + float(cuelen)
-                            # Choose the longer of slide
-                            # and main sound if both present
-                            v = max(0, self.randomizeModifier + slen, v)
-                        else:
-                            raise RuntimeError("Failed to get length")
-                    except Exception:
-                        logger.exception(
-                            "Error getting length for sound " + str(path)
-                        )
-                        # Default to 5 mins just so it's obvious there
-                        #  is a problem, and so that the cue actually
-                        #  does end eventually
-                        self.cuelen = 300.0
-                        return
+            if self.cue.rel_length and self.cue.media_commands:
+                # rel_length now means: `length` seconds after *all*
+                # of this cue's media has ended.  When media durations
+                # are knowable up front that gives an exact cuelen;
+                # when they are not (URLs, images, endless loops) the
+                # offset is None and check_sound_state() advances the
+                # cue once the interpreter reports nothing playing.
+                offset = self.media_interpreter.cue_media_end_offset(self.cue)
+                if offset is not None:
+                    if offset > 0:
+                        slen = offset + float(cuelen)
+                        v = max(0, self.randomizeModifier + slen, v)
+                    elif self.cue.media_commands:
+                        # Commands exist but none have a measurable
+                        # duration (images, URLs): length is measured
+                        # from when playback ends, handled by
+                        # check_sound_state; keep cuelen unset here.
+                        v = 0
 
         if v <= 0:
             self.cuelen = 0.0
@@ -2132,7 +2082,7 @@ class Group:
 
             self.active = False
 
-            self.media_player.stop()
+            self.media_interpreter.stop_all()
             self.runningTimers.clear()
 
             try:
@@ -2153,8 +2103,6 @@ class Group:
             self.entered_cue = 0
             self.cueTagClaim.set("__stopped__", annotation="GroupObject")
             self.doMqttSubscriptions(keepUnused=0)
-
-            self.media_link.stop()
 
             gc.collect()
             time.sleep(0.002)
@@ -2260,28 +2208,22 @@ class Group:
             if i.strip():
                 s2 += i.strip() + "\n"
 
+        # Milkdrop/butterchurn visualisations were removed with the
+        # legacy web player; the value is kept for schema compat.
         self.music_visualizations = s2
-        self.media_link.sendVisualizations()
         self.push_to_frontend(keys={"music_visualizations"})
 
     @slow_group_lock_context.object_session_entry_point
     def setAlpha(self, val: float, sd: bool = False):
         with self.lock:
             val = min(1, max(0, val))
+
             try:
                 self.cueVolume = min(
                     5, max(0, float(self.evalExpr(self.cue.sound_volume)))
                 )
             except Exception:
-                self.event(
-                    "script.error",
-                    self.name
-                    + " in cueVolume eval:\n"
-                    + traceback.format_exc(),
-                )
                 self.cueVolume = 1
-
-            sound_player.setvol(val * self.cueVolume, str(self.id))
 
             if not self.is_active() and val > 0:
                 self.go()
@@ -2297,7 +2239,9 @@ class Group:
             self.poll_again_flag = True
             self.lighting_manager.mark_need_repaint_onto_universes()
 
-            self.media_link_socket.send(["volume", val])
+            # Alpha is a pure multiplier: each channel keeps its raw
+            # volume and gets raw * alpha re-applied.
+            self.media_interpreter.set_alpha(val)
 
     @slow_group_lock_context.object_session_entry_point
     def add_cue(self, name: str, after: int | None = None, **kw: Any):
@@ -2393,6 +2337,12 @@ class Group:
                 return
 
             assert self.cue
+
+            # Keep media channel states current even when no cue
+            # length logic below needs a repaint.
+            self.media_interpreter.tick()
+            if self.cue.rel_length and self.cue.media_commands:
+                self.check_sound_state()
 
             if self.cue.fade_in:
                 fadePosition: float = min(

@@ -974,10 +974,12 @@ class ChandlerConsole(console_abc.Console_ABC):
                     break
             if not s:
                 raise RuntimeError("Unknown, linter said was possible")
-            g.cues[bn].sound = s
-            g.cues[bn].named_for_sound = True
+            # New cues carry media as commands, not legacy fields.
+            cue = g.cues[bn]
+            cue.media_commands = [{"op": "play", "file": s}]
+            cue.named_for_sound = True
 
-            self.pushCueMeta(g.cues[bn].id)
+            self.pushCueMeta(cue.id)
 
     @core.cl_context.entry_point
     def cl_new_cue_from_slide(self, group_id: str, path: str):
@@ -1004,13 +1006,21 @@ class ChandlerConsole(console_abc.Console_ABC):
                     s = s[len(i) :]
                     break
             assert s
-            g.cues[bn].slide = s
+            cue = g.cues[bn]
+            cue.media_commands = [
+                {
+                    "op": "play",
+                    "channel": "slide",
+                    "file": s,
+                    "output": "screen:",
+                }
+            ]
 
             if not is_static_media(s):
-                g.cues[bn].rel_length = True
-                g.cues[bn].length = 0.01
+                cue.rel_length = True
+                cue.length = 0.01
 
-            self.pushCueMeta(g.cues[bn].id)
+            self.pushCueMeta(cue.id)
 
     @core.cl_context.entry_point
     def cl_rm_fix_from_cue(self, cue_id: str, effect: str, fixture: str):

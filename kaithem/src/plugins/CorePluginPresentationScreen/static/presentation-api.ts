@@ -8,15 +8,43 @@
  * the admin page replaces it wholesale, and viewers only mirror it.
  *
  * ``slide`` is a zero-based index.  A viewer showing a longer deck than the
- * state implies clamps to its own last slide.
+ * state implies clamps to its own last slide.  ``url`` states play any
+ * media URL (video/audio/image/iframe decided by extension) with an
+ * optional crossfade from whatever was showing.
  */
 export type PresentationState =
   | { type: 'none' }
-  | { type: 'pptx'; file: string; slide: number };
+  | { type: 'pptx'; file: string; slide: number }
+  | {
+      type: 'url';
+      url: string;
+      crossfade?: number;
+      volume?: number;
+      start?: number;
+      speed?: number;
+      loop_forever?: boolean;
+      loops?: number;
+      screen?: { module: string; resource: string };
+    };
 
 export interface PresentationStateResponse {
   state: PresentationState;
   default_state: PresentationState;
+}
+
+export interface ScreenSummary {
+  key: string;
+  kind: 'resource' | 'virtual';
+  module: string;
+  resource: string;
+  group_id: string;
+  group_name: string;
+  screen_id: string;
+  title: string;
+  state: PresentationState;
+  default_state: PresentationState;
+  volume: number;
+  connected: number;
 }
 
 /**
@@ -30,8 +58,10 @@ export interface PresentationBookmark {
 }
 
 export interface ViewerMessage {
-  action: 'state' | 'pong';
+  action: 'state' | 'stop' | 'volume' | 'pong';
   state?: PresentationState;
+  volume?: number;
+  crossfade?: number;
 }
 
 export function stoppedState(): PresentationState {
@@ -43,7 +73,52 @@ export function normalizeState(raw: unknown): PresentationState {
   if (!raw || typeof raw !== 'object') {
     return stoppedState();
   }
-  const value = raw as { type?: unknown; file?: unknown; slide?: unknown };
+  const value = raw as {
+    type?: unknown;
+    file?: unknown;
+    slide?: unknown;
+    url?: unknown;
+    crossfade?: unknown;
+    volume?: unknown;
+    start?: unknown;
+    speed?: unknown;
+    loop_forever?: unknown;
+    loops?: unknown;
+    screen?: unknown;
+  };
+  if (value.type === 'url') {
+    if (typeof value.url !== 'string' || !value.url) {
+      return stoppedState();
+    }
+    const state: Extract<PresentationState, { type: 'url' }> = {
+      type: 'url',
+      url: value.url,
+    };
+    const num = (v: unknown): number | undefined =>
+      typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+    const crossfade = num(value.crossfade);
+    if (crossfade !== undefined) state.crossfade = Math.max(0, crossfade);
+    const volume = num(value.volume);
+    if (volume !== undefined) state.volume = volume;
+    const start = num(value.start);
+    if (start !== undefined) state.start = start;
+    const speed = num(value.speed);
+    if (speed !== undefined) state.speed = speed;
+    if (value.loop_forever === true) state.loop_forever = true;
+    const loops = num(value.loops);
+    if (loops !== undefined) state.loops = Math.floor(loops);
+    const screen = value.screen as { module?: unknown; resource?: unknown } | undefined;
+    if (
+      screen &&
+      typeof screen.module === 'string' &&
+      typeof screen.resource === 'string' &&
+      screen.module &&
+      screen.resource
+    ) {
+      state.screen = { module: screen.module, resource: screen.resource };
+    }
+    return state;
+  }
   if (
     value.type !== 'pptx' ||
     typeof value.file !== 'string' ||
@@ -66,6 +141,7 @@ export interface PresentationFileInfo {
 
 export interface PresentationConfig {
   title: string;
+  screen_id: string;
   view_permission: string;
 }
 
@@ -76,6 +152,17 @@ export interface PresentationStatus {
 export interface ScreenRef {
   module: string;
   resource: string;
+}
+
+/** A virtual (per-group) screen: no resource, addressed by group id. */
+export interface VirtualScreenRef {
+  groupId: string;
+}
+
+export type AnyScreenRef = ScreenRef | VirtualScreenRef;
+
+export function isVirtualRef(ref: AnyScreenRef): ref is VirtualScreenRef {
+  return 'groupId' in ref;
 }
 
 const API_ROOT = '/presentation-screen/api';
@@ -92,6 +179,55 @@ export function screenRefFromUrl(search = globalThis.location.search): ScreenRef
     throw new Error('URL must include module and resource parameters');
   }
   return { module, resource };
+}
+
+/** Read either screen addressing from the URL (?virtual= or ?module=&resource=). */
+export function anyScreenRefFromUrl(
+  search = globalThis.location.search
+): AnyScreenRef {
+  const params = new URLSearchParams(search);
+  const virtual = params.get('virtual');
+  if (virtual) {
+    return { groupId: virtual };
+  }
+  return screenRefFromUrl(search);
+}
+
+export function virtualWsUrl(ref: VirtualScreenRef): string {
+  const protocol = globalThis.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return (
+    `${protocol}//${globalThis.location.host}/virtual-screen/ws/` +
+    encodeURIComponent(ref.groupId)
+  );
+}
+
+export function virtualViewerUrl(ref: VirtualScreenRef): string {
+  return `/virtual-screen/viewer/${encodeURIComponent(ref.groupId)}`;
+}
+
+export async function listScreens(): Promise<ScreenSummary[]> {
+  const data = await fetchJson<{ screens: ScreenSummary[] }>(
+    `${API_ROOT}/screens`
+  );
+  return data.screens;
+}
+
+/** Play media on a screen by global ID (the playMedia API). */
+export async function playMediaById(
+  screenId: string,
+  body: {
+    file: string;
+    crossfade?: number;
+    volume?: number;
+    slide?: number;
+    loop_forever?: boolean;
+  }
+): Promise<PresentationState> {
+  const data = await fetchJson<{ state: unknown }>(
+    `${API_ROOT}/play/${encodeURIComponent(screenId)}`,
+    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+  );
+  return normalizeState(data.state);
 }
 
 function refPath(ref: ScreenRef): string {
