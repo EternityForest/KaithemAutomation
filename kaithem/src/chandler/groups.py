@@ -23,7 +23,7 @@ from icemedia import sound_player
 from scullery import messagebus, ratelimits, workers
 
 from kaithem.api import tags
-from kaithem.api.midi import normalize_midi_port_name
+from kaithem.src.midilistener import MidiListener, make_client_name
 from kaithem.src.validation_util import validate_args
 
 from .. import (
@@ -266,6 +266,7 @@ class Group:
         mqtt_sync_features: dict[str, Any] | None = None,
         cue_providers: list[str] | None = [],
         enable_timing: bool = True,
+        enable_midi: bool = False,
         **_ignoredParams,
     ):
         """
@@ -352,6 +353,8 @@ class Group:
 
         self.notes = notes
         self._midi_source: str = ""
+        self._enable_midi: bool = False
+        self._midi_listener: MidiListener | None = None
         self.default_next: str = default_next.strip()
 
         # TagPoint for managing the current cue
@@ -524,8 +527,10 @@ class Group:
         self.activeMqttServer: str | None = None
 
         self._midi_source = ""
+        self._enable_midi = False
 
         self.midi_source = midi_source
+        self.enable_midi = enable_midi
 
         if active:
             try:
@@ -823,6 +828,11 @@ class Group:
             x = self.mqttConnection
             if x:
                 x.disconnect()
+
+            try:
+                self.enable_midi = False
+            except Exception:
+                print(traceback.format_exc())
 
             try:
                 if self.cueTagHandler:
@@ -2185,36 +2195,61 @@ class Group:
         self.event("midi.pitch:" + str(ch), v)
 
     @property
-    def midi_source(self):
+    def enable_midi(self) -> bool:
+        return self._enable_midi
+
+    @enable_midi.setter
+    def enable_midi(self, enabled: bool):
+        enabled = bool(enabled)
+        if enabled == self._enable_midi:
+            return
+        self._enable_midi = enabled
+        self._sync_midi_listener()
+
+    @property
+    def midi_source(self) -> str:
         return self._midi_source
 
     @midi_source.setter
     def midi_source(self, s: str):
+        assert isinstance(s, str)
+        s = s.strip()
         if s == self._midi_source:
             return
-
-        if not s:
-            messagebus.unsubscribe(
-                "/midi/" + normalize_midi_port_name(s),
-                self.onMidiMessage,
-            )
-        else:
-            messagebus.subscribe(
-                "/midi/" + normalize_midi_port_name(s),
-                self.onMidiMessage,
-            )
-
         self._midi_source = s
+        self._sync_midi_listener()
 
-    def onMidiMessage(self, t: str, v: list[Any]):
-        if v[0] == "noteon":
-            self.noteOn(v[1], v[2], v[3])
-        if v[0] == "noteoff":
-            self.noteOff(v[1], v[2])
-        if v[0] == "cc":
-            self.cc(v[1], v[2], v[3])
-        if v[0] == "pitch":
-            self.pitch(v[1], v[2])
+    def _sync_midi_listener(self):
+        listener = getattr(self, "_midi_listener", None)
+
+        if self._enable_midi:
+            if listener is None:
+                group_name = getattr(self, "name", "") or getattr(
+                    self, "id", ""
+                )
+                listener = MidiListener(
+                    client_name=make_client_name(str(group_name)),
+                    on_message=self.onMidiMessage,
+                    source_port_name=self._midi_source or None,
+                )
+                self._midi_listener = listener
+                listener.start()
+            else:
+                listener.set_source(self._midi_source or None)
+        elif listener is not None:
+            self._midi_listener = None
+            listener.stop()
+
+    def onMidiMessage(self, message: tuple[str, int, int, int]):
+        kind, channel, first, second = message
+        if kind == "noteon":
+            self.noteOn(channel, first, second)
+        elif kind == "noteoff":
+            self.noteOff(channel, first)
+        elif kind == "cc":
+            self.cc(channel, first, second)
+        elif kind == "pitch":
+            self.pitch(channel, first)
 
     def setMusicVisualizations(self, s: str):
         if s == self.music_visualizations:

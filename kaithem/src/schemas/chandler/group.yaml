@@ -43,6 +43,16 @@ properties:
 
   midi_source:
     type: string
+    description: |
+      Full JACK MIDI output port name to connect this group's
+      MIDI listener to, e.g. "My Keyboard:midi_out"
+
+  enable_midi:
+    type: boolean
+    default: false
+    description: |
+      Create this group's JACK MIDI client and listen for MIDI
+      events from midi_source
 
   mqtt_server:
     type: string

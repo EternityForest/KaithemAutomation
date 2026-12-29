@@ -104,9 +104,8 @@ def test_midi_scanner():
 
     from .helpers import JackMidiSender
 
-    with JackMidiSender("test457", "test123") as midiout:
-        # Give the MidiManager a moment to receive the /system/jack/newport
-        # event and add the port to its tracking.
+    with JackMidiSender("test457", "test123"):
+        # Give JACK a moment to register the new port.
         for _ in range(20):
             x = list_midi_inputs(force_update=True)
             if any("test457" in i and "test123" in i for i in x):
@@ -125,7 +124,15 @@ def test_midi_scanner_does_not_leave_behind_ports():
     This test makes sure that doesn't happen."""
     from kaithem.api.midi import list_midi_inputs
 
+    # Ports from a previously-run test may still be disappearing;
+    # wait for the count to stabilize before capturing the baseline.
     num = len(list_midi_inputs(force_update=True))
+    for _ in range(50):
+        time.sleep(0.1)
+        current = len(list_midi_inputs(force_update=True))
+        if current == num:
+            break
+        num = current
     time.sleep(0.1)
     for i in range(5):
         list_midi_inputs(force_update=True)

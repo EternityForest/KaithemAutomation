@@ -1466,8 +1466,29 @@
                     v-model="editingGroup.slideOverlayUrl" />
                 </label>
 
-                <label title="Receive note events from a MIDI input device">
-                  <span><i class="mdi mdi-midi-port"></i> MIDI Source:</span>
+                <label
+                  title="Create this group's MIDI client and receive MIDI events"
+                  ><span><i class="mdi mdi-midi-port"></i>Enable MIDI</span>
+                  <input
+                    type="checkbox"
+                    class="toggle"
+                    :disabled="no_edit"
+                    v-on:change="
+                      setGroupProperty(
+                        groupname,
+                        'enableMidi',
+                        editingGroup.enableMidi
+                      )
+                    "
+                    v-model="editingGroup.enableMidi" />
+                </label>
+
+                <label
+                  title="Connect this group's MIDI client to a JACK MIDI output port">
+                  <span
+                    ><i class="mdi mdi-midi-port"></i> Connect to MIDI
+                    Source:</span
+                  >
                   <input
                     :disabled="no_edit"
                     list="midiinputs"

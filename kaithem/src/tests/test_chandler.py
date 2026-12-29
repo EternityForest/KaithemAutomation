@@ -468,31 +468,26 @@ def test_tap_tempo():
 def test_midi():
     import time
 
-    from kaithem.api import midi
-    from kaithem.src.chandler import WebChandlerConsole, core
-    from kaithem.src.plugins import CorePluginMidiToTags  # noqa: F401
+    from scullery import jacktools
+
+    from kaithem.api.midi import list_midi_inputs
+    from kaithem.src.chandler import core
+    from kaithem.src.midilistener import make_client_name
 
     from .helpers import JackMidiSender
 
-    # TODO thi belongs in it's on test
-    non_normalized = "Midi Through:Midi Through Port-0 14:0"
-    normalized = midi.normalize_midi_port_name(non_normalized)
+    source = "Kaithem Test:virtualoutput"
 
-    assert normalized == "midi_through_midi_through_port_0"
-    # Make sure redoing it doesn't change it
-    assert midi.normalize_midi_port_name(normalized) == normalized
-
-    # Create a JACK MIDI output port and wait for Kaithem's MidiManager
-    # to register an input port and connect to it.
+    # Create a JACK MIDI output port and wait for it to show up as a
+    # selectable source.
     with JackMidiSender("Kaithem Test", "virtualoutput") as midiout:
         for _ in range(40):
-            x = WebChandlerConsole.list_midi_inputs(force_update=True)
-            if "kaithem_test_virtualoutput" in x:
+            x = list_midi_inputs(force_update=True)
+            if source in x:
                 break
             time.sleep(0.1)
 
-        assert "kaithem_test_virtualoutput" in x
-        time.sleep(5)
+        assert source in x
 
         note_on = [0x90, 60, 112]  # channel 1, middle C, velocity 112
         note_off = [0x80, 60, 0]
@@ -500,11 +495,32 @@ def test_midi():
         with TempGroup() as grp:
             grp.add_cue("cue2")
 
-            grp.midi_source = "kaithem_test_virtualoutput"
+            grp.enable_midi = True
+            grp.midi_source = source
+            assert grp.enable_midi
 
             # Ensure that this name is something a user could find
             # Via UI
-            assert grp.midi_source in WebChandlerConsole.list_midi_inputs()
+            assert grp.midi_source in list_midi_inputs()
+
+            # The group gets its own deterministic JACK client,
+            # connected to the source.
+            target = make_client_name(grp.name) + ":input"
+            connected = False
+            for _ in range(100):
+                port_names = [
+                    p.name
+                    for p in jacktools.get_ports(
+                        is_midi=True, is_output=False
+                    )
+                ]
+                if target in port_names and jacktools.is_connected(
+                    source, target
+                ):
+                    connected = True
+                    break
+                time.sleep(0.1)
+            assert connected
 
             # Note we have converted to the note name here
             grp.cue.rules = [

@@ -1,44 +1,38 @@
 # Kaithem MIDI input support
 
-All MIDI output ports that JACK can see (which under pipewire-jack
-corresponds to every MIDI device the system can see) will be linked
-to the message bus and tag points by name.
+MIDI is not monitored globally. Nothing listens to a MIDI device
+until a Chandler group opts in.
 
-You can see a list of all these names on the about page.
+## Chandler groups
 
-## Tag Points
+In a group's settings:
 
-Midi messages from MyController will make the following tags
+- **Enable MIDI** creates that group's own JACK MIDI client, named
+  deterministically from the group name: `KaithemMidi_<group name>`.
+- **Connect to MIDI Source** connects that client to one JACK MIDI
+  output port. Type the full port name (the datalist suggests the
+  ports JACK can currently see; the about page lists them too),
+  e.g. `MyController:midi_out`. The connection is remade if the
+  source appears later or JACK restarts.
 
-## /midi/MyController/1.cc[0]
+MIDI events carry no source information. They are available in cue
+rules in the usual form:
 
-Channel 1 Control change 0 value.
+- `midi.note:<channel>.<note>` — note name (`C4`) or number (`60`)
+- `midi.noteoff:<channel>.<note>`
+- `midi.cc:<channel>.<controller>`
+- `midi.pitch:<channel>`
 
-## /midi/MyController/1.pitch
+For example `midi.note:1.C4` matches middle C on channel 1.
 
-ch1 pitch wheel
+## For developers
 
+Other Kaithem code can use
+`kaithem.src.midilistener.MidiListener` directly: it owns one
+`jack_midi_dump` subprocess and delivers parsed events to a callback
+as `(kind, channel, first_byte, second_byte)` tuples, where kind is
+`noteon`, `noteoff`, `cc`, or `pitch`. There are no `/midi/...`
+message bus topics and no MIDI tag points.
 
-## /midi/MyController/1.note
-
-Last active note event. Annotation is velocity.  noteOff represents a 0.
-
-You cannot use this for polyphonic input as noteOff just sets everything to 0 and doesn't tell you what note specifically it was.
-
-It only exists for convenient use of keyboards to trigger lighting groups and the like.
-
-
-
-## Message Bus
-
-The topic is /midi/MyController, the messages are:
-
-('noteon', ch, pitch, vel)
-('noteoff', ch, pitch)
-('cc', ch, number, val)
-('pitch', ch, val)
-
-
-Note: the new fluidsynth plugin uses the message bus, NOT jack. This is because a2jmidid was causing too many problems on some systems.
-
-It does not pay attention to tag point values.
+`kaithem.api.midi.list_midi_inputs()` returns the raw JACK MIDI
+output port names available to connect to.

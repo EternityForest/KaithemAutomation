@@ -66,8 +66,9 @@ test('test', async ({ page }) => {
   await page.getByLabel('Slideshow Overlay').click();
   await page.getByLabel('Slideshow Overlay').fill('overlay');
 
-  await page.getByLabel('MIDI Source').click();
-  await page.getByLabel('MIDI Source').fill('midisrc');
+  await page.getByLabel('Connect to MIDI Source').click();
+  await page.getByLabel('Connect to MIDI Source').fill('midisrc');
+  await page.getByLabel('Enable MIDI').check();
 
   await page.getByPlaceholder('Next cue in list').click();
   await page.getByPlaceholder('Next cue in list').fill('foo');
@@ -76,7 +77,10 @@ test('test', async ({ page }) => {
   await waitForTasks(page);
 
   await expect(page.getByLabel('Slideshow Overlay')).toHaveValue('overlay');
-  await expect(page.getByLabel('MIDI Source')).toHaveValue('midisrc');
+  await expect(page.getByLabel('Connect to MIDI Source')).toHaveValue(
+    'midisrc'
+  );
+  await expect(page.getByLabel('Enable MIDI')).toBeChecked();
   await expect(page.getByPlaceholder('Next cue in list')).toHaveValue('foo');
 
   await sleep(200);
@@ -130,7 +134,8 @@ test('test', async ({ page }) => {
   await expect(page.getByLabel('Alpha', { exact: true })).toHaveValue('0.25');
   await expect(page.getByLabel('Default Alpha')).toHaveValue('0.22');
   await expect(page.getByLabel('Slideshow Overlay')).toHaveValue('overlay');
-  await expect(page.getByLabel('MIDI Source')).toHaveValue('midisrc');
+  await expect(page.getByLabel('Connect to MIDI Source')).toHaveValue('midisrc');
+  await expect(page.getByLabel('Enable MIDI')).toBeChecked();
 
   await expect(page.getByPlaceholder('Next cue in list')).toHaveValue('foo');
   await expect(page.getByLabel('Sound Output')).toHaveValue('defaultout');
@@ -273,13 +278,13 @@ test('test', async ({ page }) => {
   // check this because it flakes a lot
   await expect(page.getByLabel('Slideshow Overlay')).toBeEmpty();
 
-  await page.getByLabel('MIDI Source').dblclick();
+  await page.getByLabel('Connect to MIDI Source').dblclick();
   waitForTasks(page);
 
-  await page.getByLabel('MIDI Source').click({
+  await page.getByLabel('Connect to MIDI Source').click({
     clickCount: 3,
   });
-  await page.getByLabel('MIDI Source').fill('');
+  await page.getByLabel('Connect to MIDI Source').fill('');
 
   await page.getByPlaceholder('Next cue in list').dblclick();
   waitForTasks(page);
@@ -293,6 +298,7 @@ test('test', async ({ page }) => {
   await uncheck_box(page, page.getByLabel('Backtrack'));
   await uncheck_box(page, page.getByLabel('Active By Default'));
   await uncheck_box(page, page.getByLabel('Require Confirmation for Cue'));
+  await uncheck_box(page, page.getByLabel('Enable MIDI'));
 
   await sleep(100);
   await waitForTasks(page);
@@ -313,7 +319,8 @@ test('test', async ({ page }) => {
   await expect(page.getByLabel('MQTT Server')).toBeEmpty();
   await expect(page.getByLabel('Sync Group Name')).toBeEmpty();
   await expect(page.getByLabel('Slideshow Overlay')).toBeEmpty();
-  await expect(page.getByLabel('MIDI Source')).toBeEmpty();
+  await expect(page.getByLabel('Connect to MIDI Source')).toBeEmpty();
+  await expect(page.getByLabel('Enable MIDI')).not.toBeChecked();
 
   await expect(page.getByPlaceholder('Next cue in list')).toBeEmpty();
   await expect(page.getByLabel('Crossfade Media')).toHaveValue('0');
