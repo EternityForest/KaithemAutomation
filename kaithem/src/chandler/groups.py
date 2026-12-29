@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import base64
 import collections
 import copy
 import datetime
@@ -25,7 +24,6 @@ from scullery import messagebus, ratelimits, workers
 import kaithem.api.widgets as _widgets_mod
 from kaithem.api import tags
 from kaithem.src.midilistener import MidiListener, make_client_name
-from kaithem.src.validation_util import validate_args
 
 from .. import (
     alerts,
@@ -35,7 +33,6 @@ from .. import (
 )
 from . import (
     core,
-    mqtt,
     persistance,
     scriptbindings_integration,
 )
@@ -112,47 +109,6 @@ def is_static_media(s: str):
             return True
 
     return False
-
-
-def makeWrappedConnectionClass(parent: Group) -> type[mqtt.MQTTConnection]:
-    self_closure_ref = parent
-
-    class Connection(mqtt.MQTTConnection):
-        @override
-        def on_connect(self):
-            self_closure_ref.event("board.mqtt.connected")
-            self_closure_ref.push_to_frontend(statusOnly=True)
-            return super().on_connect()
-
-        @override
-        def on_disconnect(self):
-            self_closure_ref.event("board.mqtt.disconnected")
-            self_closure_ref.push_to_frontend(statusOnly=True)
-            if self_closure_ref.mqtt_server:
-                self_closure_ref.event("board.mqtt.error", "Disconnected")
-            return super().on_disconnect()
-
-        @override
-        def on_message(self, t: str, m: str | bytes):
-            if isinstance(m, bytes):
-                m2 = m.decode()
-            else:
-                # This is just a fallback for Mqtt api changes
-                # I don't think it's even needed
-                # TODO: Remove?
-                m2 = str(m)  # pragma: no cover
-            gn = self_closure_ref.mqtt_sync_features.get("syncGroup", False)
-            if gn:
-                topic = f"/kaithem/chandler/syncgroup/{gn}"
-                # Leading slash or no, stay compatible
-                if t == topic or t == topic[1:]:
-                    self_closure_ref.onCueSyncMessage(t, m2)
-
-            self_closure_ref.onMqttMessage(t, m2)
-
-            return super().on_message(t, m)
-
-    return Connection
 
 
 cue_transition_rate_limiter = ratelimits.RateLimiter(hz=20, burst=20)
@@ -256,14 +212,12 @@ class Group:
         utility: bool = False,
         hide: bool = False,
         notes: str = "",
-        mqtt_server: str = "",
         crossfade: float = 0,
         midi_source: str = "",
         default_next: str = "",
         slide_overlay_url: str = "",
         music_visualizations: str = "",
         require_confirm: bool = False,
-        mqtt_sync_features: dict[str, Any] | None = None,
         cue_providers: list[str] | None = [],
         enable_timing: bool = True,
         enable_midi: bool = False,
@@ -314,18 +268,12 @@ class Group:
         # Get whatever defaults it sets up for the UI
         self._blend_args = copy.deepcopy(self.lighting_manager.blend_args)
 
-        self.mqttConnection: mqtt.MQTTConnection | None = None
-        self.mqttSubscribed: dict[str, bool]
-
         self.require_confirm = require_confirm
 
         # he commands specific to this group for the scripting
         self.command_refs: dict[str, Callable[..., Any]] = {}
 
         disallow_special(name)
-
-        self.mqtt_sync_features: dict[str, Any] = mqtt_sync_features or {}
-        self.mqttNodeSessionID: str = base64.b64encode(os.urandom(8)).decode()
 
         self.utility: bool = bool(utility)
 
@@ -577,9 +525,6 @@ class Group:
 
         self.refresh_rules()
 
-        self.mqtt_server = mqtt_server
-        self.activeMqttServer: str | None = None
-
         self._midi_source = ""
         self._enable_midi = False
 
@@ -591,7 +536,7 @@ class Group:
                 # Normally the reentrant check would prevent this from doing
                 # anything in some cases,
                 # but it has special case handling for this first time.
-                self.goto_cue("default", sendSync=False, cause="start")
+                self.goto_cue("default", cause="start")
             except Exception:
                 logger.exception("Failed to start group properly")
                 messagebus.post_message(
@@ -849,11 +794,7 @@ class Group:
         pass
 
     def getStatusString(self):
-        x = ""
-        if self.mqttConnection:
-            if not self.mqttConnection.is_connected:
-                x += "MQTT Disconnected "
-        return x
+        return ""
 
     @slow_group_lock_context.object_session_entry_point
     def close(self):
@@ -880,10 +821,6 @@ class Group:
             except Exception:
                 print(traceback.format_exc())
             self.stop()
-            self.mqtt_server = ""
-            x = self.mqttConnection
-            if x:
-                x.disconnect()
 
             try:
                 self.enable_midi = False
@@ -1287,19 +1224,16 @@ class Group:
         self,
         cue: str,
         cue_entered_time: float | None = None,
-        sendSync: bool = True,
         generateEvents: bool = True,
         cause: str = "generic",
     ):
         """
         A method to go to a specific cue with optional time,
-         synchronization, event generation, and cause specification.
+         event generation, and cause specification.
 
         :param cue: The name of the cue to go to.
         May be a cue number or a special value like __random__
         :param t: Optional time parameter, defaults to None.
-        :param sendSync: Boolean indicating whether to send
-        synchronization message, defaults to True.
         :param generateEvents: Boolean indicating whether to
         generate events, defaults to True.
         :param cause: The cause of the cue transition,
@@ -1380,17 +1314,6 @@ class Group:
                             "Cue error lockout: "
                             + str(self.cues[cue].error_lockout)
                         )
-
-                if sendSync:
-                    gn = self.mqtt_sync_features.get("syncGroup", False)
-                    if gn:
-                        topic = f"/kaithem/chandler/syncgroup/{gn}"
-                        m = {
-                            "time": cue_entered_time,
-                            "cue": cue,
-                            "senderSessionID": self.mqttNodeSessionID,
-                        }
-                        self.sendMqttMessage(topic, m)
 
             if cue == "__stop__":
                 self.stop()
@@ -1531,7 +1454,7 @@ class Group:
             self.goto_cue("__checkpoint__")
 
         if self.cue.name == "__setup__":
-            self.goto_cue("default", sendSync=False)
+            self.goto_cue("default")
 
         # Suppose we manually enter a scheduled cue,
         # we don't want it to re-enter
@@ -1690,106 +1613,12 @@ class Group:
                     )
 
                 self.script_context.startTimers()
-                self.doMqttSubscriptions()
 
             try:
                 for board in core.iter_boards():
                     board.linkSend(["grouptimers", self.id, self.runningTimers])
             except Exception:
                 core.rl_log_exc("Error handling timer set notification")
-
-    def onMqttMessage(self, topic: str, message: str | bytes):
-        try:
-            self.event("$mqtt:" + topic, message)
-        except Exception:
-            if isinstance(message, bytes):
-                self.event(
-                    "$mqtt:" + topic, json.loads(message.decode("utf-8"))
-                )
-            else:
-                raise TypeError("Not str or bytes")
-
-    def onCueSyncMessage(self, topic: str, message: str):
-        gn = self.mqtt_sync_features.get("syncGroup", False)
-        if gn:
-            # topic = f"/kaithem/chandler/syncgroup/{gn}"
-            m = json.loads(message)
-
-            # Ignore messages from self
-            if not self.mqttNodeSessionID == m["senderSessionID"]:
-                # # Don't listen to old messages, those are j
-                # ust out of sync nonsense that could be
-                # # some error.  However if the time is like,
-                #  really old.  more than 10 hours, assume that
-                # # It's because of an NTP issue and we're just outta sync.
-                # if (not ((m['time'] < (time.time()-15) )
-                # and (abs(m['time'] - time.time() )> 36000  ))):
-
-                # TODO: Just ignore cues that do not have a sync match
-
-                if m["cue"] in self.cues:
-                    # Don't adjust out start time too much.
-                    #  It only exists to fix network latency.
-                    self.goto_cue(
-                        m["cue"],
-                        cue_entered_time=max(
-                            min(time.time() + 0.5, m["time"]), time.time() - 0.5
-                        ),
-                        sendSync=False,
-                        cause="MQTT Sync",
-                    )
-
-    def doMqttSubscriptions(self, keepUnused=120):
-        if self.mqttConnection:
-            if self.mqtt_sync_features.get("syncGroup", False):
-                # In the future we will not use a leading slash
-                self.mqttConnection.subscribe(
-                    f"/kaithem/chandler/syncgroup/{self.mqtt_sync_features.get('syncGroup', False)}"  # noqa: E501
-                )
-                self.mqttConnection.subscribe(
-                    f"kaithem/chandler/syncgroup/{self.mqtt_sync_features.get('syncGroup', False)}"  # noqa: E501
-                )
-
-        if self.mqttConnection and self.script_context:
-            mqtt_events = {
-                i["event"][len("$mqtt:") :]
-                for i in self.script_context.event_listeners
-                if i["event"].startswith("$mqtt:")
-            }
-
-            # Subscribe to everything we aren't subscribed to
-            for topic in mqtt_events:
-                if topic not in self.mqttSubscribed:
-                    self.mqttConnection.subscribe(topic)
-                    self.mqttSubscribed[topic] = True
-
-            # Unsubscribe from no longer used things
-            to_rm = []
-
-            for topic in self.mqttSubscribed:
-                if topic not in mqtt_events:
-                    if topic not in self.unusedMqttTopics:
-                        self.unusedMqttTopics[topic] = time.monotonic()
-                        continue
-                    elif (
-                        self.unusedMqttTopics[topic]
-                        > time.monotonic() - keepUnused
-                    ):
-                        continue
-                    self.mqttConnection.unsubscribe(topic)
-                    del self.unusedMqttTopics[topic]
-                    to_rm.append(topic)
-                else:
-                    if topic in self.unusedMqttTopics:
-                        del self.unusedMqttTopics[topic]
-
-            for topic in to_rm:
-                del self.mqttSubscribed[topic]
-
-    def sendMqttMessage(self, topic, message):
-        "JSON encodes message, and publishes it to the group's MQTT server"
-        if self.mqttConnection:
-            self.mqttConnection.publish(topic, json.dumps(message))
 
     @slow_group_lock_context.object_session_entry_point
     def rename_cue(self, old: str, new: str):
@@ -1868,19 +1697,17 @@ class Group:
             self.active = True
 
             if "__setup__" in self.cues:
-                self.goto_cue("__setup__", sendSync=False, cause="start")
+                self.goto_cue("__setup__", cause="start")
             else:
-                self.goto_cue("__checkpoint__", sendSync=False, cause="start")
+                self.goto_cue("__checkpoint__", cause="start")
                 if not self.entered_cue:
-                    self.goto_cue("default", sendSync=False, cause="start")
+                    self.goto_cue("default", cause="start")
 
             self.entered_cue = time.time()
 
             self.refresh_blend()
             self.metadata_already_pushed_by = {}
             self.started = time.time()
-
-            self.setMqttServer(self.mqtt_server)
 
             # Minor inefficiency rendering twice the first frame
             self.poll_again_flag = True
@@ -1913,46 +1740,6 @@ class Group:
         )
 
     @slow_group_lock_context.object_session_entry_point
-    @validate_args
-    def setMqttServer(self, mqtt_server: str):
-        with self.lock:
-            x = mqtt_server.strip().split(":")
-            server = x[0]
-            if len(x) > 1:
-                port = int(x[-1])
-                server = x[-2]
-            else:
-                port = 1883
-
-            if mqtt_server == self.activeMqttServer:
-                return
-
-            # Track time.monotonic of when they became unused
-            self.unusedMqttTopics: dict[str, float] = {}
-
-            if self.mqttConnection:
-                self.mqttConnection.disconnect()
-                self.mqttConnection = None
-
-            if mqtt_server:
-                if self.active:
-                    self.mqttConnection = makeWrappedConnectionClass(self)(
-                        server,
-                        port,
-                    )
-
-                    self.mqttSubscribed = {}
-                # Do after so we can get the err on bad format first
-                self.mqtt_server = self.activeMqttServer = mqtt_server
-            else:
-                self.mqttConnection = None
-                self.mqttSubscribed = {}
-                # Do after so we can get the err on bad format first
-                self.mqtt_server = self.activeMqttServer = mqtt_server
-
-            self.doMqttSubscriptions()
-
-    @slow_group_lock_context.object_session_entry_point
     def setName(self, name: str):
         """May not take effect instantly"""
         disallow_special(name)
@@ -1977,14 +1764,6 @@ class Group:
             self.metadata_already_pushed_by = {}
 
         core.serialized_async_with_core_lock(f)
-
-    def setMQTTFeature(self, feature: str, state):
-        if state:
-            self.mqtt_sync_features[feature] = state
-        else:
-            self.mqtt_sync_features.pop(feature, None)
-        self.metadata_already_pushed_by = {}
-        self.doMqttSubscriptions()
 
     @property
     def backtrack(self):
@@ -2102,7 +1881,6 @@ class Group:
             # the real thing that means we aren't really in a cue
             self.entered_cue = 0
             self.cueTagClaim.set("__stopped__", annotation="GroupObject")
-            self.doMqttSubscriptions(keepUnused=0)
 
             gc.collect()
             time.sleep(0.002)

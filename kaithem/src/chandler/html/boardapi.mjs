@@ -780,19 +780,6 @@ async function setnumber(cue, v) {
   });
 }
 
-async function setmqtt(sc, v) {
-  await doSerialized(async () => {
-    setAwaitMessage((m) => m[0] == 'groupmeta' && m[1] == sc);
-    groupmeta.value[sc].mqttServer = v;
-    api_link.send(['setMqttServer', sc, v]);
-    await awaitMessage();
-  });
-}
-
-function setmqttfeature(sc, feature, v) {
-  api_link.send(['setmqttfeature', sc, feature, v]);
-}
-
 async function setbpm(sc, v) {
   await doSerialized(async () => {
     setAwaitMessage((m) => m[0] == 'groupmeta' && m[1] == sc);
@@ -1906,8 +1893,6 @@ export {
   setprobability,
   promptsetnumber,
   setnumber,
-  setmqtt,
-  setmqttfeature,
   setbpm,
   tap,
   testSoundCard,

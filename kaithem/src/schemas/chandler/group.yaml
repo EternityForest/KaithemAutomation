@@ -62,13 +62,6 @@ properties:
       Create this group's JACK MIDI client and listen for MIDI
       events from midi_source
 
-  mqtt_server:
-    type: string
-
-  mqtt_sync_features:
-    type: object
-    additionalProperties: true
-
   music_visualizations:
     type: string
 
@@ -119,8 +112,6 @@ required:
   - cues
   - default_next
   - midi_source
-  - mqtt_server
-  - mqtt_sync_features
   - music_visualizations
   - notes
   - priority

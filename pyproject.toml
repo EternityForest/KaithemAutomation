@@ -61,7 +61,6 @@ dependencies = [
     "holidays",
     "pyserial",
     "pygrep",
-    "paho-mqtt>=1.6.0",
     "setproctitle",
     "psutil",
     "JACK-Client",

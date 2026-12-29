@@ -5,7 +5,6 @@ import gc
 import json
 import os
 import shutil
-import subprocess
 import sys
 import time
 import uuid
@@ -405,50 +404,6 @@ def test_sound_rel_len():
         # Don't depend too much on the exact value
         assert grp.cuelen > 0.3
         assert grp.cuelen < 1
-
-
-def test_mqtt():
-    """Spins up mosquitto and tests that the MQTT feature works"""
-
-    cfg = """
-persistence false
-allow_anonymous true
-listener 38527
-"""
-    with open("/dev/shm/kaithem_tests/mosquitto.conf", "w") as f:
-        f.write(cfg)
-
-    pr = subprocess.Popen(
-        ["mosquitto", "-c", "/dev/shm/kaithem_tests/mosquitto.conf"],
-        stdout=sys.stdout,
-        stderr=sys.stderr,
-    )
-    time.sleep(0.5)
-    assert pr.poll() is None
-
-    try:
-        with TempGroup() as s:
-            s.setMqttServer("localhost:38527")
-            s.setMQTTFeature("syncGroup", True)
-            s.add_cue("c2")
-
-            with TempGroup() as s2:
-                s2.setMqttServer("localhost:38527")
-                s2.setMQTTFeature("syncGroup", True)
-                s2.add_cue("c2")
-                time.sleep(0.5)
-                s.goto_cue("c2")
-                time.sleep(0.2)
-
-                for attempt in stamina.retry_context(
-                    on=AssertionError, attempts=50
-                ):
-                    with attempt:
-                        assert s2.cue.name == "c2"
-    finally:
-        pr.terminate()
-        time.sleep(2)
-        pr.kill()
 
 
 def test_tap_tempo():
@@ -2638,94 +2593,6 @@ def test_fade_in():
 #     assert tagpoints.Tag("/unit_testing/t2").value == 183.0
 
 
-class _FakeMqttConnection:
-    def __init__(self):
-        self.subscribed = set()
-        self.unsubscribed = set()
-        self.published = []
-        self.is_connected = True
-
-    def subscribe(self, topic):
-        self.subscribed.add(topic)
-
-    def unsubscribe(self, topic):
-        self.subscribed.discard(topic)
-        self.unsubscribed.add(topic)
-
-    def publish(self, topic, message):
-        self.published.append((topic, message))
-
-    def disconnect(self):
-        pass
-
-
-def test_mqtt_rule_subscriptions():
-    from kaithem.src.chandler import core
-
-    with TempGroup() as grp:
-        connection = _FakeMqttConnection()
-        grp.mqttConnection = connection
-        grp.mqttSubscribed = {}
-        grp.unusedMqttTopics = {}
-
-        grp.add_cue(
-            "cue2",
-            rules=[
-                {
-                    "event": "$mqtt:test/topic",
-                    "commands": [{"command": "pass"}],
-                }
-            ],
-        )
-
-        grp.goto_cue("cue2")
-        core.wait_frame()
-        core.wait_frame()
-
-        assert "test/topic" in connection.subscribed
-
-        grp.cues["cue2"].rules = []
-        grp.refresh_rules()
-        grp.doMqttSubscriptions(keepUnused=0)
-
-        assert "test/topic" in connection.unsubscribed
-        assert "test/topic" not in connection.subscribed
-
-        grp.mqttConnection = None
-
-
-def test_send_mqtt_command():
-    from kaithem.src.chandler import core
-
-    with TempGroup() as grp:
-        connection = _FakeMqttConnection()
-        grp.mqttConnection = connection
-
-        grp.add_cue(
-            "cue2",
-            rules=[
-                {
-                    "event": "cue.enter",
-                    "commands": [
-                        {
-                            "command": "send_mqtt",
-                            "topic": "test/out",
-                            "message": "hello",
-                        }
-                    ],
-                }
-            ],
-        )
-
-        grp.goto_cue("cue2")
-        core.wait_frame()
-        core.wait_frame()
-
-        assert connection.published == [("test/out", json.dumps("hello"))]
-
-        grp.mqttConnection = None
-
-
 def test_chandler_api_event_provider_exports():
     from kaithem.api import chandler as chandler_api
     from kaithem.src import scriptbindings
@@ -2755,8 +2622,6 @@ def test_environment_description_includes_commands():
     commands = sent[0][1]["commands"]
     assert "set_tag" in commands
     assert "goto" in commands
-    assert "send_mqtt" in commands
-    assert "sendMQTT" in commands
 
 
 def test_builtin_events_metadata():

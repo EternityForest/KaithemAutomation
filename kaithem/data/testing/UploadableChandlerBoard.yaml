@@ -21,8 +21,6 @@ project:
       hide: false
       info_display: ''
       midi_source: ''
-      mqtt_server: ''
-      mqtt_sync_features: {}
       music_visualizations: ''
       notes: ''
       priority: 50

@@ -336,11 +336,6 @@ BUILTIN_EVENTS = [
         "description": "MIDI control change",
         "hasValue": True,
     },
-    {
-        "name": "$mqtt:topic",
-        "description": "MQTT message on topic",
-        "hasValue": True,
-    },
 ]
 
 

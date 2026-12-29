@@ -515,11 +515,6 @@ class WebConsole(ChandlerConsole.ChandlerConsole):
         elif cmd_name == "setnumber":
             cues[msg[1]].setNumber(msg[2])
 
-        elif cmd_name == "setMqttServer":
-            if has_permission("system_admin", user=user):
-                groups.groups[msg[1]].setMqttServer(msg[2])
-                self.push_group_meta(msg[1], keys={"mqtt_server"})
-
         elif cmd_name in ("add_cuef", "add_cuef_auto"):
             cue = cues[msg[1]]
             effect = msg[2]
@@ -709,10 +704,6 @@ class WebConsole(ChandlerConsole.ChandlerConsole):
             gr = c.group()
             assert gr
             gr.rmCue(c.id)
-
-        elif cmd_name == "setmqttfeature":
-            groups.groups[msg[1]].setMQTTFeature(msg[2], msg[3])
-            self.push_group_meta(msg[1], keys={"mqtt_sync_features"})
 
         elif cmd_name == "setgroupslideoverlay":
             groups.groups[msg[1]].slide_overlay_url = msg[2]

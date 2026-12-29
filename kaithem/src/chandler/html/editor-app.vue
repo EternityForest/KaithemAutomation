@@ -148,11 +148,6 @@
                       ">
                       <span style="font-size: 150%">{{ i[1].name }}</span
                       ><span v-if="i[1].ext" class="grey"> (external)</span>
-
-                      <i
-                        class="mdi mdi-wifi"
-                        v-if="i[1].mqttServer"
-                        title="This group uses MQTT"></i>
                     </button>
                   </h4>
                 </div>
@@ -1620,36 +1615,6 @@
                 </div>
               </div>
 
-              <div class="card w-sm-full">
-                <header>
-                  <h4>MQTT Features</h4>
-                </header>
-                <div class="stacked-form">
-                  <label
-                    >MQTT Server:
-                    <input
-                      :disabled="no_edit"
-                      v-on:change="setmqtt(groupname, $event.target.value)"
-                      v-model="editingGroup.mqttServer" />
-                  </label>
-
-                  <label
-                    title="Cue transitions on the same MQTT server sharing a group name will sync if cue names match."
-                    >Sync Group Name
-                    <input
-                      :disabled="no_edit"
-                      v-on:change="
-                        setmqttfeature(
-                          groupname,
-                          'syncGroup',
-                          $event.target.value
-                        )
-                      "
-                      v-model="editingGroup.mqttSyncFeatures.syncGroup" />
-                  </label>
-                </div>
-              </div>
-
               <div class="card w-sm-double">
                 <header>
                   <h4>UI</h4>
@@ -1951,8 +1916,6 @@ import {
   setprobability,
   promptsetnumber,
   setnumber,
-  setmqtt,
-  setmqttfeature,
   setbpm,
   tap,
   testSoundCard,

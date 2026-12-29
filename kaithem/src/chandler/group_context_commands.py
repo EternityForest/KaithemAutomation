@@ -235,18 +235,6 @@ class SpeakCommand(CueLogicStatelessFunction):
         workers.do(f)
 
 
-class SendMqttCommand(CueLogicStatelessFunction):
-    doc = "JSON encodes message, and publishes it to the group's MQTT server"
-    args = [
-        {"name": "topic", "type": "str", "default": ""},
-        {"name": "message", "type": "str", "default": ""},
-    ]
-
-    def call(self, topic: str = "", message: str = ""):
-        self.get_parent_group().sendMqttMessage(topic, message)
-        return True
-
-
 # Register global command instances
 _goto_cmd = GotoCommand
 _shortcut_cmd = ShortcutCommand
@@ -255,7 +243,6 @@ _if_cue_cmd = IfCueCommand
 _event_cmd = EventCommand
 _console_notification_cmd = ConsoleNotificationCommand
 _speak_cmd = SpeakCommand
-_send_mqtt_cmd = SendMqttCommand
 
 rootContext.commands["goto"] = _goto_cmd
 rootContext.commands["shortcut"] = _shortcut_cmd
@@ -264,5 +251,3 @@ rootContext.commands["if_cue"] = _if_cue_cmd
 rootContext.commands["send_event"] = _event_cmd
 rootContext.commands["console_notification"] = _console_notification_cmd
 rootContext.commands["speak"] = _speak_cmd
-rootContext.commands["send_mqtt"] = _send_mqtt_cmd
-rootContext.commands["sendMQTT"] = _send_mqtt_cmd

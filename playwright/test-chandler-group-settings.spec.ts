@@ -110,14 +110,6 @@ test('test', async ({ page }) => {
   await page.getByLabel('Crossfade Media').blur();
   await waitForTasks(page);
 
-  await page.getByLabel('MQTT Server').click();
-  await page.getByLabel('MQTT Server').fill('ppp');
-  await page.getByLabel('Sync Group Name').click();
-  await page.getByLabel('Sync Group Name').fill('grp');
-
-  // Click away
-  await page.getByLabel('MQTT Server').click();
-
   await waitForTasks(page);
   await sleep(250);
 
@@ -125,7 +117,6 @@ test('test', async ({ page }) => {
   await page.goto(
     'http://localhost:8002/chandler/editor/testchandlerproperties:b1'
   );
-  await expect(page.getByRole('main')).toContainText('STATUS: MQTT');
   await page.getByRole('button', { name: 'ts1' }).click();
   await page.getByTestId('group-properties-button').click();
 
@@ -140,8 +131,6 @@ test('test', async ({ page }) => {
   await expect(page.getByPlaceholder('Next cue in list')).toHaveValue('foo');
   await expect(page.getByLabel('Sound Output')).toHaveValue('defaultout');
   await expect(page.getByLabel('Crossfade Media')).toHaveValue('0.56');
-  await expect(page.getByLabel('MQTT Server')).toHaveValue('ppp');
-  await expect(page.getByLabel('Sync Group Name')).toHaveValue('grp');
 
   await page.getByTestId('close-group-settings').click();
   await page.getByTestId('close-group').click();
@@ -253,16 +242,8 @@ test('test', async ({ page }) => {
 
   await page.getByLabel('Crossfade Media').fill('0');
   await page.getByRole('heading', { name: 'Sound' }).click();
-  await page.getByLabel('MQTT Server').dblclick();
-  waitForTasks(page);
+  await waitForTasks(page);
 
-  await page.getByLabel('MQTT Server').fill('');
-  await page.getByLabel('Sync Group Name').dblclick();
-  await sleep(1000);
-
-  waitForTasks(page);
-
-  await page.getByLabel('Sync Group Name').fill('');
   await page.getByLabel('Slideshow Overlay').click({
     clickCount: 3,
   });
@@ -272,7 +253,6 @@ test('test', async ({ page }) => {
   await page.getByLabel('Slideshow Overlay').fill('');
   waitForTasks(page);
 
-  // Mqtt status breaks stuff after change
   await sleep(1000);
 
   // check this because it flakes a lot
@@ -316,8 +296,6 @@ test('test', async ({ page }) => {
   await page.getByRole('button', { name: 'ts1' }).click();
   await page.getByTestId('group-properties-button').click();
 
-  await expect(page.getByLabel('MQTT Server')).toBeEmpty();
-  await expect(page.getByLabel('Sync Group Name')).toBeEmpty();
   await expect(page.getByLabel('Slideshow Overlay')).toBeEmpty();
   await expect(page.getByLabel('Connect to MIDI Source')).toBeEmpty();
   await expect(page.getByLabel('Enable MIDI')).not.toBeChecked();
