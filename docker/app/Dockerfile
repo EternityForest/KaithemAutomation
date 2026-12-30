@@ -21,7 +21,7 @@ RUN rm -f /etc/apt/apt.conf.d/docker-clean; \
 ENV DEBIAN_FRONTEND=noninteractive
 
 
-COPY ./KaithemAutomation/kaithem/data/debian_core_utils.sh \
+COPY ./kaithem/data/debian_core_utils.sh \
     /workspace/debian_core_utils.sh
    
 RUN --mount=type=cache,id=apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=locked \
@@ -29,7 +29,7 @@ RUN --mount=type=cache,id=apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=
         apt-get update && bash /workspace/debian_core_utils.sh
 
 # Central management of the debian deps list
-COPY ./KaithemAutomation/kaithem/data/debian_runtime_dependencies.sh \
+COPY ./kaithem/data/debian_runtime_dependencies.sh \
     /workspace/debian_runtime_dependencies.sh
 
 RUN --mount=type=cache,id=apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=locked \

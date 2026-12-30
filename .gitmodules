@@ -1,0 +1,3 @@
+[submodule "Dashbeard"]
+	path = Dashbeard
+	url = https://github.com/EternityForest/Dashbeard.git

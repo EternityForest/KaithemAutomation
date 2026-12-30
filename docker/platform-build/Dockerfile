@@ -25,7 +25,7 @@ RUN --mount=type=cache,id=apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=
 
 # Central management of the debian deps list. Only the build and platform-build
 # steps need the compile toolchain.
-COPY ./KaithemAutomation/kaithem/data/debian_setup_dependencies.sh \
+COPY ./kaithem/data/debian_setup_dependencies.sh \
     /workspace/debian_setup_dependencies.sh
 
 RUN --mount=type=cache,id=apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=locked \

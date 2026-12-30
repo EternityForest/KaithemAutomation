@@ -17,7 +17,7 @@ RUN rm -f /etc/apt/apt.conf.d/docker-clean; \
 ENV DEBIAN_FRONTEND=noninteractive
 
 
-COPY ./KaithemAutomation/kaithem/data/debian_core_utils.sh \
+COPY ./kaithem/data/debian_core_utils.sh \
     /workspace/debian_core_utils.sh
 
 RUN --mount=type=cache,id=apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=locked \
@@ -53,7 +53,7 @@ RUN --mount=type=cache,id=apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=
 
 COPY --from=builder /usr/local/cargo/bin/wayinhibit /usr/local/bin/wayinhibit
 
-COPY ./KaithemAutomation/docker/kiosk/kiosk_run.sh /usr/local/bin/kiosk_run.sh
+COPY ./docker/kiosk/kiosk_run.sh /usr/local/bin/kiosk_run.sh
 
 RUN chmod +x /usr/local/bin/kiosk_run.sh
 

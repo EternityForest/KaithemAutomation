@@ -147,33 +147,9 @@ registry on port 5000, and being user 1000 on AMD64 linux, which you probably ar
 
 ### Dockerignore
 
-Put something like this in the folder with your Kaithem and Dashbeard clones,
-or else building may take way too long.
-
-```
-node_modules
-vendor
-.git
-*.log
-.venv
-.test_venvs
-__pycache__
-.buildx-cache
-docker-build
-
-**/docker-build
-**/.venv
-**/.git
-**/__pycache__
-**/.buildx-cache
-**/.test_venvs
-**/node_modules
-**/dist
-**/.kaithem-podman-storage
-**/.kaithem-podman-storage-in-container
-**/.kaithem-web-resources-cache-in-container
-**/.kaithem-hf-cache-in-container
-```
+The repo-root `.dockerignore` is committed; the build context is the
+repo root. Dashbeard is a git submodule (`Dashbeard/`), so clone with
+`git clone --recursive` (or `git submodule update --init`).
 
 ### Code style
 

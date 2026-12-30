@@ -1,7 +1,7 @@
 # Docker multi stage build that gets Rust and npm to compile the images.
 
-# This expects its build context to be set to a workspace folder which
-# contains KaithemAutomation and Dashbeard.
+# This expects its build context to be set to the KaithemAutomation
+# repo root (Dashbeard is a submodule inside it).
 
 
 FROM debian:trixie AS builder
@@ -53,7 +53,7 @@ RUN rustup target add wasm32-unknown-unknown
 RUN mkdir -p /workspace
 
 # Central management of the debian deps list
-COPY ./KaithemAutomation/kaithem/data/debian_setup_dependencies.sh \
+COPY ./kaithem/data/debian_setup_dependencies.sh \
     /workspace/debian_setup_dependencies.sh
 
 RUN --mount=type=cache,id=apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=locked \
@@ -67,8 +67,7 @@ RUN --mount=type=cache,id=apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=
 RUN --mount=type=cache,id=root-npm-${TARGETARCH},target=/root/.npm \
     --mount=type=cache,id=cache-uv-${TARGETARCH},target=/root/.cache/uv \ 
     --mount=type=cache,id=cache-local-uv-${TARGETARCH},target=/root/.local/share/uv \
-    --mount=type=bind,source=KaithemAutomation,target=/workspace/KaithemAutomation,rw  \
-    --mount=type=bind,source=Dashbeard,target=/workspace/Dashbeard,rw  \
+    --mount=type=bind,source=.,target=/workspace/KaithemAutomation,rw  \
     --mount=type=cache,target=/workspace/KaithemAutomation/.venv \
     --mount=type=cache,target=/workspace/KaithemAutomation/__pycache__ \
     cd /workspace/KaithemAutomation && UV_LINK_MODE=copy uv sync
@@ -78,16 +77,15 @@ RUN mkdir -p /workspace/build
 RUN --mount=type=cache,id=root-npm-${TARGETARCH},target=/root/.npm \
     --mount=type=cache,id=cache-uv-${TARGETARCH},target=/root/.cache/uv \ 
     --mount=type=cache,id=cache-local-uv-${TARGETARCH},target=/root/.local/share/uv \
-    --mount=type=bind,source=KaithemAutomation,target=/workspace/KaithemAutomation,rw  \
-    --mount=type=bind,source=Dashbeard,target=/workspace/Dashbeard,rw \
+    --mount=type=bind,source=.,target=/workspace/KaithemAutomation,rw \
     --mount=type=cache,target=/workspace/KaithemAutomation/.venv \
     --mount=type=cache,target=/workspace/KaithemAutomation/__pycache__ \
     --mount=type=cache,target=/workspace/KaithemAutomation/target \
     --mount=type=cache,target=/workspace/KaithemAutomation/wasm_kegs/__pycache__ \
-    --mount=type=cache,target=/workspace/Dashbeard/.npm \
-    --mount=type=cache,target=/workspace/Dashbeard/dist \
+    --mount=type=cache,target=/workspace/KaithemAutomation/Dashbeard/.npm \
+    --mount=type=cache,target=/workspace/KaithemAutomation/Dashbeard/dist \
     rm -rf /workspace/build/* && \
-    cd /workspace/Dashbeard && npm install && npm run build ; \
+    cd /workspace/KaithemAutomation/Dashbeard && npm install && npm run build ; \
     cd /workspace/KaithemAutomation && npm install && \
     UV_LINK_MODE=copy uv run sphinx-build -M markdown doc_source doc_build_md && \
     rm -rf kaithem/src/docs/api && \
@@ -108,8 +106,8 @@ RUN --mount=type=cache,id=root-npm-${TARGETARCH},target=/root/.npm \
         --exclude=KaithemAutomation/docker-build \
         --exclude=KaithemAutomation/dist \
         --exclude=KaithemAutomation/htmlcov \
-        --exclude='*/__pycache__' --exclude='*/target' --exclude='*/node_modules' \
-        -czf /workspace/build/src.tar.gz KaithemAutomation Dashbeard
+        --exclude='*/__pycache__' --exclude='*/target' --exclude='*/node_modules' --exclude='*/.git' \
+        -czf /workspace/build/src.tar.gz -C /workspace KaithemAutomation
 
 
 ENV UV_TOOL_DIR=/opt/uv-tools

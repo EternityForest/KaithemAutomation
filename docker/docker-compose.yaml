@@ -1,36 +1,35 @@
 name: kaithem
 services:
 
-  # Build step. Strictly builds the platform-independent wheel.
-  # That is why only linux/amd64 is supported. Runs on the host.
+  # Build step. Builds frontend/docs/kegs + pinned requirements and the
+  # stub-only types wheel. Only linux/amd64 is supported. Runs on the host.
   kaithem-build:
     restart: "no"
     image: kaithem-build:${KAITHEM_VERSION:?error}
     build:
-      # Expects to be in a projects directory containing
-      # Kaithem alongside Dashbeard.
-      context: ../../
-      dockerfile: KaithemAutomation/docker/build/Dockerfile
+      # Repo root as context; Dashbeard is a submodule inside it.
+      context: ..
+      dockerfile: docker/build/Dockerfile
 
-  # Platform-build step. Runs once per platform, installing the wheel from
-  # build into a native venv with all compiled deps. The app image copies it.
+  # Platform-build step. Runs once per platform, creating the native venv
+  # from the pinned requirements + source tarball. The app image copies it.
   kaithem-platform-build:
     restart: "no"
     image: kaithem-platform-build:${KAITHEM_VERSION:?error}
     build:
-      context: ../../
-      dockerfile: KaithemAutomation/docker/platform-build/Dockerfile
+      context: ..
+      dockerfile: docker/platform-build/Dockerfile
 
   playwright:
     restart: "no"
     image: kaithem-dev-playwright:${KAITHEM_VERSION:?error}
     build:
-      context: ../../
-      dockerfile: KaithemAutomation/docker/playwright/Dockerfile
+      context: ..
+      dockerfile: docker/playwright/Dockerfile
     user: "${KAITHEM_UID:?error}:${KAITHEM_GROUP:?error}"
 
     volumes:
-      - ./../../KaithemAutomation:/work
+      - ../:/work
       # The virtual Bluetooth setup writes controller addresses to the host
       # runtime dir; the container gets its own /tmp, so mount it at the
       # default path the test resolves.
@@ -50,8 +49,8 @@ services:
     restart: "no"
     image: ${IMAGE_PREFIX:-}cooperskeep/kaithem:${KAITHEM_VERSION:?error}
     build:
-      context: ../../
-      dockerfile: KaithemAutomation/docker/app/Dockerfile
+      context: ..
+      dockerfile: docker/app/Dockerfile
       args:
         - KAITHEM_VERSION=${KAITHEM_VERSION:?error}
 
@@ -120,35 +119,35 @@ services:
       service: kaithem
     image: ${IMAGE_PREFIX:-}cooperskeep/kaithem-dev:${KAITHEM_VERSION:?error}
     build:
-      context: ../../
-      dockerfile: KaithemAutomation/docker/dev/Dockerfile
+      context: ..
+      dockerfile: docker/dev/Dockerfile
 
     environment:
       - PYTHONDEVMODE=1
 
     volumes:
       # Mount in the Kaithem files, so that we can do dev with it.
-      - ./../../KaithemAutomation:/workspace/KaithemAutomation
-      - ./../../Dashbeard:/workspace/Dashbeard
+      # (Dashbeard is a submodule, so it comes along inside this mount.)
+      - ../:/workspace/KaithemAutomation
       - /workspace/KaithemAutomation/.venv
       - /workspace/KaithemAutomation/.test_venvs
       - /workspace/KaithemAutomation/__pycache__
       - /workspace/KaithemAutomation/wasm_kegs/__pycache__
-      - /workspace/Dashbeard/.npm
-      - /workspace/Dashbeard/dist
+      - /workspace/KaithemAutomation/Dashbeard/.npm
+      - /workspace/KaithemAutomation/Dashbeard/dist
       - /workspace/uv_cache
       - /workspace/KaithemAutomation/.uv
       - /app-home/.cache
       - /app-home/Music
       - /app-home/Videos
       - /app-home/Pictures
-      - ./../../KaithemAutomation/.kaithem-podman-storage-in-container/:/workspace/KaithemAutomation/.kaithem-podman-storage/
+      - ../.kaithem-podman-storage-in-container/:/workspace/KaithemAutomation/.kaithem-podman-storage/
       # Persistent, gitignored caches shared between test runs, so downloaded
       # web resources and HF models are only fetched once.
-      - ./../../KaithemAutomation/.kaithem-web-resources-cache-in-container/:/dev/shm/kaithem_tests/.cache/web-resources/
-      - ./../../KaithemAutomation/.kaithem-web-resources-cache-in-container/:/dev/shm/kaithem_test_env/.cache/web-resources/
-      - ./../../KaithemAutomation/.kaithem-hf-cache-in-container/:/dev/shm/kaithem_tests/.cache/huggingface_hub/
-      - ./../../KaithemAutomation/.kaithem-hf-cache-in-container/:/dev/shm/kaithem_test_env/.cache/huggingface_hub/
+      - ../.kaithem-web-resources-cache-in-container/:/dev/shm/kaithem_tests/.cache/web-resources/
+      - ../.kaithem-web-resources-cache-in-container/:/dev/shm/kaithem_test_env/.cache/web-resources/
+      - ../.kaithem-hf-cache-in-container/:/dev/shm/kaithem_tests/.cache/huggingface_hub/
+      - ../.kaithem-hf-cache-in-container/:/dev/shm/kaithem_test_env/.cache/huggingface_hub/
       # Live test-status reports from the test runner (JSONL in /dev/shm).
       - /dev/shm/kaithem-reports:/dev/shm/kaithem-reports
       - /media:/media
@@ -157,8 +156,8 @@ services:
     restart: "no"
     image: ${IMAGE_PREFIX:-}cooperskeep/kaithem-kiosk:${KAITHEM_VERSION:?error}
     build:
-      context: ../../
-      dockerfile: KaithemAutomation/docker/kiosk/Dockerfile
+      context: ..
+      dockerfile: docker/kiosk/Dockerfile
       args:
         - KAITHEM_VERSION=${KAITHEM_VERSION:?error}
 
@@ -208,12 +207,12 @@ services:
     restart: "no"
     image: kaithem-native-rust-builder:${KAITHEM_VERSION:?error}
     build:
-      context: ../../
-      dockerfile: KaithemAutomation/docker/native-rust-builder/Dockerfile
+      context: ..
+      dockerfile: docker/native-rust-builder/Dockerfile
 
   embedded-lab-rust:
     restart: "no"
     image: kaithem-embedded-lab-rust:${KAITHEM_VERSION:?error}
     build:
-      context: ../../
-      dockerfile: KaithemAutomation/docker/embedded-lab-rust/Dockerfile
+      context: ..
+      dockerfile: docker/embedded-lab-rust/Dockerfile

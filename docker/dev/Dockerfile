@@ -13,7 +13,7 @@ RUN --mount=type=cache,id=apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=
     apt-get update
 
 # Central management of the debian deps list
-COPY ./KaithemAutomation/kaithem/data/debian_runtime_dependencies.sh \
+COPY ./kaithem/data/debian_runtime_dependencies.sh \
     /workspace/debian_runtime_dependencies.sh
 
 RUN --mount=type=cache,id=apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=locked \
@@ -40,9 +40,9 @@ ENV HOME=/app-home
 RUN mkdir -p /workspace/KaithemAutomation/.venv; \
     mkdir -p /workspace/KaithemAutomation/.test_venvs; \
     mkdir -p /workspace/KaithemAutomation/__pycache__; \
-    mkdir -p /workspace/Dashbeard/ ; \    
-    mkdir -p /workspace/Dashbeard/.npm; \
-    mkdir -p /workspace/Dashbeard/dist; \
+    mkdir -p /workspace/KaithemAutomation/Dashbeard/ ; \    
+    mkdir -p /workspace/KaithemAutomation/Dashbeard/.npm; \
+    mkdir -p /workspace/KaithemAutomation/Dashbeard/dist; \
     mkdir -p /workspace/KaithemAutomation/wasm_kegs/__pycache__ ;\
     mkdir -p /workspace/KaithemAutomation/target ;\
     mkdir -p /workspace/KaithemAutomation/dist ; \
