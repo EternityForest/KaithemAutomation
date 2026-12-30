@@ -19,8 +19,6 @@
 
 .mixer-channel {
   background: var(--box-bg, var(--grey-2, #eee));
-  border: 1px solid var(--border, #8886);
-  border-radius: 6px;
   padding: 0.5rem 0.6rem;
   min-width: 300px;
   max-width: 420px;
@@ -112,6 +110,7 @@
 .mixer-params smooth-range input[type='range'] {
   width: 100%;
   min-width: 110px;
+  border:none;
 }
 .mixer-params meter {
   width: 100%;
@@ -176,6 +175,46 @@
 .mixer-rec-status {
   color: var(--danger, #c0392b);
   font-weight: 600;
+}
+.mixer-recorder {
+  border-top: 3px solid var(--accent-color, var(--graphical-fg, #8888));
+}
+.mixer-recorder-config {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.75rem;
+  align-items: end;
+}
+.mixer-recorder-config label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  font-size: 0.85em;
+}
+.mixer-recorder-config label.line {
+  flex-direction: row;
+  align-items: center;
+  padding-bottom: 0.3rem;
+}
+.mixer-recorder-routes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+.mixer-recorder-routes button {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mixer-recorder-file {
+  font-family: monospace;
+  font-size: 0.8em;
+  opacity: 0.8;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin: 0;
 }
 .mixer-effects-note {
   font-size: 0.85em;

@@ -54,11 +54,47 @@ fn err(code: u16, msg: &str) -> (u16, String) {
     (code, format!("{{\"error\":{:?}}}", msg))
 }
 
+/// Percent-decode one path segment (%XX -> byte; a literal '+' stays
+/// '+', unlike form/query decoding). Invalid sequences pass through.
+/// Recorder/channel names may contain spaces, which clients must
+/// percent-encode in the request line.
+fn percent_decode_path(seg: &str) -> String {
+    let bytes = seg.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(hi * 16 + lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn handle(state: &EngineState, method: &str, raw_target: &str, body: &[u8]) -> (u16, String) {
     // Split path into resource segments (query stripped for routing,
     // kept in raw_target for query_param lookups).
     let path_only = raw_target.split('?').next().unwrap_or(raw_target);
-    let segs: Vec<&str> = path_only.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    let segs: Vec<String> = path_only
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(percent_decode_path)
+        .collect();
+    let segs: Vec<&str> = segs.iter().map(|s| s.as_str()).collect();
     let path = raw_target;
     match (method, segs.as_slice()) {
         ("GET", ["health"]) => {
@@ -412,8 +448,8 @@ fn handle(state: &EngineState, method: &str, raw_target: &str, body: &[u8]) -> (
                 None => err(503, "jack not started"),
             }
         }
-        ("POST", ["channels", name, "effects", id, "action"]) => {
-            // Body: {"action": "record-start"|"record-stop", "path": "..."(opt)}
+        ("POST", ["recorders", name, "action"]) => {
+            // Body: {"action": "start"|"stop", "path": "..."(start)}
             let value: serde_json::Value = match serde_json::from_slice(body) {
                 Ok(v) => v,
                 Err(e) => return err(400, &e.to_string()),
@@ -421,9 +457,16 @@ fn handle(state: &EngineState, method: &str, raw_target: &str, body: &[u8]) -> (
             let action = value["action"].as_str().unwrap_or("").to_string();
             let path = value["path"].as_str().map(|s| s.to_string());
             let mut eng = state.engine.lock().unwrap();
-            match eng.effect_action(name, id, &action, path.as_deref()) {
+            match eng.recorder_action(name, &action, path.as_deref()) {
                 Ok(json) => (200, json),
                 Err(e) => err(400, &e),
+            }
+        }
+        ("GET", ["recorders", name, "status"]) => {
+            let mut eng = state.engine.lock().unwrap();
+            match eng.recorder_status(name) {
+                Ok(json) => (200, json),
+                Err(e) => err(404, &e),
             }
         }
         ("POST", ["realtime-uds"]) => {
@@ -680,4 +723,18 @@ pub fn serve_uds(path: &str, state: Arc<EngineState>) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::percent_decode_path;
+
+    #[test]
+    fn percent_decodes_spaces_and_keeps_plus() {
+        assert_eq!(percent_decode_path("Main%20Mix"), "Main Mix");
+        assert_eq!(percent_decode_path("a+b"), "a+b");
+        assert_eq!(percent_decode_path("plain"), "plain");
+        assert_eq!(percent_decode_path("bad%zz"), "bad%zz");
+        assert_eq!(percent_decode_path("caf%C3%A9"), "café");
+    }
 }

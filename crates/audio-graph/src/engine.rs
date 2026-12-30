@@ -337,61 +337,127 @@ impl Engine {
         self.shutdown.store(true, Ordering::Relaxed);
     }
 
-    /// One-shot action on an effect (recorder start/stop for now;
-    /// Faust button params remain ordinary params).
+    /// Start/stop a top-level recorder by name. `path` (start only) is
+    /// the absolute first-segment file path, resolved by the Python
+    /// supervisor (module dir + recordings/<name>/YYYY/MM/ scheme).
     /// Returns a JSON string result for the REST layer.
-    pub fn effect_action(
+    pub fn recorder_action(
         &mut self,
-        channel: &str,
-        effect_id: &str,
+        name: &str,
         action: &str,
         path: Option<&str>,
     ) -> Result<String, String> {
-        let eff_addr = format!("channel/{channel}/effect/{effect_id}");
+        let key = format!("recorder/{name}");
         let ctl = self
             .layout
             .recorders
-            .get(&eff_addr)
+            .get(&key)
             .cloned()
-            .ok_or_else(|| format!("no recorder at {eff_addr}"))?;
-        let sr = self.sample_rate.unwrap_or(48_000);
-        let ch_count = self
+            .or_else(|| self.recorders.get(&key).cloned())
+            .ok_or_else(|| format!("no recorder at {key}"))?;
+        let rec = self
             .preset
-            .get_channel(channel)
-            .map(|c| c.channels as usize)
-            .unwrap_or(2);
+            .get_recorder(name)
+            .ok_or_else(|| format!("unknown recorder {name}"))?
+            .clone();
+        let sr = self.sample_rate.unwrap_or(48_000);
         match action {
-            "record-start" => {
+            "start" => {
                 let p = path
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| {
-                        let ts = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
-                        format!(
-                            "recordings/{}-{}-{}.wav",
-                            self.board_name, channel, ts
-                        )
-                    });
+                    .ok_or_else(|| "missing path for recorder start".to_string())?
+                    .to_string();
                 if let Some(parent) = std::path::Path::new(&p).parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                let started = ctl.start(&p, sr, ch_count)?;
-                Ok(format!(
-                    "{{\"ok\":true,\"action\":\"record-start\",\"path\":{:?}}}",
-                    started
-                ))
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                let format = crate::recorder::RecorderFormat::parse(&rec.format)?;
+                let config = crate::recorder::RecorderConfig {
+                    name: name.to_string(),
+                    sample_rate: sr,
+                    channels: rec.channels.max(1) as usize,
+                    format,
+                    bitrate_kbps: rec.bitrate_kbps.max(8),
+                    vbr: rec.vbr,
+                    split_frames: if rec.split_minutes > 0 {
+                        Some(rec.split_minutes as u64 * 60 * sr as u64)
+                    } else {
+                        None
+                    },
+                    start_epoch_ms: now_ms,
+                };
+                let started = ctl.start(&p, &config)?;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "action": "start",
+                    "path": started,
+                    "startedEpochMs": now_ms,
+                })
+                .to_string())
             }
-            "record-stop" => {
-                let stats = ctl.stop()?;
-                Ok(format!(
-                    "{{\"ok\":true,\"action\":\"record-stop\",\"path\":{:?},\"frames\":{},\"droppedBlocks\":{}}}",
-                    stats.path, stats.frames, stats.dropped_blocks
-                ))
+            "stop" => {
+                // Tolerate a writer that already exited on error:
+                // report status instead of failing the stop.
+                match ctl.stop() {
+                    Ok(stats) => Ok(serde_json::json!({
+                        "ok": true,
+                        "action": "stop",
+                        "path": stats.path,
+                        "frames": stats.frames,
+                        "droppedBlocks": stats.dropped_blocks,
+                        "segments": stats.segments.iter().map(|s| serde_json::json!({
+                            "path": s.path,
+                            "frames": s.frames,
+                            "startEpochMs": s.start_epoch_ms,
+                        })).collect::<Vec<_>>(),
+                    })
+                    .to_string()),
+                    Err(e) if e == "not recording" => Ok(self.recorder_status_json(name, &ctl)),
+                    Err(e) => Err(e),
+                }
             }
             _ => Err(format!("unknown action {action}")),
         }
+    }
+
+    pub fn recorder_status(&mut self, name: &str) -> Result<String, String> {
+        let key = format!("recorder/{name}");
+        let ctl = self
+            .layout
+            .recorders
+            .get(&key)
+            .cloned()
+            .or_else(|| self.recorders.get(&key).cloned())
+            .ok_or_else(|| format!("no recorder at {key}"))?;
+        Ok(self.recorder_status_json(name, &ctl))
+    }
+
+    fn recorder_status_json(
+        &self,
+        name: &str,
+        ctl: &crate::recorder::RecorderControl,
+    ) -> String {
+        let st = ctl.status();
+        serde_json::json!({
+            "ok": true,
+            "name": name,
+            "recording": st.recording,
+            "framesWritten": st.frames_written,
+            "droppedBlocks": st.dropped_blocks,
+            "currentPath": st.current_path,
+            "error": st.error,
+            "startedEpochMs": if st.started_epoch_ms > 0 { Some(st.started_epoch_ms) } else { None },
+            "sampleRate": st.sample_rate,
+            "channels": st.channels,
+            "segments": st.segments.iter().map(|s| serde_json::json!({
+                "path": s.path,
+                "frames": s.frames,
+                "startEpochMs": s.start_epoch_ms,
+            })).collect::<Vec<_>>(),
+        })
+        .to_string()
     }
 
     pub fn is_shutdown(&self) -> bool {

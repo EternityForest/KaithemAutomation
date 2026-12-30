@@ -7,6 +7,7 @@ import logging
 import os
 
 import quart
+import quart.utils
 import structlog
 
 from kaithem.api import lifespan
@@ -347,6 +348,87 @@ async def mixer_api_scan_status(boardname: str):
     if not isinstance(board, RustMixingBoard):
         return board
     return await _proxy(board, "GET", "/effects/scan-status")
+
+
+async def _board_call(fn):
+    """Run a blocking supervisor call, mapping errors to JSON codes."""
+    try:
+        result = await quart.utils.run_sync(fn)()
+    except RuntimeError as e:
+        return quart.jsonify({"error": str(e)}), 400
+    except Exception as e:
+        return quart.jsonify({"error": f"recorder operation failed: {e}"}), 500
+    return quart.jsonify(result), 200
+
+
+@quart_app.app.route("/settings/mixer/<boardname>/api/modules", methods=["GET"])
+async def mixer_api_modules(boardname: str):
+    pages.require("system_admin")
+    board = _rust_board(boardname)
+    if not isinstance(board, RustMixingBoard):
+        return board
+    return quart.jsonify(
+        {"modules": board.recorder_modules(), "boardModule": board.module}
+    ), 200
+
+
+@quart_app.app.route("/settings/mixer/<boardname>/api/recorders", methods=["POST"])
+async def mixer_api_add_recorder(boardname: str):
+    pages.require("system_admin")
+    board = _rust_board(boardname)
+    if not isinstance(board, RustMixingBoard):
+        return board
+    body = await quart.request.get_json(force=True)
+    name = str(body.get("name", ""))
+    channels_n = int(body.get("channels", 2))
+    individual = bool(body.get("individual_ports", False))
+    return await _board_call(
+        lambda: board.add_recorder(name, channels_n, individual)
+    )
+
+
+@quart_app.app.route(
+    "/settings/mixer/<boardname>/api/recorders/<name>", methods=["DELETE"]
+)
+async def mixer_api_delete_recorder(boardname: str, name: str):
+    pages.require("system_admin")
+    board = _rust_board(boardname)
+    if not isinstance(board, RustMixingBoard):
+        return board
+    return await _board_call(lambda: board.delete_recorder(name))
+
+
+@quart_app.app.route(
+    "/settings/mixer/<boardname>/api/recorders/<name>/start", methods=["POST"]
+)
+async def mixer_api_recorder_start(boardname: str, name: str):
+    pages.require("system_admin")
+    board = _rust_board(boardname)
+    if not isinstance(board, RustMixingBoard):
+        return board
+    return await _board_call(lambda: board.recorder_start(name))
+
+
+@quart_app.app.route(
+    "/settings/mixer/<boardname>/api/recorders/<name>/stop", methods=["POST"]
+)
+async def mixer_api_recorder_stop(boardname: str, name: str):
+    pages.require("system_admin")
+    board = _rust_board(boardname)
+    if not isinstance(board, RustMixingBoard):
+        return board
+    return await _board_call(lambda: board.recorder_stop(name))
+
+
+@quart_app.app.route(
+    "/settings/mixer/<boardname>/api/recorders/<name>/status", methods=["GET"]
+)
+async def mixer_api_recorder_status(boardname: str, name: str):
+    pages.require("system_admin")
+    board = _rust_board(boardname)
+    if not isinstance(board, RustMixingBoard):
+        return board
+    return await _board_call(lambda: board.recorder_status(name))
 
 
 @quart_app.app.route(

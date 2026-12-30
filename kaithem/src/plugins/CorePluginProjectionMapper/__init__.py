@@ -237,6 +237,8 @@ async def api_get_data(module: str, resource: str):
 async def api_get_resources(module: str, folder: str):
     """Get projection data (guest accessible for viewer)"""
     ret = []
+    if folder.startswith((".", "/", "\\", "%", "$", "\n", "\r", "\t")):
+        raise PermissionError("traversal")
     for file in os.listdir(  # pragma: allow-unsafe-traversal -- public_resources folder via filename_for_file_resource; guest viewer listing by design
         modules_state.filename_for_file_resource(
             module, f"public_resources/{folder}"

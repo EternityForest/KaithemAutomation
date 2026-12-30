@@ -16,7 +16,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import math
 import os
 import shutil
 import socket
@@ -25,16 +24,31 @@ import subprocess
 import sys
 import threading
 import time
-import wave
+import urllib.parse
 from typing import Any
 
 import structlog
 from scullery import workers
 
-from kaithem.src import apps_page, modules_state, tagpoints, widgets
+from kaithem.src import (
+    apps_page,
+    directories,
+    modules_state,
+    settings_overrides,
+    tagpoints,
+    widgets,
+)
 from kaithem.src.plugins.CorePluginJackMixer import legacy_translate
 
 log = structlog.get_logger("system.mixer.engine")
+
+DEFAULT_TEST_DING = "72127__kizilsungur__sweetalertsound3.opus"
+
+settings_overrides.set_description(
+    "core/sounds/test_ding",
+    "Sound played by the mixer test-ding buttons "
+    "(absolute path, or relative to the audio_paths entries)",
+)
 
 TLV_LEVEL = 1
 TLV_METER = 2
@@ -209,6 +223,11 @@ class RustMixingBoard:
         # Legacy-visible channel dicts (new-format preset channels plus
         # Python-only side keys: soundFuse, label_image).
         self.channels: dict[str, dict[str, Any]] = {}
+        # Mirror of preset["recorders"] (engine is source of truth).
+        self.recorders: dict[str, dict[str, Any]] = {}
+        # name -> {"wall": epoch float, "path": first segment path}
+        # for recorders currently recording (Python-side clock).
+        self._recorder_starts: dict[str, dict[str, Any]] = {}
         self.channel_tags: dict[str, ChannelTags] = {}
         self.channel_status: dict[str, str] = {}
         self.loaded_preset = "default"
@@ -234,7 +253,9 @@ class RustMixingBoard:
         # mirrors the engine's ScanStatus JSON).
         self._scan_status: dict[str, Any] = {"state": "idle"}
         # Active mpv ding processes: channel -> (proc, connections).
-        self._dings: dict[str, tuple[subprocess.Popen, list[tuple[str, str]]]] = {}
+        self._dings: dict[
+            str, tuple[subprocess.Popen, list[tuple[str, str]]]
+        ] = {}
         self._ding_lock = threading.Lock()
         self._ding_counter = 0
 
@@ -350,6 +371,8 @@ class RustMixingBoard:
             preset = self._desired_preset()
         self._apply_preset(preset)
         self.restart_count = 0
+        # Any in-flight recording died with the old engine process.
+        self._recorder_starts.clear()
         for name in self.channels:
             self._push_status(name, "running")
         self.send_state()
@@ -463,6 +486,12 @@ class RustMixingBoard:
                 )
             except Exception:
                 pass
+        self.recorders = {
+            n: dict(r) for n, r in (preset.get("recorders") or {}).items()
+        }
+        for name in list(self._recorder_starts):
+            if name not in self.recorders:
+                del self._recorder_starts[name]
 
     def _drop_tags(self, name: str):
         tags = self.channel_tags.pop(name, None)
@@ -534,8 +563,11 @@ class RustMixingBoard:
             if self.proc is not None and self.proc.poll() is not None:
                 # Engine process died: respawn path owns recovery.
                 if self.running:
-                    log.warning("mixer engine died", board=self.key,
-                                rc=self.proc.returncode)
+                    log.warning(
+                        "mixer engine died",
+                        board=self.key,
+                        rc=self.proc.returncode,
+                    )
                     with self.lock:
                         self._schedule_restart()
                 return
@@ -566,7 +598,11 @@ class RustMixingBoard:
                 status = json.loads(payload[9:].decode())
             except (ValueError, UnicodeDecodeError):
                 status = {}
-            if kind in (EVENT_SCAN_STARTED, EVENT_SCAN_READY, EVENT_SCAN_FAILED):
+            if kind in (
+                EVENT_SCAN_STARTED,
+                EVENT_SCAN_READY,
+                EVENT_SCAN_FAILED,
+            ):
                 if not isinstance(status, dict) or not status:
                     status = {
                         "state": {
@@ -692,7 +728,9 @@ class RustMixingBoard:
             self._push_status(name)
         self.api.send(["loadedPreset", self.loaded_preset])
         self.send_presets()
-        self.api.send(["recordingStatus", "off"])
+        self.api.send(
+            ["recordingStatus", "recording" if self._recorder_starts else "off"]
+        )
         self.api.send(["ui_ready"])
 
     @staticmethod
@@ -971,6 +1009,7 @@ class RustMixingBoard:
                 if chan is None and self.channels:
                     chan = sorted(self.channels)[0]
                 if chan is not None:
+
                     def _ding_now(c=chan):
                         try:
                             self.ding(c)
@@ -1025,7 +1064,9 @@ class RustMixingBoard:
         try:
             self._apply_preset(preset)
         except Exception as e:
-            log.exception("in-process structural change failed; restarting engine")
+            log.exception(
+                "in-process structural change failed; restarting engine"
+            )
             for name in self.channels:
                 self._push_status(name, f"applying failed: {e}")
             self._restart_with_preset(preset)
@@ -1054,7 +1095,8 @@ class RustMixingBoard:
         return {
             "channels": {
                 n: self._strip_side(c) for n, c in self.channels.items()
-            }
+            },
+            "recorders": {n: dict(r) for n, r in self.recorders.items()},
         }
 
     @staticmethod
@@ -1072,84 +1114,239 @@ class RustMixingBoard:
         for name in self.channels:
             self._push_status(name)
 
-    # -- recorder BC ------------------------------------------------------
+    # -- recorders (top-level preset objects) + legacy BC shim -----------
 
-    def _find_recorder(self) -> tuple[str, str] | None:
-        for name, ch in self.channels.items():
-            for fx in ch.get("effects", []):
-                if fx.get("uri") == "builtin:recorder":
-                    return name, fx["id"]
-        return None
+    _FORMAT_EXTENSIONS = {
+        "opus_mp4": "mp4",
+        "ogg_opus": "opus",
+        "mp3": "mp3",
+        "wav_bwf": "wav",
+    }
+
+    def _default_recorder(
+        self, channels_n: int, inputs: list[str] | None = None
+    ) -> dict[str, Any]:
+        return {
+            "channels": max(1, min(16, int(channels_n))),
+            "individual_ports": False,
+            "inputs": list(inputs or []),
+            "input_routes": {},
+            "format": "opus_mp4",
+            "bitrate_kbps": 128,
+            "vbr": True,
+            "split_minutes": 0,
+            "target_module": self.module,
+        }
+
+    def _check_recorder_name(self, name: str) -> str:
+        name = name.strip()
+        if not name:
+            raise RuntimeError("recorder name is empty")
+        from kaithem.src import util as _util
+
+        try:
+            _util.disallowSpecialChars(name)
+        except ValueError as e:
+            raise RuntimeError(str(e)) from e
+        if name in self.channels or name in self.recorders:
+            raise RuntimeError(f"name {name!r} already exists")
+        return name
+
+    def add_recorder(
+        self, name: str, channels_n: int = 2, individual_ports: bool = False
+    ) -> dict[str, Any]:
+        name = self._check_recorder_name(name)
+
+        def mutate(p):
+            rec = self._default_recorder(channels_n)
+            rec["individual_ports"] = bool(individual_ports)
+            p.setdefault("recorders", {})[name] = rec
+
+        with self.lock:
+            self._structural_change(mutate)
+        return {"ok": True, "name": name}
+
+    def delete_recorder(self, name: str) -> dict[str, Any]:
+        with self.lock:
+            if name in self._recorder_starts:
+                raise RuntimeError(
+                    f"recorder {name!r} is recording; stop it first"
+                )
+
+            def mutate(p):
+                p.get("recorders", {}).pop(name, None)
+
+            self._structural_change(mutate)
+        return {"ok": True, "name": name}
+
+    def recorder_modules(self) -> list[str]:
+        return sorted(set(modules_state.ActiveModules) | {self.module})
+
+    def _recorder_target_dir(self, name: str, target_module: str) -> str:
+        module = (target_module or "").strip() or self.module
+        if module != self.module and module not in modules_state.ActiveModules:
+            raise RuntimeError(f"unknown target module {module!r}")
+        # Recorder names are validated at creation; the name is a
+        # single path segment under recordings/.
+        return os.path.join(
+            modules_state.getModuleDir(module),
+            "__filedata__",
+            "media",
+            "recordings",
+            name,
+        )
+
+    def recorder_start(self, name: str) -> dict[str, Any]:
+        with self.lock:
+            rec = self.recorders.get(name)
+            if rec is None:
+                raise RuntimeError(f"unknown recorder {name!r}")
+            if name in self._recorder_starts:
+                raise RuntimeError(f"recorder {name!r} is already recording")
+            fmt = str(rec.get("format") or "opus_mp4")
+            ext = self._FORMAT_EXTENSIONS.get(fmt)
+            if ext is None:
+                raise RuntimeError(f"unknown recorder format {fmt!r}")
+            from datetime import datetime
+
+            now = datetime.now()
+            subdir = os.path.join(
+                self._recorder_target_dir(
+                    name, str(rec.get("target_module") or "")
+                ),
+                now.strftime("%Y"),
+                now.strftime("%m"),
+            )
+            os.makedirs(subdir, exist_ok=True)
+            stem = now.strftime("%Y%m%d-%H%M%S")
+            path = os.path.join(subdir, f"{stem}.{ext}")
+            n = 1
+            while os.path.exists(path):
+                path = os.path.join(subdir, f"{stem}-{n:03}.{ext}")
+                n += 1
+            quoted = urllib.parse.quote(name, safe="")
+            code, body = self.client.post(
+                f"/recorders/{quoted}/action",
+                {"action": "start", "path": path},
+            )
+            if code != 200:
+                raise RuntimeError(str(body))
+            started_wall = time.time()
+            self._recorder_starts[name] = {"wall": started_wall, "path": path}
+            self.api.send(["recordingStatus", "recording"])
+            self.api.send(["recorderStatus", name, "recording"])
+            result: dict[str, Any] = {
+                "ok": True,
+                "name": name,
+                "path": path,
+                "startedWall": started_wall,
+            }
+            if isinstance(body, dict):
+                for key, value in body.items():
+                    result.setdefault(key, value)
+            return result
+
+    def recorder_stop(self, name: str) -> dict[str, Any]:
+        with self.lock:
+            if name not in self.recorders:
+                raise RuntimeError(f"unknown recorder {name!r}")
+            quoted = urllib.parse.quote(name, safe="")
+            code, body = self.client.post(
+                f"/recorders/{quoted}/action", {"action": "stop"}
+            )
+            if code != 200:
+                raise RuntimeError(str(body))
+            self._recorder_starts.pop(name, None)
+            self.api.send(["recorderStatus", name, "off"])
+            if not self._recorder_starts:
+                self.api.send(["recordingStatus", "off"])
+            if isinstance(body, dict):
+                return body
+            return {"ok": True, "name": name, "raw": body}
+
+    def recorder_status(self, name: str) -> dict[str, Any]:
+        quoted = urllib.parse.quote(name, safe="")
+        code, body = self.client.get(f"/recorders/{quoted}/status")
+        if code != 200 or not isinstance(body, dict):
+            raise RuntimeError(str(body))
+        start = self._recorder_starts.get(name)
+        if start:
+            body["startedWall"] = start["wall"]
+        return body
 
     def _legacy_record_start(self, pattern: str, channels_n: int):
-        found = self._find_recorder()
-        if found is None:
+        # Legacy UI: record(pattern, channels) against the first
+        # channel. Mapped onto a top-level recorder named after the
+        # pattern (falling back to "legacy").
+        name = (pattern or "").strip() or "legacy"
+        try:
+            self._check_recorder_name(name)
+        except Exception:
+            name = "legacy"
+        if name in self.channels:
+            name = "legacy"
+        if name not in self.recorders:
             if not self.channels:
                 self.api.send(["recordingStatus", "no channels"])
                 return
-            chan = sorted(self.channels)[0]
-            code, _ = self.client.post(
-                f"/channels/{chan}/effects", {"uri": "builtin:recorder"}
-            )
-            if code != 200:
-                self.api.send(["recordingStatus", "recorder add failed"])
-                return
-            self._refresh_from_engine()
-            found = self._find_recorder()
-            if found is None:
-                return
-        chan, fx_id = found
-        from kaithem.src import directories
+            first = sorted(self.channels)[0]
 
-        rec_dir = os.path.join(directories.vardir, "recordings", "mixer")
-        os.makedirs(rec_dir, exist_ok=True)
-        ts = time.strftime("%Y%m%d-%H%M%S")
-        path = os.path.join(rec_dir, f"{pattern}{ts}.wav")
-        code, body = self.client.post(
-            f"/channels/{chan}/effects/{fx_id}/action",
-            {"action": "record-start", "path": path},
-        )
-        if code == 200:
-            self.api.send(["recordingStatus", "recording"])
-        else:
-            self.api.send(["recordingStatus", str(body)])
+            def mutate(p):
+                p.setdefault("recorders", {})[name] = self._default_recorder(
+                    channels_n, [f"channel/{first}/output"]
+                )
+
+            self._structural_change(mutate)
+        try:
+            self.recorder_start(name)
+        except Exception as e:
+            log.exception("legacy record start failed")
+            self.api.send(["recordingStatus", f"error: {e}"])
 
     def _legacy_record_stop(self):
-        found = self._find_recorder()
-        if found:
-            chan, fx_id = found
-            self.client.post(
-                f"/channels/{chan}/effects/{fx_id}/action",
-                {"action": "record-stop"},
-            )
+        names = list(self._recorder_starts)
+        if not names and "legacy" in self.recorders:
+            names = ["legacy"]
+        for name in names:
+            try:
+                self.recorder_stop(name)
+            except Exception:
+                log.exception("legacy record stop failed", name=name)
         self.api.send(["recordingStatus", "off"])
 
     # -- mpv ding (external end-to-end test tone) ---------------------------
 
     @staticmethod
-    def _ding_wav_path() -> str:
-        from kaithem.src import directories
+    def _resolve_test_ding() -> str:
+        """Resolve the configured test-ding sound (core/sounds/test_ding).
 
-        d = os.path.join(directories.vardir, "mixer-ding")
-        os.makedirs(d, exist_ok=True)
-        path = os.path.join(d, "ding.wav")
-        if not os.path.exists(path):
-            rate = 48000
-            frames = int(rate * 1.2)
-            with wave.open(path, "wb") as w:
-                w.setnchannels(2)
-                w.setsampwidth(2)
-                w.setframerate(rate)
-                buf = bytearray()
-                for i in range(frames):
-                    t = i / rate
-                    # 880 Hz ping with exponential decay, stereo.
-                    env = math.exp(-3.0 * t)
-                    v = int(0.7 * env * 32767 * math.sin(2 * math.pi * 880 * t))
-                    v2 = int(0.7 * env * 32767 * math.sin(2 * math.pi * 1320 * t) * 0.5)
-                    buf += struct.pack("<hh", v, v2)
-                w.writeframes(bytes(buf))
-        return path
+        Absolute paths are used as-is; relative names are searched in
+        the configured audio_paths entries (``__default__`` expands to
+        Kaithem's bundled sounds directory, matching sound.py).
+        """
+        from kaithem.src import config, util
+
+        name = (
+            settings_overrides.get_val("core/sounds/test_ding").strip()
+            or DEFAULT_TEST_DING
+        )
+        if os.path.isabs(name):
+            if os.path.isfile(name):
+                return name
+            raise RuntimeError(f"test ding sound not found: {name}")
+        bundled = os.path.join(directories.datadir, "static", "sounds")
+        bases: list[str] = []
+        for entry in config.config.get("audio_paths", []) or []:
+            bases.append(bundled if entry == "__default__" else str(entry))
+        bases.append(bundled)
+        bases.append(os.path.join(directories.vardir, "static"))
+        found = util.search_paths(name, bases)
+        if not found:
+            raise RuntimeError(
+                f"test ding sound not found: {name} "
+                "(set core/sounds/test_ding or add it to audio_paths)"
+            )
+        return found
 
     def _engine_ports(self) -> dict[str, Any]:
         try:
@@ -1160,7 +1357,9 @@ class RustMixingBoard:
             return body
         return {}
 
-    def _channel_engine_in_ports(self, channel: str, own_ports: list[str]) -> list[str]:
+    def _channel_engine_in_ports(
+        self, channel: str, own_ports: list[str]
+    ) -> list[str]:
         ports = []
         for full in own_ports:
             short = full.split(":", 1)[1] if ":" in full else full
@@ -1183,21 +1382,23 @@ class RustMixingBoard:
             self._ding_counter += 1
             n = self._ding_counter
         client_name = f"mixer-ding-{n}"
-        wav = self._ding_wav_path()
+        sound_path = self._resolve_test_ding()
         cmd = [
             mpv,
             "--ao=jack",
             "--jack-connect=no",
             f"--jack-name={client_name}",
             "--no-video",
-            "--loop=inf",
             "--really-quiet",
-            wav,
+            sound_path,
         ]
         env = dict(os.environ)
-        if os.environ.get("KAITHEM_AUDIO_API", "pipewire").lower() == "pipewire":
+        if (
+            os.environ.get("KAITHEM_AUDIO_API", "pipewire").lower()
+            == "pipewire"
+        ):
             cmd = ["pw-jack", mpv, *cmd[1:]]
-        log.info("mixer ding", channel=channel, cmd=" ".join(cmd))
+        log.debug("mixer ding", channel=channel, cmd=" ".join(cmd))
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.DEVNULL,
@@ -1265,18 +1466,15 @@ class RustMixingBoard:
     def _teardown_ding_connections(self, connections: list[tuple[str, str]]):
         for src, dst in connections:
             try:
-                self.client.post(
-                    "/jack/disconnect", {"src": src, "dst": dst}
-                )
+                self.client.post("/jack/disconnect", {"src": src, "dst": dst})
             except OSError:
                 pass
 
     def _watch_ding(self, channel, proc, connections):
-        # mpv loops forever; give the tone ~2.5 s to be heard,
-        # then stop it ourselves. External termination is the
-        # normal path, not an error.
+        # The ding sound plays once; wait for mpv to finish on its
+        # own and only kill it if it hangs.
         try:
-            rc = proc.wait(timeout=2.5)
+            rc = proc.wait(timeout=15)
             status = "done" if rc == 0 else f"mpv exited {rc}"
         except subprocess.TimeoutExpired:
             proc.terminate()

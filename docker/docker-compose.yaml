@@ -93,6 +93,8 @@ services:
       - /dev:/dev
       - /tmp:/tmp
       - /sys/class:/sys/class
+      - /media:/media
+
 
 
       # Use the host certificate bundle so we don't have to keep
@@ -149,6 +151,7 @@ services:
       - ./../../KaithemAutomation/.kaithem-hf-cache-in-container/:/dev/shm/kaithem_test_env/.cache/huggingface_hub/
       # Live test-status reports from the test runner (JSONL in /dev/shm).
       - /dev/shm/kaithem-reports:/dev/shm/kaithem-reports
+      - /media:/media
 
   kaithem-kiosk:
     restart: "no"

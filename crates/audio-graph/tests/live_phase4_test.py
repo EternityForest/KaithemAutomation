@@ -1,15 +1,15 @@
-"""Live Phase 4 test: Faust chain + Bungee pitch + recorder actions.
+"""Live Phase 4 test: Faust chain + Bungee pitch.
 
-Preset: vox -> eq3p (Faust) -> pitch-bungee -> recorder -> fader.
+Preset: vox -> eq3p (Faust) -> pitch-bungee -> fader.
 - 440 Hz sine in; RMS out with pitch 0 (sanity)
 - pitch +12 semitones via /params: zero-crossing estimate ~880 Hz at sink
-- recorder: record-start, 1.5 s of audio, record-stop; WAV exists with
-  plausible size/frames
+
+Recorder coverage lives in live_recorder_test.py (top-level recorder
+objects replaced the old builtin:recorder effect).
 """
 
 import json
 import math
-import os
 import socket
 import subprocess
 import sys
@@ -19,10 +19,8 @@ import time
 REST = "/tmp/agp4-rest.sock"
 BIN = "crates/audio-graph/target/debug/audio-graph-engine"
 BOARD = "agp4board"
-WAV = "/tmp/agp4-rec.wav"
 FAUST_EQ3P = "https://kaithem.invalid/audio-graph/eq3parametric"
 PITCH = "https://kaithem.invalid/audio-graph/pitch-bungee"
-RECORDER = "builtin:recorder"
 
 
 def req(method, path, body=b""):
@@ -92,12 +90,6 @@ def main():
                         },
                         {
                             "id": "e3",
-                            "uri": RECORDER,
-                            "inputs": [],
-                            "params": {"mix": 1.0},
-                        },
-                        {
-                            "id": "e4",
                             "uri": "builtin:fader",
                             "inputs": [],
                             "params": {"level_db": 0.0, "mix": 1.0},
@@ -199,34 +191,6 @@ def main():
         if not (700.0 < f12 < 1100.0):
             print(f"FAIL: pitched freq estimate {f12}")
             return 1
-
-        # Recorder actions.
-        try:
-            os.unlink(WAV)
-        except FileNotFoundError:
-            pass
-        code, body = req(
-            "POST",
-            "/channels/vox/effects/e3/action",
-            json.dumps({"action": "record-start", "path": WAV}).encode(),
-        )
-        print("record-start:", code, body[:200])
-        assert code == 200, body
-        time.sleep(1.5)
-        code, body = req(
-            "POST",
-            "/channels/vox/effects/e3/action",
-            json.dumps({"action": "record-stop"}).encode(),
-        )
-        print("record-stop:", code, body[:300])
-        assert code == 200, body
-        stats = json.loads(body)
-        assert stats["frames"] > 20_000, stats
-        assert os.path.isfile(WAV)
-        size = os.path.getsize(WAV)
-        exp = 44 + stats["frames"] * 2 * 2
-        print(f"wav size={size} expected~{exp} frames={stats['frames']}")
-        assert size >= exp - 4096
 
         client.deactivate()
         client.close()

@@ -232,17 +232,19 @@ pub fn manifest_for(uri: &str) -> Option<Value> {
             ],
             "meters": []
         })),
-        crate::state::URI_RECORDER => Some(json!({
-            "uri": uri, "name": "Recorder", "source": "native",
-            "controls": [
-                {"index": 0, "symbol": "record", "label": "Record", "widget": "button",
-                 "default": 0.0},
-                mix_control
-            ],
-            "meters": [
-                {"index": 0, "symbol": "frames", "label": "Frames Written", "min": 0.0, "max": 0.0}
-            ],
-            "actions": ["record-start", "record-stop"]
+        crate::state::URI_SPLIT_MULTICHANNEL => Some(json!({
+            "uri": uri, "name": "Split Multichannel", "source": "native",
+            // Port counts follow the host channel width at graph build,
+            // so the frontend derives them from the channel (dynamicPorts).
+            "audioIn": 0, "audioOut": 0, "dynamicPorts": true,
+            "controls": [mix_control],
+            "meters": []
+        })),
+        crate::state::URI_COMBINE_MULTICHANNEL => Some(json!({
+            "uri": uri, "name": "Combine Multichannel", "source": "native",
+            "audioIn": 0, "audioOut": 0, "dynamicPorts": true,
+            "controls": [mix_control],
+            "meters": []
         })),
         crate::bungee::URI_PITCH => Some(json!({
             "uri": uri, "name": "Pitch Shifter (Bungee)", "source": "native",
@@ -283,7 +285,8 @@ pub fn list_effects_json() -> String {
         URI_FADER,
         URI_PAN,
         URI_SEND,
-        crate::state::URI_RECORDER,
+        crate::state::URI_SPLIT_MULTICHANNEL,
+        crate::state::URI_COMBINE_MULTICHANNEL,
         crate::bungee::URI_PITCH,
     ];
     let mut manifests: Vec<Value> = uris.iter().filter_map(|u| manifest_for(u)).collect();

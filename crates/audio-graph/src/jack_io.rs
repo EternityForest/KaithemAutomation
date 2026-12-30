@@ -19,9 +19,10 @@ use crate::graph::{GraphIoLayout, GNode};
 use crate::state::Preset;
 use jack::{AudioIn, AudioOut, Client, ClientOptions, Control, MidiIn, MidiOut, Port};
 use leyline::{Audio, Io};
+use regex::{Regex, RegexBuilder};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// One generation of JACK ports, in graph layout order. Holds raw
 /// jack_port_t pointers for the audio callback; ownership lives in
@@ -286,6 +287,258 @@ fn desired_ports(preset: &Preset) -> Vec<(String, String, bool)> {
     out
 }
 
+// -- Wildcard `jack/<Client>:*` port ordering and expansion --------------
+//
+// A channel input/output (or send destination) spec may name a whole
+// JACK client as `jack/<Client>:*`. At reconcile/ensure time the
+// client's ports are enumerated, ordered by canonical channel
+// position, and zipped against the engine-side ports in order.
+
+/// Canonical channel-position regexes (case-insensitive), Dolby 7.1
+/// order plus a small heights extension. When several patterns match
+/// a port name, the longest pattern wins, so e.g. `surround_left`
+/// (SL=7) beats the plain `left` alias (FL=1).
+const CHANNEL_PATTERNS: &[(u32, &[&str])] = &[
+    (1, &[r"^fl$", r"(?:^|[^a-z])fl(?:[^a-z]|$)", r"front[-\s_]*left", r"left[-\s_]*front", r"^l$", r"left"]),
+    (2, &[r"^fr$", r"(?:^|[^a-z])fr(?:[^a-z]|$)", r"front[-\s_]*right", r"right[-\s_]*front", r"^r$", r"right"]),
+    (3, &[r"^fc$", r"(?:^|[^a-z])fc(?:[^a-z]|$)", r"front[-\s_]*cent[er]+", r"cent[er]+", r"^c$"]),
+    (4, &[r"^lfe$", r"(?:^|[^a-z])lfe(?:[^a-z]|$)", r"lfe", r"subwoofer", r"(?:^|[^a-z])sub(?:[^a-z]|$)", r"^sw$"]),
+    (5, &[r"^bl$", r"(?:^|[^a-z])bl(?:[^a-z]|$)", r"back[-\s_]*left", r"rear[-\s_]*left", r"left[-\s_]*back", r"left[-\s_]*rear"]),
+    (6, &[r"^br$", r"(?:^|[^a-z])br(?:[^a-z]|$)", r"back[-\s_]*right", r"rear[-\s_]*right", r"right[-\s_]*back", r"right[-\s_]*rear"]),
+    (7, &[r"^sl$", r"(?:^|[^a-z])sl(?:[^a-z]|$)", r"side[-\s_]*left", r"surround[-\s_]*left", r"left[-\s_]*side", r"left[-\s_]*surround"]),
+    (8, &[r"^sr$", r"(?:^|[^a-z])sr(?:[^a-z]|$)", r"side[-\s_]*right", r"surround[-\s_]*right", r"right[-\s_]*side", r"right[-\s_]*surround"]),
+    (9, &[r"^tfl$", r"^flh$", r"top[-\s_]*front[-\s_]*left", r"front[-\s_]*height[-\s_]*left"]),
+    (10, &[r"^tfr$", r"^frh$", r"top[-\s_]*front[-\s_]*right", r"front[-\s_]*height[-\s_]*right"]),
+    (11, &[r"^tfc$", r"^fch$", r"top[-\s_]*front[-\s_]*cent[er]+", r"front[-\s_]*height[-\s_]*cent[er]+"]),
+    (12, &[r"^tbl$", r"top[-\s_]*back[-\s_]*left", r"back[-\s_]*height[-\s_]*left", r"rear[-\s_]*height[-\s_]*left"]),
+    (13, &[r"^tbc$", r"top[-\s_]*back[-\s_]*cent[er]+", r"back[-\s_]*height[-\s_]*cent[er]+"]),
+    (14, &[r"^tbr$", r"top[-\s_]*back[-\s_]*right", r"back[-\s_]*height[-\s_]*right", r"rear[-\s_]*height[-\s_]*right"]),
+    (15, &[r"^lfe2$", r"lfe[-\s_]*2"]),
+];
+
+fn channel_patterns() -> &'static Vec<(u32, Regex)> {
+    static PATS: OnceLock<Vec<(u32, Regex)>> = OnceLock::new();
+    PATS.get_or_init(|| {
+        let mut v = Vec::new();
+        for (num, pats) in CHANNEL_PATTERNS {
+            for p in *pats {
+                let re = RegexBuilder::new(p)
+                    .case_insensitive(true)
+                    .build()
+                    .expect("valid channel pattern");
+                v.push((*num, re));
+            }
+        }
+        v
+    })
+}
+
+/// Canonical channel number for a port: Dolby position (1..15) when a
+/// pattern matches, 200+n for purely numeric short names (after named
+/// channels, keeping numeric order), else 255 (unnumbered).
+fn port_channel_number(port: &str) -> u32 {
+    let short = port.rsplit(':').next().unwrap_or(port);
+    // Monitor loopback ports (e.g. PipeWire device monitors named
+    // `monitor_*`) must never win a numbered slot — they would
+    // otherwise match the channel regexes (`monitor_FL` contains an
+    // FL token). Keep them available, but unnumbered (255).
+    if matches!(short.get(..7), Some(p) if p.eq_ignore_ascii_case("monitor")) {
+        return 255;
+    }
+    if !short.is_empty() && short.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(n) = short.parse::<u32>() {
+            return 200 + n;
+        }
+    }
+    let mut best: Option<(usize, u32)> = None;
+    for (num, re) in channel_patterns() {
+        if re.is_match(short) {
+            let len = re.as_str().len();
+            let replace = match best {
+                None => true,
+                Some((bl, bn)) => len > bl || (len == bl && *num < bn),
+            };
+            if replace {
+                best = Some((len, *num));
+            }
+        }
+    }
+    best.map(|(_, n)| n).unwrap_or(255)
+}
+
+/// Order ports by canonical channel position: alphabetical baseline,
+/// then a stable sort by channel number (unnumbered ports, number
+/// 255, keep alphabetical order at the end).
+pub fn order_ports(mut ports: Vec<String>) -> Vec<String> {
+    ports.sort();
+    ports.sort_by_key(|p| port_channel_number(p));
+    ports
+}
+
+/// Client name when a (jack/-stripped) spec is a `ClientName:*`
+/// wildcard, else None.
+fn wildcard_client(spec: &str) -> Option<&str> {
+    spec.strip_suffix(":*").filter(|c| !c.is_empty())
+}
+
+/// All of `client`'s ports from a full port list, excluding ports
+/// owned by this engine (intra-board routing belongs to the graph).
+fn client_ports(
+    all: &[String],
+    client: &str,
+    own: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    all.iter()
+        .filter(|p| p.split(':').next() == Some(client) && !own.contains(*p))
+        .cloned()
+        .collect()
+}
+
+/// Zip sources to destinations in order, stopping at the shorter
+/// list. When `broadcast_single` is set (wildcard specs) and one
+/// side has exactly one port, that port connects to every port on
+/// the other side: sources sum down into a mono sink, and a mono
+/// source fans out to all destinations.
+fn zip_pairs(
+    srcs: &[String],
+    dsts: &[String],
+    broadcast_single: bool,
+) -> Vec<(String, String)> {
+    if broadcast_single && srcs.len() == 1 && dsts.len() > 1 {
+        return dsts
+            .iter()
+            .map(|d| (srcs[0].clone(), d.clone()))
+            .collect();
+    }
+    if broadcast_single && dsts.len() == 1 && srcs.len() > 1 {
+        return srcs
+            .iter()
+            .map(|s| (s.clone(), dsts[0].clone()))
+            .collect();
+    }
+    srcs.iter()
+        .zip(dsts.iter())
+        .map(|(s, d)| (s.clone(), d.clone()))
+        .collect()
+}
+
+/// Build the full (source, destination) JACK connection list for a
+/// preset. `audio_inputs`/`audio_outputs` are all JACK audio port
+/// full names (destinations/sources respectively) used to expand
+/// `jack/<Client>:*` wildcard specs. Pure (no client access) so it
+/// is unit-testable; reconcile() and ensure_connections() share it.
+fn build_pairs(
+    preset: &Preset,
+    names: &HashMap<String, String>,
+    audio_inputs: &[String],
+    audio_outputs: &[String],
+) -> Vec<(String, String)> {
+    let strip = |s: &str| s.strip_prefix("jack/").unwrap_or(s).to_string();
+    let strip_midi = |s: &str| {
+        s.strip_prefix("jack-midi/")
+            .or_else(|| s.strip_prefix("jack/"))
+            .unwrap_or(s)
+            .to_string()
+    };
+    let own: std::collections::HashSet<String> = names.values().cloned().collect();
+    let mut desired: Vec<(String, String)> = Vec::new();
+    for (name, ch) in &preset.channels {
+        if let Some(input) = &ch.input {
+            let spec = strip(input);
+            if let Some(client) = wildcard_client(&spec) {
+                let srcs = order_ports(client_ports(audio_outputs, client, &own));
+                let dsts: Vec<String> = (0..ch.channels as usize)
+                    .filter_map(|i| names.get(&format!("{name}_in_{i}")).cloned())
+                    .collect();
+                desired.extend(zip_pairs(&srcs, &dsts, true));
+            } else {
+                let srcs: Vec<String> = input.split('|').map(strip).collect();
+                for i in 0..ch.channels as usize {
+                    let src = srcs
+                        .get(i)
+                        .or_else(|| srcs.first())
+                        .cloned()
+                        .unwrap_or_default();
+                    if let Some(dst) = names.get(&format!("{name}_in_{i}")) {
+                        desired.push((src, dst.clone()));
+                    }
+                }
+            }
+        }
+        // Channel outputs, expanding any `Client:*` entries in order.
+        let mut dests: Vec<String> = Vec::new();
+        let mut any_wildcard = false;
+        for out in &ch.outputs {
+            let s = strip(out);
+            if let Some(client) = wildcard_client(&s) {
+                any_wildcard = true;
+                dests.extend(order_ports(client_ports(audio_inputs, client, &own)));
+            } else {
+                dests.push(s);
+            }
+        }
+        if !dests.is_empty() {
+            let srcs: Vec<String> = (0..ch.channels as usize)
+                .filter_map(|i| names.get(&format!("{name}_out_{i}")).cloned())
+                .collect();
+            desired.extend(zip_pairs(&srcs, &dests, any_wildcard));
+        }
+        for fx in &ch.effects {
+            if fx.uri == crate::state::URI_SEND {
+                if let Some(dest) = &fx.destination {
+                    let s = strip(dest);
+                    let srcs: Vec<String> = (0..ch.channels as usize)
+                        .filter_map(|i| {
+                            names
+                                .get(&format!("{name}_send_{}_{i}", fx.id))
+                                .cloned()
+                        })
+                        .collect();
+                    if let Some(client) = wildcard_client(&s) {
+                        let dests =
+                            order_ports(client_ports(audio_inputs, client, &own));
+                        desired.extend(zip_pairs(&srcs, &dests, true));
+                    } else {
+                        for src in &srcs {
+                            desired.push((src.clone(), s.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        // Channel MIDI in: external source -> our MidiIn port.
+        if let Some(src) = &ch.midi_input {
+            if let Some(dst) = names.get(src) {
+                desired.push((strip_midi(src), dst.clone()));
+            }
+        }
+        // Per-effect external MIDI sources.
+        for fx in &ch.effects {
+            let mut lift = |addr: &str, names: &HashMap<String, String>| {
+                if let Some(dst) = names.get(addr) {
+                    desired.push((strip_midi(addr), dst.clone()));
+                }
+            };
+            for src in &fx.midi_inputs {
+                lift(src, &names);
+            }
+            for list in fx.midi_routes.values() {
+                for src in list {
+                    lift(src, &names);
+                }
+            }
+        }
+        // Channel MIDI out: our MidiOut -> external dest.
+        if let Some(dest) = &ch.midi_output {
+            let key = crate::state::channel_midi_output(name);
+            if let Some(src) = names.get(&key) {
+                desired.push((src.clone(), strip_midi(dest)));
+            }
+        }
+    }
+    desired
+}
+
 impl JackEngine {
     pub fn start(
         board_name: &str,
@@ -497,77 +750,16 @@ impl JackEngine {
 
     /// Disconnect all of our ports, then connect per preset.
     pub fn reconcile(&self, preset: &Preset) {
-        let strip = |s: &str| s.strip_prefix("jack/").unwrap_or(s).to_string();
-        let strip_midi = |s: &str| {
-            s.strip_prefix("jack-midi/")
-                .or_else(|| s.strip_prefix("jack/"))
-                .unwrap_or(s)
-                .to_string()
-        };
+        let by_kind = list_ports_typed(self.client());
         let names = self.port_names.lock().unwrap();
-        let mut desired: Vec<(String, String)> = Vec::new();
-        for (name, ch) in &preset.channels {
-            if let Some(input) = &ch.input {
-                let srcs: Vec<String> = input.split('|').map(strip).collect();
-                for i in 0..ch.channels as usize {
-                    let src = srcs.get(i).or_else(|| srcs.first()).cloned().unwrap_or_default();
-                    if let Some(dst) = names.get(&format!("{}_in_{}", name, i)) {
-                        desired.push((src, dst.clone()));
-                    }
-                }
-            }
-            for (i, out) in ch.outputs.iter().enumerate() {
-                if let Some(src) = names.get(&format!("{}_out_{}", name, i)) {
-                    desired.push((src.clone(), strip(out)));
-                }
-            }
-            for fx in &ch.effects {
-                if fx.uri == crate::state::URI_SEND {
-                    if let Some(dest) = &fx.destination {
-                        for i in 0..ch.channels as usize {
-                            if let Some(src) =
-                                names.get(&format!("{}_send_{}_{}", name, fx.id, i))
-                            {
-                                desired.push((src.clone(), strip(dest)));
-                            }
-                        }
-                    }
-                }
-            }
-            // Channel MIDI in: external source -> our MidiIn port.
-            if let Some(src) = &ch.midi_input {
-                if let Some(dst) = names.get(src) {
-                    desired.push((strip_midi(src), dst.clone()));
-                }
-            }
-            // Per-effect external MIDI sources.
-            for fx in &ch.effects {
-                let mut lift = |addr: &str, names: &HashMap<String, String>| {
-                    if let Some(dst) = names.get(addr) {
-                        desired.push((strip_midi(addr), dst.clone()));
-                    }
-                };
-                for src in &fx.midi_inputs {
-                    lift(src, &names);
-                }
-                for list in fx.midi_routes.values() {
-                    for src in list {
-                        lift(src, &names);
-                    }
-                }
-            }
-            // Channel MIDI out: our MidiOut -> external dest.
-            if let Some(dest) = &ch.midi_output {
-                let key = crate::state::channel_midi_output(name);
-                if let Some(src) = names.get(&key) {
-                    desired.push((src.clone(), strip_midi(dest)));
-                }
-            }
-        }
-        drop(names);
-
-        let names = self.port_names.lock().unwrap();
-        let own: std::collections::HashSet<String> = names.values().cloned().collect();
+        let desired = build_pairs(
+            preset,
+            &names,
+            &by_kind.audio_inputs,
+            &by_kind.audio_outputs,
+        );
+        let own: std::collections::HashSet<String> =
+            names.values().cloned().collect();
         for full in names.values() {
             if let Some(port) = self.client().port_by_name(full) {
                 if let Ok(conns) = port.get_connections() {
@@ -596,71 +788,22 @@ impl JackEngine {
     /// disconnecting anything (called periodically so devices
     /// that appear later get wired within ~1 s).
     pub fn ensure_connections(&self, preset: &Preset) {
-        let strip = |s: &str| s.strip_prefix("jack/").unwrap_or(s).to_string();
-        let strip_midi = |s: &str| {
-            s.strip_prefix("jack-midi/")
-                .or_else(|| s.strip_prefix("jack/"))
-                .unwrap_or(s)
-                .to_string()
-        };
+        let by_kind = list_ports_typed(self.client());
         let names = self.port_names.lock().unwrap();
-        let own: std::collections::HashSet<String> = names.values().cloned().collect();
-        let mut pairs: Vec<(String, String)> = Vec::new();
-        for (name, ch) in &preset.channels {
-            if let Some(input) = &ch.input {
-                let srcs: Vec<String> = input.split('|').map(strip).collect();
-                for i in 0..ch.channels as usize {
-                    let src = srcs.get(i).or_else(|| srcs.first()).cloned().unwrap_or_default();
-                    if let Some(dst) = names.get(&format!("{}_in_{}", name, i)) {
-                        pairs.push((src, dst.clone()));
-                    }
-                }
-            }
-            for (i, out) in ch.outputs.iter().enumerate() {
-                if let Some(src) = names.get(&format!("{}_out_{}", name, i)) {
-                    pairs.push((src.clone(), strip(out)));
-                }
-            }
-            for fx in &ch.effects {
-                if fx.uri == crate::state::URI_SEND {
-                    if let Some(dest) = &fx.destination {
-                        for i in 0..ch.channels as usize {
-                            if let Some(src) =
-                                names.get(&format!("{}_send_{}_{}", name, fx.id, i))
-                            {
-                                pairs.push((src.clone(), strip(dest)));
-                            }
-                        }
-                    }
-                }
-                for src in &fx.midi_inputs {
-                    if let Some(dst) = names.get(src) {
-                        pairs.push((strip_midi(src), dst.clone()));
-                    }
-                }
-                for list in fx.midi_routes.values() {
-                    for src in list {
-                        if let Some(dst) = names.get(src) {
-                            pairs.push((strip_midi(src), dst.clone()));
-                        }
-                    }
-                }
-            }
-            if let Some(src) = &ch.midi_input {
-                if let Some(dst) = names.get(src) {
-                    pairs.push((strip_midi(src), dst.clone()));
-                }
-            }
-            if let Some(dest) = &ch.midi_output {
-                let key = crate::state::channel_midi_output(name);
-                if let Some(src) = names.get(&key) {
-                    pairs.push((src.clone(), strip_midi(dest)));
-                }
-            }
-        }
+        let own: std::collections::HashSet<String> =
+            names.values().cloned().collect();
+        let pairs = build_pairs(
+            preset,
+            &names,
+            &by_kind.audio_inputs,
+            &by_kind.audio_outputs,
+        );
         drop(names);
         for (src, dst) in pairs {
-            if src.is_empty() || dst.is_empty() || (own.contains(&src) && own.contains(&dst)) {
+            if src.is_empty()
+                || dst.is_empty()
+                || (own.contains(&src) && own.contains(&dst))
+            {
                 continue;
             }
             // Already connected? connect is idempotent-enough:
@@ -724,4 +867,190 @@ pub fn list_ports(client: &Client) -> (Vec<String>, Vec<String>) {
     let inputs = client.ports(None, None, jack::PortFlags::IS_INPUT);
     let outputs = client.ports(None, None, jack::PortFlags::IS_OUTPUT);
     (inputs, outputs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{ChannelState, EffectState, Preset};
+
+    fn strs(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn order_ports_dolby_and_longest_match() {
+        // Registration/listing order must not matter.
+        let got = order_ports(strs(&[
+            "Dev:surround_right",
+            "Dev:FR",
+            "Dev:LFE",
+            "Dev:surround_left",
+            "Dev:FL",
+            "Dev:center",
+        ]));
+        assert_eq!(
+            got,
+            strs(&[
+                "Dev:FL",
+                "Dev:FR",
+                "Dev:center",
+                "Dev:LFE",
+                "Dev:surround_left",
+                "Dev:surround_right",
+            ])
+        );
+        // Longest match: surround_left is SL (7), not FL via plain "left".
+        assert_eq!(port_channel_number("Dev:surround_left"), 7);
+        assert_eq!(port_channel_number("Dev:front_left"), 1);
+        assert_eq!(port_channel_number("Dev:Front Right"), 2);
+        assert_eq!(port_channel_number("Dev:rear-left"), 5);
+        // Case-insensitive.
+        assert_eq!(port_channel_number("Dev:fl"), 1);
+        // Monitor loopback ports are never numbered, even when their
+        // names contain channel tokens.
+        assert_eq!(port_channel_number("Dev:monitor_FL"), 255);
+        assert_eq!(port_channel_number("Dev:Monitor_left"), 255);
+        let got = order_ports(strs(&["Dev:monitor_FL", "Dev:FR", "Dev:aaa", "Dev:FL"]));
+        assert_eq!(
+            got,
+            strs(&["Dev:FL", "Dev:FR", "Dev:aaa", "Dev:monitor_FL"])
+        );
+    }
+
+    #[test]
+    fn order_ports_numeric_then_unnumbered_alpha() {
+        let got = order_ports(strs(&["D:10", "D:zzz", "D:2", "D:aaa", "D:1"]));
+        assert_eq!(got, strs(&["D:1", "D:2", "D:10", "D:aaa", "D:zzz"]));
+        // Stable for ties on the same canonical channel: alphabetical.
+        let got = order_ports(strs(&["D:front_left", "D:FL"]));
+        assert_eq!(got, strs(&["D:FL", "D:front_left"]));
+    }
+
+    fn chan(channels: u8, input: Option<&str>, outputs: &[&str]) -> ChannelState {
+        ChannelState {
+            channels,
+            input: input.map(|s| s.to_string()),
+            outputs: strs(outputs),
+            effects: Vec::<EffectState>::new(),
+            midi_input: None,
+            midi_output: None,
+            fader_db: 0.0,
+        }
+    }
+
+    fn names_map(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn wildcard_input_zips_stereo_and_sums_mono() {
+        let names = names_map(&[
+            ("vox_in_0", "Board:vox_in:0"),
+            ("vox_in_1", "Board:vox_in:1"),
+        ]);
+        let outs = strs(&["wild:FR", "other:x", "wild:FL", "Board:vox_out:0"]);
+        let mut preset = Preset::default();
+        preset
+            .channels
+            .insert("vox".into(), chan(2, Some("jack/wild:*"), &[]));
+        let pairs = build_pairs(&preset, &names, &[], &outs);
+        assert_eq!(
+            pairs,
+            vec![
+                ("wild:FL".to_string(), "Board:vox_in:0".to_string()),
+                ("wild:FR".to_string(), "Board:vox_in:1".to_string()),
+            ]
+        );
+        // Mono: all client ports sum into the single input.
+        let mut preset = Preset::default();
+        preset
+            .channels
+            .insert("vox".into(), chan(1, Some("jack/wild:*"), &[]));
+        let pairs = build_pairs(&preset, &names, &[], &outs);
+        assert_eq!(
+            pairs,
+            vec![
+                ("wild:FL".to_string(), "Board:vox_in:0".to_string()),
+                ("wild:FR".to_string(), "Board:vox_in:0".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn wildcard_output_zips_and_fans_out_mono() {
+        let names = names_map(&[
+            ("vox_out_0", "Board:vox_out:0"),
+            ("vox_out_1", "Board:vox_out:1"),
+        ]);
+        let ins = strs(&["sink:FR", "sink:FL", "other:y"]);
+        let mut preset = Preset::default();
+        preset
+            .channels
+            .insert("vox".into(), chan(2, None, &["jack/sink:*"]));
+        let pairs = build_pairs(&preset, &names, &ins, &[]);
+        assert_eq!(
+            pairs,
+            vec![
+                ("Board:vox_out:0".to_string(), "sink:FL".to_string()),
+                ("Board:vox_out:1".to_string(), "sink:FR".to_string()),
+            ]
+        );
+        // Mono channel output fans out to all wildcard destinations.
+        let mut preset = Preset::default();
+        preset
+            .channels
+            .insert("vox".into(), chan(1, None, &["jack/sink:*"]));
+        let pairs = build_pairs(&preset, &names, &ins, &[]);
+        assert_eq!(
+            pairs,
+            vec![
+                ("Board:vox_out:0".to_string(), "sink:FL".to_string()),
+                ("Board:vox_out:0".to_string(), "sink:FR".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn legacy_explicit_specs_unchanged() {
+        let names = names_map(&[
+            ("vox_in_0", "Board:vox_in:0"),
+            ("vox_in_1", "Board:vox_in:1"),
+            ("vox_out_0", "Board:vox_out:0"),
+            ("vox_out_1", "Board:vox_out:1"),
+        ]);
+        let mut preset = Preset::default();
+        preset.channels.insert(
+            "vox".into(),
+            chan(2, Some("jack/A:a|jack/A:b"), &["jack/Dev:playback_1"]),
+        );
+        let pairs = build_pairs(&preset, &names, &[], &[]);
+        assert_eq!(
+            pairs,
+            vec![
+                ("A:a".to_string(), "Board:vox_in:0".to_string()),
+                ("A:b".to_string(), "Board:vox_in:1".to_string()),
+                (
+                    "Board:vox_out:0".to_string(),
+                    "Dev:playback_1".to_string()
+                ),
+            ]
+        );
+        // Legacy mono-duplication for a single explicit input.
+        let mut preset = Preset::default();
+        preset
+            .channels
+            .insert("vox".into(), chan(2, Some("jack/A:a"), &[]));
+        let pairs = build_pairs(&preset, &names, &[], &[]);
+        assert_eq!(
+            pairs,
+            vec![
+                ("A:a".to_string(), "Board:vox_in:0".to_string()),
+                ("A:a".to_string(), "Board:vox_in:1".to_string()),
+            ]
+        );
+    }
 }

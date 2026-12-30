@@ -61,6 +61,7 @@ interface Manifest {
   audioOut?: number;
   midiIn?: number;
   midiOut?: number;
+  dynamicPorts?: boolean;
   audioInputs?: ManifestAudioPort[];
   audioOutputs?: ManifestAudioPort[];
   midiInputs?: ManifestAudioPort[];
@@ -90,8 +91,37 @@ interface ChannelState {
   effects: EffectState[];
   fader_db: number;
 }
+interface RecorderState {
+  channels: number;
+  individual_ports: boolean;
+  inputs: string[];
+  input_routes?: Record<string, string[]>;
+  format: string;
+  bitrate_kbps: number;
+  vbr: boolean;
+  split_minutes: number;
+  target_module: string;
+}
+interface RecorderSegment {
+  path: string;
+  frames: number;
+  startEpochMs?: number;
+}
+interface RecorderStatusInfo {
+  recording: boolean;
+  framesWritten: number;
+  droppedBlocks: number;
+  currentPath?: string | null;
+  segments?: RecorderSegment[];
+  error?: string | null;
+  startedWall?: number;
+  startedEpochMs?: number | null;
+  sampleRate: number;
+  channels: number;
+}
 interface Preset {
   channels: Record<string, ChannelState>;
+  recorders?: Record<string, RecorderState>;
 }
 
 interface ScanStatus {
@@ -166,6 +196,13 @@ export class MixerApp extends LitElement {
   private fxSearch = '';
   private addFxFor: string | null = null;
   private newChannelName = '';
+  private newRecorderName = '';
+  private modules: string[] = [];
+  private boardModule = '';
+  private recorderStatuses = new Map<string, RecorderStatusInfo>();
+  private recorderBusy = new Set<string>();
+  private recorderPollTimer: ReturnType<typeof globalThis.setInterval> | null =
+    null;
   private newPresetName = '';
   private recordStatus = '';
   private lastError = '';
@@ -179,6 +216,8 @@ export class MixerApp extends LitElement {
     | { kind: 'channel-outputs'; channel: string }
     | { kind: 'channel-midi-output'; channel: string }
     | { kind: 'send-dest'; channel: string; effectId: string }
+    | { kind: 'recorder-inputs'; recorder: string }
+    | { kind: 'recorder-input-port'; recorder: string; port: number }
     | null = null;
   private popoverOpen = false;
   private api: ApiWidgetLike | null = null;
@@ -200,6 +239,10 @@ export class MixerApp extends LitElement {
   }
 
   override disconnectedCallback(): void {
+    if (this.recorderPollTimer) {
+      clearInterval(this.recorderPollTimer);
+      this.recorderPollTimer = null;
+    }
     for (const m of this.monitors.values()) {
       if (m.renewTimer) clearInterval(m.renewTimer);
       this.closeDecoder(m);
@@ -256,6 +299,17 @@ export class MixerApp extends LitElement {
       console.error('mixer app init failed', error);
     }
     await this.refreshAll();
+    try {
+      const mods = await this.rest<{
+        modules: string[];
+        boardModule: string;
+      }>('GET', '/modules');
+      this.modules = mods.modules ?? [];
+      this.boardModule = mods.boardModule ?? '';
+    } catch (error) {
+      console.error('recorder modules fetch failed', error);
+    }
+    void this.pollRecorders();
     this.ready = true;
     this.requestUpdate();
   }
@@ -342,6 +396,11 @@ export class MixerApp extends LitElement {
 
         break;
       }
+      case 'recorderStatus': {
+        void this.pollRecorders();
+
+        break;
+      }
       // No default
     }
   }
@@ -361,6 +420,9 @@ export class MixerApp extends LitElement {
           this.rest<PortsResponse>('GET', '/ports'),
         ]);
         this.preset = preset;
+        for (const name of [...this.recorderStatuses.keys()]) {
+          if (!preset.recorders?.[name]) this.recorderStatuses.delete(name);
+        }
         this.portsIn = ports.audioInputs ?? ports.inputs ?? [];
         this.portsOut = ports.audioOutputs ?? ports.outputs ?? [];
         this.midiPortsIn = ports.midiInputs ?? [];
@@ -713,7 +775,25 @@ export class MixerApp extends LitElement {
 
   // -- routing ------------------------------------------------------------
 
-  private sourceGroups(): RoutingSourceGroup[] {
+  /** This board's own JACK client name (the engine sanitizes the
+   * resource name the same way when naming its client). */
+  private ownJackClient(): string {
+    return (this.boardname || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  }
+
+  /** `Client:*` whole-client wildcard items for a JACK port list.
+   * The engine expands these against the client's live ports,
+   * ordered by canonical channel position (FL, FR, FC, LFE, ...). */
+  private jackWildcardItems(
+    ports: string[]
+  ): { address: string; label: string }[] {
+    const clients = [...new Set(ports.map((p) => p.split(':')[0]))].sort();
+    return clients
+      .filter((c) => c !== this.ownJackClient())
+      .map((c) => ({ address: `jack/${c}:*`, label: `${c}:*` }));
+  }
+
+  private sourceGroups(includeJack = true): RoutingSourceGroup[] {
     const groups: RoutingSourceGroup[] = [];
     const internal: { address: string; label: string }[] = [];
     for (const [name, ch] of Object.entries(this.preset.channels)) {
@@ -722,10 +802,21 @@ export class MixerApp extends LitElement {
         label: `${name} input`,
       });
       for (const fx of ch.effects) {
+        const fxLabel = `${name}: ${this.manifests.get(fx.uri)?.name ?? fx.uri}`;
         internal.push({
           address: `channel/${name}/effect/${fx.id}`,
-          label: `${name}: ${this.manifests.get(fx.uri)?.name ?? fx.uri}`,
+          label: fxLabel,
         });
+        if (fx.uri === 'builtin:split-multichannel') {
+          // Mono taps: out1 = Ch 1, out2 = Ch 2, ... (out0 is the
+          // combined passthrough, i.e. the bare address above).
+          for (let i = 0; i < ch.channels; i++) {
+            internal.push({
+              address: `channel/${name}/effect/${fx.id}/out${i + 1}`,
+              label: `${fxLabel} — Ch ${i + 1}`,
+            });
+          }
+        }
       }
       internal.push({
         address: `channel/${name}/output`,
@@ -733,7 +824,7 @@ export class MixerApp extends LitElement {
       });
     }
     if (internal.length > 0) groups.push({ label: 'Mixer', items: internal });
-    if (this.portsOut.length > 0) {
+    if (includeJack && this.portsOut.length > 0) {
       groups.push({
         label: 'JACK sources',
         items: this.portsOut.map((p) => ({ address: `jack/${p}`, label: p })),
@@ -743,7 +834,11 @@ export class MixerApp extends LitElement {
   }
 
   private jackOutputGroups(): RoutingSourceGroup[] {
+    const wild = this.jackWildcardItems(this.portsIn);
     return [
+      ...(wild.length > 0
+        ? [{ label: 'JACK destinations (whole client)', items: wild }]
+        : []),
       {
         label: 'JACK destinations',
         items: this.portsIn.map((p) => ({ address: `jack/${p}`, label: p })),
@@ -836,6 +931,16 @@ export class MixerApp extends LitElement {
           fx.midi_output = output;
         }
       });
+    } else if (t.kind === 'recorder-input-port') {
+      await this.mutatePreset((p) => {
+        const rec = p.recorders?.[t.recorder];
+        if (rec) {
+          rec.input_routes = {
+            ...(rec.input_routes ?? {}),
+            [String(t.port)]: routes['0'] ?? [],
+          };
+        }
+      });
     }
     this.routeTarget = null;
   }
@@ -906,6 +1011,27 @@ export class MixerApp extends LitElement {
             (e) => e.id === t.effectId
           );
           if (fx) fx.destination = first?.replace(/^jack\//, '') ?? undefined;
+        });
+
+        break;
+      }
+      case 'recorder-inputs': {
+        await this.mutatePreset((p) => {
+          const rec = p.recorders?.[t.recorder];
+          if (rec) rec.inputs = addresses;
+        });
+
+        break;
+      }
+      case 'recorder-input-port': {
+        await this.mutatePreset((p) => {
+          const rec = p.recorders?.[t.recorder];
+          if (rec) {
+            rec.input_routes = {
+              ...(rec.input_routes ?? {}),
+              [String(t.port)]: addresses,
+            };
+          }
         });
 
         break;
@@ -983,28 +1109,19 @@ export class MixerApp extends LitElement {
       </tr>`;
     }
     if (c.widget === 'button') {
-      const isRecorder = fx.uri === 'builtin:recorder';
       return html`<tr data-testid="${rowId}">
         <td>${c.label}</td>
         <td>
-          ${isRecorder
-            ? html`<button
-                @click="${() => void this.recorderToggle(channel, fx.id)}"
-              >
-                ${this.recordStatus === 'recording'
-                  ? 'Stop recording'
-                  : 'Start recording'}
-              </button>`
-            : html`<button
-                @pointerdown="${() =>
-                  void this.setParams({ [`${addrBase}/${c.symbol}`]: 1 })}"
-                @pointerup="${() =>
-                  void this.setParams({ [`${addrBase}/${c.symbol}`]: 0 })}"
-                @pointerleave="${() =>
-                  void this.setParams({ [`${addrBase}/${c.symbol}`]: 0 })}"
-              >
-                ${c.label}
-              </button>`}
+          <button
+            @pointerdown="${() =>
+              void this.setParams({ [`${addrBase}/${c.symbol}`]: 1 })}"
+            @pointerup="${() =>
+              void this.setParams({ [`${addrBase}/${c.symbol}`]: 0 })}"
+            @pointerleave="${() =>
+              void this.setParams({ [`${addrBase}/${c.symbol}`]: 0 })}"
+          >
+            ${c.label}
+          </button>
         </td>
         <td></td>
       </tr>`;
@@ -1071,23 +1188,6 @@ export class MixerApp extends LitElement {
           : value.toFixed(c.step && c.step < 1 ? 2 : 1)}
       </td>
     </tr>`;
-  }
-
-  private async recorderToggle(channel: string, fxId: string): Promise<void> {
-    const action =
-      this.recordStatus === 'recording' ? 'record-stop' : 'record-start';
-    try {
-      const resp = await this.rest<{ ok: boolean; path?: string }>(
-        'POST',
-        `/channels/${encodeURIComponent(channel)}/effects/${encodeURIComponent(fxId)}/action`,
-        { action }
-      );
-      this.recordStatus = action === 'record-start' ? 'recording' : 'off';
-      if (resp.path) this.recordStatus = `${this.recordStatus}: ${resp.path}`;
-    } catch (error) {
-      this.recordStatus = `error: ${String(error)}`;
-    }
-    this.requestUpdate();
   }
 
   private renderEffect(
@@ -1262,6 +1362,423 @@ export class MixerApp extends LitElement {
     }
   }
 
+  // -- recorders ---------------------------------------------------------
+  // Top-level preset objects rendered as columns after the channels.
+  // Config edits mutate the whole preset (structural, engine rebuild);
+  // start/stop/status go through the Python supervisor routes, which
+  // resolve the target module directory and proxy the Rust engine.
+
+  private async addRecorder(): Promise<void> {
+    const name = this.newRecorderName.trim();
+    if (!name) return;
+    try {
+      await this.rest('POST', '/recorders', { name, channels: 2 });
+      this.newRecorderName = '';
+      await this.refreshAll();
+      void this.pollRecorders();
+    } catch (error) {
+      console.error('add recorder failed', error);
+      this.lastError = `Add recorder failed: ${String(error)}`;
+      this.requestUpdate();
+    }
+  }
+
+  private async deleteRecorder(name: string): Promise<void> {
+    try {
+      await this.rest(
+        'DELETE',
+        `/recorders/${encodeURIComponent(name)}`
+      );
+      this.recorderStatuses.delete(name);
+      await this.refreshAll();
+    } catch (error) {
+      console.error('delete recorder failed', error);
+      this.lastError = `Delete recorder failed: ${String(error)}`;
+      this.requestUpdate();
+    }
+  }
+
+  private async setRecorder(
+    name: string,
+    patch: Partial<RecorderState>
+  ): Promise<void> {
+    await this.mutatePreset((p) => {
+      const rec = p.recorders?.[name];
+      if (rec) Object.assign(rec, patch);
+    });
+  }
+
+  private ensureRecorderPolling(): void {
+    if (this.recorderPollTimer) return;
+    this.recorderPollTimer = globalThis.setInterval(() => {
+      void this.pollRecorders();
+    }, 500);
+  }
+
+  private async pollRecorders(): Promise<void> {
+    const names = Object.keys(this.preset.recorders ?? {});
+    let anyRecording = false;
+    let fetched = false;
+    for (const name of names) {
+      try {
+        const st = await this.rest<RecorderStatusInfo>(
+          'GET',
+          `/recorders/${encodeURIComponent(name)}/status`
+        );
+        this.recorderStatuses.set(name, st);
+        fetched = true;
+        if (st.recording) anyRecording = true;
+      } catch {
+        // Engine restarting or recorder just deleted; keep last state.
+      }
+    }
+    if (anyRecording) {
+      this.ensureRecorderPolling();
+    } else if (this.recorderPollTimer) {
+      clearInterval(this.recorderPollTimer);
+      this.recorderPollTimer = null;
+    }
+    if (fetched || anyRecording) this.requestUpdate();
+  }
+
+  private async recorderToggle(name: string): Promise<void> {
+    if (this.recorderBusy.has(name)) return;
+    const recording = this.recorderStatuses.get(name)?.recording ?? false;
+    this.recorderBusy.add(name);
+    this.requestUpdate();
+    try {
+      await this.rest(
+        'POST',
+        `/recorders/${encodeURIComponent(name)}/${recording ? 'stop' : 'start'}`,
+        {}
+      );
+      this.lastError = '';
+    } catch (error) {
+      console.error('recorder toggle failed', error);
+      this.lastError = `Recorder failed: ${String(error)}`;
+    } finally {
+      this.recorderBusy.delete(name);
+    }
+    await this.pollRecorders();
+  }
+
+  private fmtClock(totalSeconds: number): string {
+    const s = Math.max(0, Math.floor(totalSeconds));
+    const hh = String(Math.floor(s / 3600)).padStart(2, '0');
+    const mm = String(Math.floor((s / 60) % 60)).padStart(2, '0');
+    const ss = String(s % 60).padStart(2, '0');
+    return `${hh}:${mm}:${ss}`;
+  }
+
+  private recorderElapsed(st: RecorderStatusInfo): number {
+    if (st.framesWritten > 0 && st.sampleRate > 0) {
+      return st.framesWritten / st.sampleRate;
+    }
+    if (st.startedWall) {
+      return Math.max(0, Date.now() / 1000 - st.startedWall);
+    }
+    return 0;
+  }
+
+  private addressLabel(addr: string): string {
+    for (const group of this.sourceGroups()) {
+      const hit = group.items.find((i) => i.address === addr);
+      if (hit) return hit.label;
+    }
+    return addr.replace(/^channel\//, '').replace(/^jack\//, '');
+  }
+
+  private addrListLabel(addrs?: string[]): string {
+    return addrs?.length
+      ? addrs.map((a) => this.addressLabel(a)).join(', ')
+      : '(none)';
+  }
+
+  private renderRecorder(name: string, rec: RecorderState): TemplateResult {
+    const st = this.recorderStatuses.get(name);
+    const recording = st?.recording ?? false;
+    const busy = this.recorderBusy.has(name);
+    const isWav = rec.format === 'wav_bwf';
+    const bitrates = [
+      ...new Set([rec.bitrate_kbps, 64, 96, 128, 160, 192, 256, 320]),
+    ].sort((a, b) => a - b);
+    const moduleOptions =
+      this.modules.length > 0
+        ? this.modules
+        : this.boardModule
+          ? [this.boardModule]
+          : [];
+    const targetModule = rec.target_module || this.boardModule;
+    const segmentCount = st?.segments?.length ?? 0;
+    const currentBase = st?.currentPath
+      ? (st.currentPath.split(/[\\/]/).pop() ?? st.currentPath)
+      : '';
+    const portRouteLabel = (port: number): string =>
+      this.addrListLabel(
+        rec.input_routes?.[String(port)] ??
+          (rec.inputs?.[port] ? [rec.inputs[port]] : [])
+      );
+    return html`<div
+      data-testid="${`recorder-box-${name}`}"
+      class="card mixer-channel mixer-recorder"
+    >
+      <div class="mixer-channel-head tool-bar">
+        <p>
+          <strong>${name}</strong>
+          <small>Recorder</small>
+        </p>
+        ${recording
+          ? html`<span class="mixer-rec-status"
+              >● REC
+              <span
+                class="numval"
+                data-testid="${`recorder-clock-${name}`}"
+                >${this.fmtClock(
+                  this.recorderElapsed(
+                    st ?? ({} as RecorderStatusInfo)
+                  )
+                )}</span
+              ></span
+            >`
+          : html`<p><small>idle</small></p>`}
+        <button
+          data-testid="${`recorder-toggle-${name}`}"
+          ?disabled="${busy}"
+          @click="${() => void this.recorderToggle(name)}"
+        >
+          ${busy ? '…' : recording ? '■ Stop' : '● Record'}
+        </button>
+        <button
+          data-testid="${`delete-recorder-${name}`}"
+          ?disabled="${recording}"
+          title="${recording
+            ? 'Stop the recording first'
+            : 'Delete recorder'}"
+          @click="${() => {
+            this.askConfirm(
+              'Delete recorder?',
+              `Delete recorder “${name}”? Recorded files are kept. This cannot be undone.`,
+              () => void this.deleteRecorder(name)
+            );
+          }}"
+        >
+          Delete
+        </button>
+      </div>
+
+      <div class="mixer-recorder-config">
+        <label>
+          Format
+          <select
+            data-testid="${`recorder-format-${name}`}"
+            ?disabled="${recording}"
+            @change="${(e: Event) => {
+              const sel = e.target as HTMLSelectElement;
+              void this.setRecorder(name, { format: sel.value });
+            }}"
+          >
+            <option value="opus_mp4" ?selected="${rec.format === 'opus_mp4'}">
+              Opus MP4 (default)
+            </option>
+            <option value="ogg_opus" ?selected="${rec.format === 'ogg_opus'}">
+              Ogg/Opus
+            </option>
+            <option value="mp3" ?selected="${rec.format === 'mp3'}">MP3</option>
+            <option value="wav_bwf" ?selected="${rec.format === 'wav_bwf'}">
+              WAV/BWF
+            </option>
+          </select>
+        </label>
+        <label>
+          Bitrate
+          <select
+            data-testid="${`recorder-bitrate-${name}`}"
+            ?disabled="${recording || isWav}"
+            @change="${(e: Event) => {
+              const sel = e.target as HTMLSelectElement;
+              void this.setRecorder(name, {
+                bitrate_kbps: Number(sel.value),
+              });
+            }}"
+          >
+            ${bitrates.map(
+              (b) =>
+                html`<option
+                  value="${b}"
+                  ?selected="${b === rec.bitrate_kbps}"
+                >
+                  ${b} kbps
+                </option>`
+            )}
+          </select>
+        </label>
+        <label class="line">
+          <input
+            type="checkbox"
+            class="toggle"
+            data-testid="${`recorder-vbr-${name}`}"
+            ?checked="${rec.vbr}"
+            ?disabled="${recording || isWav}"
+            @change="${(e: Event) => {
+              const cb = e.target as HTMLInputElement;
+              void this.setRecorder(name, { vbr: cb.checked });
+            }}"
+          />
+          VBR (else CBR)
+        </label>
+        <label>
+          Channels
+          <select
+            data-testid="${`recorder-channels-${name}`}"
+            ?disabled="${recording}"
+            @change="${(e: Event) => {
+              const sel = e.target as HTMLSelectElement;
+              void this.setRecorder(name, {
+                channels: Number(sel.value),
+              });
+            }}"
+          >
+            ${[...new Set([rec.channels, 1, 2, 4, 6, 8])]
+              .sort((a, b) => a - b)
+              .map(
+              (n) =>
+                html`<option
+                  value="${n}"
+                  ?selected="${n === rec.channels}"
+                >
+                  ${n}
+                </option>`
+            )}
+          </select>
+        </label>
+        <label class="line">
+          <input
+            type="checkbox"
+            class="toggle"
+            data-testid="${`recorder-individual-${name}`}"
+            ?checked="${rec.individual_ports}"
+            ?disabled="${recording}"
+            @change="${(e: Event) => {
+              const cb = e.target as HTMLInputElement;
+              void this.setRecorder(name, {
+                individual_ports: cb.checked,
+              });
+            }}"
+          />
+          Individual input ports
+        </label>
+        <label>
+          Save in module
+          <select
+            data-testid="${`recorder-module-${name}`}"
+            ?disabled="${recording || moduleOptions.length === 0}"
+            @change="${(e: Event) => {
+              const sel = e.target as HTMLSelectElement;
+              void this.setRecorder(name, { target_module: sel.value });
+            }}"
+          >
+            ${moduleOptions.map(
+              (m) =>
+                html`<option
+                  value="${m}"
+                  ?selected="${m === targetModule}"
+                >
+                  ${m}
+                </option>`
+            )}
+          </select>
+        </label>
+        <label>
+          Split files
+          <select
+            data-testid="${`recorder-split-${name}`}"
+            ?disabled="${recording}"
+            @change="${(e: Event) => {
+              const sel = e.target as HTMLSelectElement;
+              void this.setRecorder(name, {
+                split_minutes: Number(sel.value),
+              });
+            }}"
+          >
+            ${![0, 10, 30, 60, 120, 240].includes(rec.split_minutes)
+              ? html`<option
+                  value="${rec.split_minutes}"
+                  selected
+                >
+                  ${rec.split_minutes} min
+                </option>`
+              : nothing}
+            ${[
+              [0, 'Off'],
+              [10, '10 min'],
+              [30, '30 min'],
+              [60, '1 h'],
+              [120, '2 h'],
+              [240, '4 h'],
+            ].map(
+              ([mins, label]) =>
+                html`<option
+                  value="${mins}"
+                  ?selected="${mins === rec.split_minutes}"
+                >
+                  ${label}
+                </option>`
+            )}
+          </select>
+        </label>
+      </div>
+
+      <div class="mixer-recorder-routes">
+        ${rec.individual_ports
+          ? Array.from({ length: rec.channels }, (_, port) => port).map(
+              (port) =>
+                html`<button
+                  data-testid="${`recorder-route-${name}-${port}`}"
+                  title="Route input for channel ${port + 1}"
+                  @click="${() =>
+                    void this.openRouting({
+                      kind: 'recorder-input-port',
+                      recorder: name,
+                      port,
+                    })}"
+                >
+                  Ch ${port + 1}: ${portRouteLabel(port)}
+                </button>`
+            )
+          : html`<button
+              data-testid="${`recorder-route-${name}`}"
+              title="Recorder input sources (summed)"
+              @click="${() =>
+                void this.openRouting({
+                  kind: 'recorder-inputs',
+                  recorder: name,
+                })}"
+            >
+              In: ${this.addrListLabel(rec.inputs)}
+            </button>`}
+      </div>
+
+      ${currentBase
+        ? html`<p
+            class="mixer-recorder-file"
+            title="${st?.currentPath ?? ''}"
+          >
+            ${currentBase}${segmentCount > 1
+              ? ` (${segmentCount} segments)`
+              : ''}
+          </p>`
+        : nothing}
+      ${st && st.droppedBlocks > 0
+        ? html`<p class="mixer-error" role="alert">
+            Dropped ${st.droppedBlocks} audio block(s) while recording
+          </p>`
+        : nothing}
+      ${st?.error
+        ? html`<p class="mixer-error" role="alert">${st.error}</p>`
+        : nothing}
+    </div>`;
+  }
+
   private renderChannel(name: string, ch: ChannelState): TemplateResult {
     const level = this.levels.get(name) ?? -99;
     const status = this.statuses.get(name) ?? '';
@@ -1380,7 +1897,7 @@ export class MixerApp extends LitElement {
             ? ch.midi_output.replace(/^(jack-midi|jack)\//, '')
             : '(none)'}
         </button>
-        <label>
+        <label class="grow">
           Fader
           <smooth-range
             data-testid="channel-fader"
@@ -1579,6 +2096,9 @@ export class MixerApp extends LitElement {
           ${channelNames.map((n) =>
             this.renderChannel(n, this.preset.channels[n])
           )}
+          ${Object.keys(this.preset.recorders ?? {}).map((n) =>
+            this.renderRecorder(n, (this.preset.recorders ?? {})[n])
+          )}
         </div>
 
         <div class="tool-bar">
@@ -1609,6 +2129,24 @@ export class MixerApp extends LitElement {
             <span class="mdi mdi-plus"></span>
             Mono
           </button>
+          <input
+            data-testid="new-recorder-name"
+            type="text"
+            placeholder="New recorder name"
+            .value=${this.newRecorderName}
+            @input="${(e: Event) => {
+              this.newRecorderName = (e.target as HTMLInputElement).value;
+            }}"
+          />
+          <button
+            data-testid="add-recorder"
+            @click="${async () => {
+              await this.addRecorder();
+            }}"
+          >
+            <span class="mdi mdi-plus"></span>
+            Recorder
+          </button>
         </div>
 
         <mixer-routing-popover
@@ -1617,6 +2155,7 @@ export class MixerApp extends LitElement {
           .selected=${this.popoverSelected()}
           .multiple=${this.routeTarget?.kind === 'effect-inputs' ||
           this.routeTarget?.kind === 'effect-midi-inputs' ||
+          this.routeTarget?.kind === 'recorder-inputs' ||
           this.routeTarget?.kind === 'channel-outputs'}
           .title=${this.popoverTitle()}
           .open=${this.popoverOpen}
@@ -1655,6 +2194,19 @@ export class MixerApp extends LitElement {
 
   private popoverTable(): RoutingTable | null {
     const t = this.routeTarget;
+    if (t?.kind === 'recorder-input-port') {
+      const rec = this.preset.recorders?.[t.recorder];
+      if (!rec) return null;
+      const rows = this.sourceGroups(false).flatMap((g) => g.items);
+      const routed = rec.input_routes?.[String(t.port)];
+      const values: Record<string, string[]> = {};
+      if (routed?.length) {
+        values['0'] = routed;
+      } else if (rec.inputs?.[t.port]) {
+        values['0'] = [rec.inputs[t.port]];
+      }
+      return { columns: [`Ch ${t.port + 1}`], rows, values };
+    }
     if (!t || (t.kind !== 'effect-inputs' && t.kind !== 'effect-midi-inputs'))
       return null;
     const ch = this.preset.channels[t.channel];
@@ -1663,6 +2215,31 @@ export class MixerApp extends LitElement {
     const manifest = this.manifests.get(fx.uri);
     const isMidi = t.kind === 'effect-midi-inputs';
     const w = ch.channels;
+    if (!isMidi && fx.uri === 'builtin:split-multichannel') {
+      // Single combined input: the simple source list is the right UI.
+      return null;
+    }
+    if (!isMidi && fx.uri === 'builtin:combine-multichannel') {
+      // One mono input per host channel, combined into the chain.
+      const rows = this.sourceGroups(false).flatMap((g) => g.items);
+      const values: Record<string, string[]> = {};
+      for (let g = 0; g < w; g++) {
+        const routed = fx.input_routes?.[String(g)];
+        if (routed?.length) {
+          values[String(g)] = routed;
+        } else if (g === 0) {
+          values['0'] =
+            fx.inputs.length > 0
+              ? fx.inputs
+              : [this.chainPrev(t.channel, fx.id)];
+        }
+      }
+      return {
+        columns: Array.from({ length: w }, (_, g) => `Ch ${g + 1}`),
+        rows,
+        values,
+      };
+    }
     const audioIn = isMidi ? (manifest?.midiIn ?? 0) : (manifest?.audioIn ?? w);
     const audioOut = isMidi
       ? (manifest?.midiOut ?? 0)
@@ -1698,7 +2275,7 @@ export class MixerApp extends LitElement {
           )
         : undefined;
     const rows = (
-      isMidi ? this.midiSourceGroups() : this.sourceGroups()
+      isMidi ? this.midiSourceGroups() : this.sourceGroups(false)
     ).flatMap((g) => g.items);
     const values: Record<string, string[]> = {};
     for (let g = 0; g < inPorts; g++) {
@@ -1747,10 +2324,24 @@ export class MixerApp extends LitElement {
   private popoverSources(): RoutingSourceGroup[] {
     const t = this.routeTarget;
     if (!t) return [];
-    if (t.kind === 'effect-inputs') return this.sourceGroups();
+    if (
+      t.kind === 'effect-inputs' ||
+      t.kind === 'recorder-inputs' ||
+      t.kind === 'recorder-input-port'
+    )
+      // No JACK audio sources in graph contexts: individual JACK
+      // ports are not graph sources (the engine would resolve them
+      // to silence, and single ports cannot feed multichannel graph
+      // ports). JACK wiring happens at channel input/outputs,
+      // including whole-client `Client:*` wildcards there.
+      return this.sourceGroups(false);
     if (t.kind === 'effect-midi-inputs') return this.midiSourceGroups();
     if (t.kind === 'channel-input') {
+      const wild = this.jackWildcardItems(this.portsOut);
       return [
+        ...(wild.length > 0
+          ? [{ label: 'JACK sources (whole client)', items: wild }]
+          : []),
         {
           label: 'JACK sources',
           items: [
@@ -1795,6 +2386,16 @@ export class MixerApp extends LitElement {
   private popoverSelected(): string[] {
     const t = this.routeTarget;
     if (!t) return [];
+    if (t.kind === 'recorder-inputs') {
+      return this.preset.recorders?.[t.recorder]?.inputs ?? [];
+    }
+    if (t.kind === 'recorder-input-port') {
+      const rec = this.preset.recorders?.[t.recorder];
+      return (
+        rec?.input_routes?.[String(t.port)] ??
+        (rec?.inputs?.[t.port] ? [rec.inputs[t.port]] : [])
+      );
+    }
     const ch = this.preset.channels[t.channel];
     if (!ch) return [];
     if (t.kind === 'effect-inputs') {
@@ -1827,6 +2428,9 @@ export class MixerApp extends LitElement {
     if (t.kind === 'channel-midi-input') return `${t.channel} MIDI input`;
     if (t.kind === 'channel-outputs') return `${t.channel} outputs`;
     if (t.kind === 'channel-midi-output') return `${t.channel} MIDI output`;
+    if (t.kind === 'recorder-inputs') return `${t.recorder} recorder input`;
+    if (t.kind === 'recorder-input-port')
+      return `${t.recorder} recorder Ch ${t.port + 1} input`;
     return 'Routing';
   }
 

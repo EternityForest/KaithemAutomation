@@ -39,6 +39,7 @@ jack = "0.14.0"
 lilv = "0.3.1"
 lv2_raw = "0.3.2"
 opus = "0.4"
+regex = "1"
 default-boxed = { version = "0.2.0", optional = true }
 
 [profile.release]

@@ -948,9 +948,8 @@
                         v-model="currentcue.number" />
                     </label>
 
-                    <label
-                      ><i class="mdi mdi-star-four-points-outline"></i
-                      >Checkpoint
+                    <label class="line">
+                      
                       <input
                         :disabled="no_edit"
                         type="checkbox"
@@ -963,10 +962,14 @@
                             currentcue.checkpoint
                           )
                         " />
+                        <i class="mdi mdi-star-four-points-outline"></i
+                      >Checkpoint
                     </label>
 
                     <p>
-                      <label>
+                      <label class="line">  <span
+                          ><i class="mdi mdi-arrow-expand-right"></i>Track</span
+                        >
                         <input
                           :disabled="no_edit"
                           type="checkbox"
@@ -979,12 +982,10 @@
                           "
                           v-model="currentcue.track"
                           title="Track values from previous cue? If false, values not present are always transparent" />
-                        <span
-                          ><i class="mdi mdi-arrow-expand-right"></i>Track</span
-                        >
+                      
                       </label>
 
-                      <label
+                      <label class="line"
                         ><input
                           :disabled="no_edit"
                           title="If false, dissallow entering cue if it's already running"

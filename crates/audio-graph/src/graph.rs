@@ -19,7 +19,10 @@
 //! send destination. The JACK layer (jack_io.rs) owns that mapping.
 
 use crate::lv2host::{catalog, PluginInfo};
-use crate::state::{Address, Preset, URI_FADER, URI_PAN, URI_SEND, URI_VOLUME};
+use crate::state::{
+    Address, Preset, URI_COMBINE_MULTICHANNEL, URI_FADER, URI_PAN, URI_SEND,
+    URI_SPLIT_MULTICHANNEL, URI_VOLUME,
+};
 use leyline::{Description, Env, Node, NodeId, ParamIndex, Ports, Process};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -79,11 +82,20 @@ pub enum GNode {
         channels: u8,
         latency: u32,
     },
-    /// Recorder tap: passthrough + WAV capture when armed via action.
+    /// Recorder sink: captures its input port(s) into the shared
+    /// recorder ring when armed. Ports are the recorder's graph input
+    /// widths (`[channels]` combined, or `[1; channels]` individual);
+    /// there is no audio output.
     Recorder {
-        channels: u8,
+        input_widths: Vec<u16>,
         control: Arc<crate::recorder::RecorderControl>,
     },
+    /// Split Multichannel: passthrough (port 0, host width) plus one
+    /// mono tap per channel (ports 1..=W) for routing elsewhere.
+    SplitMultichannel { channels: u8 },
+    /// Combine Multichannel: one mono input per channel (ports 0..W)
+    /// combined into a single host-width output (port 0).
+    CombineMultichannel { channels: u8 },
     /// Monitor tap: passthrough + Opus monitoring copy when armed
     /// via a /monitor lease.
     MonitorTap {
@@ -116,8 +128,14 @@ impl std::fmt::Debug for GNode {
             GNode::Bungee { channels, latency } => {
                 f.debug_struct("Bungee").field("channels", channels).field("latency", latency).finish()
             }
-            GNode::Recorder { channels, .. } => {
-                f.debug_struct("Recorder").field("channels", channels).finish()
+            GNode::Recorder { input_widths, .. } => {
+                f.debug_struct("Recorder").field("input_widths", input_widths).finish()
+            }
+            GNode::SplitMultichannel { channels } => {
+                f.debug_struct("SplitMultichannel").field("channels", channels).finish()
+            }
+            GNode::CombineMultichannel { channels } => {
+                f.debug_struct("CombineMultichannel").field("channels", channels).finish()
             }
             GNode::MonitorTap { channels, .. } => {
                 f.debug_struct("MonitorTap").field("channels", channels).finish()
@@ -249,7 +267,20 @@ impl Node for GNode {
             }
             GNode::Faust { channels, .. } => Ports::new(leak1(*channels as u16), leak1(*channels as u16)),
             GNode::Bungee { channels, .. } => Ports::new(leak1(*channels as u16), leak1(*channels as u16)),
-            GNode::Recorder { channels, .. } => Ports::new(leak1(*channels as u16), leak1(*channels as u16)),
+            GNode::Recorder { input_widths, .. } => {
+                let inputs: &[u16] = Box::leak(input_widths.clone().into_boxed_slice());
+                Ports::new(inputs, &[])
+            }
+            GNode::SplitMultichannel { channels } => {
+                let mut outs = vec![*channels as u16];
+                outs.extend(vec![1u16; *channels as usize]);
+                let outs: &[u16] = Box::leak(outs.into_boxed_slice());
+                Ports::new(leak1(*channels as u16), outs)
+            }
+            GNode::CombineMultichannel { channels } => {
+                let ins: &[u16] = Box::leak(vec![1u16; *channels as usize].into_boxed_slice());
+                Ports::new(ins, leak1(*channels as u16))
+            }
             GNode::MonitorTap { channels, .. } => Ports::new(leak1(*channels as u16), leak1(*channels as u16)),
             GNode::MidiSource { .. } | GNode::MidiTail { .. } => Ports::NONE,
         }
@@ -317,6 +348,8 @@ impl Node for GNode {
             (GNode::Faust { uri: a, .. }, GNode::Faust { uri: b, .. }) => a == b,
             (GNode::Bungee { .. }, GNode::Bungee { .. }) => true,
             (GNode::Recorder { .. }, GNode::Recorder { .. }) => true,
+            (GNode::SplitMultichannel { channels: a }, GNode::SplitMultichannel { channels: b }) => a == b,
+            (GNode::CombineMultichannel { channels: a }, GNode::CombineMultichannel { channels: b }) => a == b,
             (GNode::MonitorTap { .. }, GNode::MonitorTap { .. }) => true,
             (GNode::MidiSource { .. }, GNode::MidiSource { .. }) => true,
             (GNode::MidiTail { .. }, GNode::MidiTail { .. }) => true,
@@ -444,8 +477,14 @@ impl Node for GNode {
             GNode::Bungee { channels, .. } => {
                 process_bungee(state, cx, *channels);
             }
-            GNode::Recorder { channels, control } => {
-                process_recorder(state, cx, control, *channels);
+            GNode::Recorder { input_widths, control } => {
+                process_recorder(state, cx, control, input_widths);
+            }
+            GNode::SplitMultichannel { channels } => {
+                process_split_multichannel(cx, *channels);
+            }
+            GNode::CombineMultichannel { channels } => {
+                process_combine_multichannel(cx, *channels);
             }
             GNode::MonitorTap { channels, tap } => {
                 process_monitor_tap(state, cx, tap, *channels);
@@ -518,29 +557,80 @@ fn process_bungee(state: &mut GState, cx: &mut Process<'_, crate::midi::MidiEven
     let _ = n_frames;
 }
 
+fn process_split_multichannel(
+    cx: &mut Process<'_, crate::midi::MidiEvent>,
+    channels: u8,
+) {
+    let w = channels as usize;
+    let (inputs, mut outputs) = cx.split();
+    let inp = inputs.port(0);
+    for ch in 0..w {
+        let src = inp.channel(ch);
+        let mut pass = outputs.port(0);
+        let dst = pass.channel(ch);
+        let n = src.len().min(dst.len());
+        dst[..n].copy_from_slice(&src[..n]);
+        // Mono tap for this channel on output port ch+1.
+        let mut tap = outputs.port(ch + 1);
+        let dst = tap.channel(0);
+        let n = src.len().min(dst.len());
+        dst[..n].copy_from_slice(&src[..n]);
+    }
+}
+
+fn process_combine_multichannel(
+    cx: &mut Process<'_, crate::midi::MidiEvent>,
+    channels: u8,
+) {
+    let w = channels as usize;
+    let (inputs, mut outputs) = cx.split();
+    for port in 0..w {
+        let src_port = inputs.port(port);
+        let src = src_port.channel(0);
+        let mut out = outputs.port(0);
+        let dst = out.channel(port);
+        let n = src.len().min(dst.len());
+        dst[..n].copy_from_slice(&src[..n]);
+    }
+}
+
 fn process_recorder(
     state: &mut GState,
     cx: &mut Process<'_, crate::midi::MidiEvent>,
     control: &Arc<crate::recorder::RecorderControl>,
-    channels: u8,
+    input_widths: &[u16],
 ) {
     let n_frames = cx.frames();
-    let w = channels as usize;
-    if state.rec_scratch.len() < n_frames * w {
-        state.rec_scratch.resize(n_frames * w, 0.0);
+    let total: usize = input_widths.iter().map(|w| *w as usize).sum();
+    if state.rec_scratch.len() < n_frames * total {
+        state.rec_scratch.resize(n_frames * total, 0.0);
     }
-    let interleaved = &mut state.rec_scratch[..n_frames * w];
+    let interleaved = &mut state.rec_scratch[..n_frames * total];
     {
-        let (inputs, mut outputs) = cx.split();
-        let inp = inputs.port(0);
-        let mut out = outputs.port(0);
-        for ch in 0..w {
-            let src = inp.channel(ch);
-            let dst = out.channel(ch);
-            let n = n_frames.min(src.len()).min(dst.len());
-            for i in 0..n {
-                interleaved[i * w + ch] = src[i];
-                dst[i] = src[i];
+        let (inputs, _outputs) = cx.split();
+        if input_widths.len() == 1 {
+            // Combined: one multichannel port, already in channel order.
+            let w = input_widths[0] as usize;
+            let inp = inputs.port(0);
+            for ch in 0..w.min(total) {
+                let src = inp.channel(ch);
+                let n = n_frames.min(src.len());
+                for i in 0..n {
+                    interleaved[i * total + ch] = src[i];
+                }
+            }
+        } else {
+            // Individual: mono port i becomes channel i of the file.
+            for (port_i, &width) in input_widths.iter().enumerate() {
+                let inp = inputs.port(port_i);
+                for ch in 0..width as usize {
+                    let src = inp.channel(ch);
+                    let n = n_frames.min(src.len());
+                    let file_ch = port_i * width as usize + ch;
+                    for i in 0..n {
+                        interleaved[i * total + file_ch] = src[i];
+                    }
+                }
             }
         }
     }
@@ -1300,7 +1390,7 @@ pub struct GraphIoLayout {
     pub channel_ids: HashMap<String, u32>,
     /// Meter readback per effect address (LV2 control-out values).
     pub effect_meters: HashMap<String, Arc<std::sync::Mutex<Vec<f32>>>>,
-    /// Recorder controls per effect address (action dispatch).
+    /// Recorder controls per recorder address (`recorder/<name>`).
     pub recorders: HashMap<String, Arc<crate::recorder::RecorderControl>>,
     /// Monitor taps per address (channel input/output, effect outputs).
     pub monitor_taps: crate::monitor::TapMap,
@@ -1616,6 +1706,29 @@ pub fn validate_dag(preset: &Preset) -> Result<(), String> {
             .push(midi_tail.clone());
         *indeg.entry(midi_tail).or_insert(0) += 1;
     }
+    // Recorder sink edges: sources -> recorder/<name>.
+    for (name, rec) in &preset.recorders {
+        let rec_addr = format!("recorder/{name}");
+        ensure(&mut edges, &mut indeg, &rec_addr);
+        let mut sources: Vec<String> = rec.inputs.clone();
+        for list in rec.input_routes.values() {
+            sources.extend(list.iter().cloned());
+        }
+        for src in &sources {
+            let graph_src = internal_graph_source(src, preset);
+            let key = graph_src
+                .as_deref()
+                .and_then(source_key)
+                .or_else(|| source_key(src));
+            if let Some(key) = key {
+                if key != rec_addr {
+                    ensure(&mut edges, &mut indeg, &key);
+                    edges.entry(key.clone()).or_default().push(rec_addr.clone());
+                    *indeg.entry(rec_addr.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
     // Kahn's algorithm.
     let mut queue: VecDeque<String> = indeg
         .iter()
@@ -1716,6 +1829,12 @@ fn source_key(addr: &str) -> Option<String> {
             Some(format!("channel/{channel}/effect/{effect}"))
         }
         Some(crate::state::Address::Jack { .. }) | Some(crate::state::Address::JackMidi { .. }) => None,
+        Some(crate::state::Address::RecorderInput { recorder }) => {
+            Some(format!("recorder/{recorder}"))
+        }
+        Some(crate::state::Address::RecorderPortInput { recorder, .. }) => {
+            Some(format!("recorder/{recorder}"))
+        }
         None => None,
     }
 }
@@ -1919,6 +2038,15 @@ pub fn build_description(
                 .as_ref()
                 .and_then(|info| lv2_shape(info, chn))
                 .and_then(|(complex, igp, ogp)| if complex { Some((igp, ogp)) } else { None });
+            // Combine Multichannel takes one mono feed per channel,
+            // built like a complex multi-input shape.
+            let complex_shape = complex_shape.or_else(|| {
+                if fx.uri == URI_COMBINE_MULTICHANNEL {
+                    Some((chn, 1))
+                } else {
+                    None
+                }
+            });
 
             // Build per-graph-port input feeds. feeds[0] is also the
             // mix dry reference. Ports without sources stay
@@ -2080,15 +2208,8 @@ pub fn build_description(
             let gnode = match fx.uri.as_str() {
                 URI_VOLUME | URI_FADER => GNode::Volume { channels: chn },
                 URI_PAN => GNode::Pan,
-                crate::state::URI_RECORDER => {
-                    // Reuse across rebuilds so in-progress recordings survive.
-                    let ctl = recorders
-                        .entry(fx_in_addr.clone())
-                        .or_insert_with(|| Arc::new(crate::recorder::RecorderControl::new()))
-                        .clone();
-                    layout.recorders.insert(fx_in_addr.clone(), Arc::clone(&ctl));
-                    GNode::Recorder { channels: chn, control: ctl }
-                }
+                URI_SPLIT_MULTICHANNEL => GNode::SplitMultichannel { channels: chn },
+                URI_COMBINE_MULTICHANNEL => GNode::CombineMultichannel { channels: chn },
                 crate::bungee::URI_PITCH => GNode::Bungee {
                     channels: chn,
                     latency: bungee_latency(chn),
@@ -2145,6 +2266,11 @@ pub fn build_description(
                 // Dry path silent: leave mix dry unconnected
                 // (Leyline reads silence). The effect's own audio
                 // input port (if any) keeps its feed above.
+            } else if fx.uri == URI_COMBINE_MULTICHANNEL {
+                // Dry = the combined output itself: feeds[0] is only
+                // the first mono input (width 1), which cannot feed
+                // the host-width mix dry port.
+                desc.connect(eff_node.port(0), mix_node.port(0));
             } else {
                 desc.connect(feed_port, mix_node.port(0)); // dry
             }
@@ -2186,6 +2312,69 @@ pub fn build_description(
         desc.connect_output(out_port, *layout.channel_output_base.get(name).unwrap_or(&0));
         layout.channel_output_node.insert(name.clone(), tap_node);
         let _ = prev_addr;
+    }
+
+    // Recorders: top-level sinks fed by graph addresses (one combined
+    // multichannel port, or one mono port per channel). Controls are
+    // reused across rebuilds so in-progress recordings survive.
+    for (name, rec) in &preset.recorders {
+        if rec.channels == 0 || rec.channels > 16 {
+            return Err(format!(
+                "DAG: recorder {name} channels {} out of range 1..16",
+                rec.channels
+            ));
+        }
+        let key = format!("recorder/{name}");
+        let ctl = recorders
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(crate::recorder::RecorderControl::new()))
+            .clone();
+        layout.recorders.insert(key.clone(), Arc::clone(&ctl));
+        let rec_node = node_id(&key);
+        let widths = rec.port_widths();
+        desc.add(rec_node, GNode::Recorder { input_widths: widths.clone(), control: ctl });
+        for (port_i, &width) in widths.iter().enumerate() {
+            let sources: Vec<String> = if rec.individual_ports {
+                match rec.input_routes.get(&port_i.to_string()) {
+                    Some(list) => list.clone(),
+                    None => rec
+                        .inputs
+                        .get(port_i)
+                        .cloned()
+                        .map(|s| vec![s])
+                        .unwrap_or_default(),
+                }
+            } else {
+                rec.inputs.clone()
+            };
+            if sources.is_empty() {
+                continue;
+            }
+            for src in &sources {
+                if let Some(sw) = address_width(src, preset) {
+                    if sw != width {
+                        return Err(format!(
+                            "DAG: recorder {name} input port {port_i} expects {width} channel(s) but {src} provides {sw}"
+                        ));
+                    }
+                }
+            }
+            if sources.len() == 1 {
+                let (_n, pp) = resolve_source(&sources[0], &node_id, &layout, preset);
+                desc.connect(pp, rec_node.port(port_i as u16));
+            } else {
+                let sum_id = node_id(&format!("{key}#sum{port_i}"));
+                desc.add(
+                    sum_id,
+                    GNode::Sum { sources: sources.len() as u8, channels: width as u8 },
+                );
+                for (i, src) in sources.iter().enumerate() {
+                    let (_n, pp) = resolve_source(src, &node_id, &layout, preset);
+                    desc.connect(pp, sum_id.port(i as u16));
+                }
+                desc.connect(sum_id.port(0), rec_node.port(port_i as u16));
+            }
+        }
     }
 
     // Send destinations get app-output bases (after all channel
@@ -2283,6 +2472,33 @@ fn resolve_midi_source(
             }
             Some(id.port(0))
         }
+        _ => None,
+    }
+}
+
+/// Channel width (graph port width) provided by an address, when
+/// knowable statically. Used to validate recorder input widths.
+fn address_width(addr: &str, preset: &Preset) -> Option<u16> {
+    if let Some(graph_addr) = internal_graph_source(addr, preset) {
+        return address_width(&graph_addr, preset);
+    }
+    let host_width = |channel: &str| {
+        preset.get_channel(channel).map(|c| c.channels as u16)
+    };
+    match crate::state::parse_address(addr) {
+        Some(Address::ChannelInput { channel }) => host_width(&channel),
+        Some(Address::ChannelOutput { channel }) => host_width(&channel),
+        Some(Address::EffectOutput { channel, .. }) => host_width(&channel),
+        Some(Address::EffectOutputPort { channel, effect, port }) => {
+            let fx = preset.find_effect(&channel, &effect);
+            if let Some(fx) = fx {
+                if fx.uri == URI_SPLIT_MULTICHANNEL && port >= 1 {
+                    return Some(1);
+                }
+            }
+            host_width(&channel)
+        }
+        Some(Address::Jack { .. }) => Some(1),
         _ => None,
     }
 }
@@ -3033,6 +3249,275 @@ fn midi_cycle_rejected() {
     let err = validate_dag(&preset).expect_err("MIDI cycle must be rejected");
     eprintln!("midi cycle error: {err}");
     assert!(err.contains("cycle"), "error: {err}");
+}
+
+fn fx(id: &str, uri: &str) -> EffectState {
+    EffectState {
+        id: id.into(),
+        uri: uri.into(),
+        inputs: vec![],
+        params: Default::default(),
+        destination: None,
+        input_routes: Default::default(),
+        output: None,
+        midi_inputs: vec![],
+        midi_routes: Default::default(),
+        midi_output: None,
+    }
+}
+
+fn render_preset(
+    preset: &Preset,
+    app_inputs: &[(u16, &[f32])],
+    frames: usize,
+    recorders: &mut HashMap<String, Arc<crate::recorder::RecorderControl>>,
+) -> (Vec<Vec<f32>>, GraphIoLayout) {
+    let mut taps: crate::monitor::TapMap = HashMap::new();
+    let mut queues: crate::midi::MidiQueueMap = HashMap::new();
+    let (desc, layout) = build_description(preset, 48_000, recorders, &mut taps, &mut queues)
+        .expect("build preset graph");
+    let mut config = leyline::Config::new(48_000, 512);
+    config.input_channels = layout.total_inputs.max(1);
+    config.output_channels = layout.total_outputs.max(1);
+    let mut engine = leyline::Offline::<GNode>::new(config).expect("cfg");
+    engine.control.publish(desc, leyline::When::Asap).expect("publish");
+    let mut in_bufs: Vec<Vec<f32>> = (0..layout.total_inputs as usize)
+        .map(|_| vec![0.0f32; frames])
+        .collect();
+    for &(idx, samples) in app_inputs {
+        in_bufs[idx as usize][..samples.len().min(frames)].copy_from_slice(&samples[..]);
+    }
+    let mut out_bufs: Vec<Vec<f32>> = (0..layout.total_outputs as usize)
+        .map(|_| vec![0.0f32; frames])
+        .collect();
+    let ins: Vec<&[f32]> = in_bufs.iter().map(|b| &b[..]).collect();
+    let mut outs: Vec<&mut [f32]> = out_bufs.iter_mut().map(|b| b.as_mut_slice()).collect();
+    engine.render(leyline::Io::new(frames, &ins, &mut outs));
+    (out_bufs, layout)
+}
+
+fn rms_of(samples: &[f32]) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    (samples.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>() / samples.len() as f64).sqrt()
+}
+
+#[test]
+fn split_passthrough_and_taps_feed_recorder() {
+    use crate::recorder::{RecorderConfig, RecorderFormat};
+    let mut preset = Preset::default();
+    let mut split = fx("sp", URI_SPLIT_MULTICHANNEL);
+    split.params.insert("mix".to_string(), 1.0);
+    preset.channels.insert(
+        "vox".into(),
+        ChannelState {
+            channels: 2,
+            input: None,
+            outputs: vec![],
+            midi_input: None,
+            midi_output: None,
+            effects: vec![split],
+            fader_db: 0.0,
+        },
+    );
+    let mut rec = crate::state::RecorderState {
+        channels: 2,
+        individual_ports: true,
+        inputs: vec![],
+        input_routes: Default::default(),
+        format: "wav_bwf".into(),
+        bitrate_kbps: 128,
+        vbr: true,
+        split_minutes: 0,
+        target_module: String::new(),
+    };
+    rec.input_routes.insert(
+        "0".into(),
+        vec!["channel/vox/effect/sp/out1".into()],
+    );
+    rec.input_routes.insert(
+        "1".into(),
+        vec!["channel/vox/effect/sp/out2".into()],
+    );
+    preset.recorders.insert("main".into(), rec);
+
+    let frames = 24_000usize;
+    let left = sine(frames, 440.0, 48_000.0, 0.5);
+    let silence = vec![0.0f32; frames];
+    // Discover app-in base from a probe build is overkill: vox is the
+    // only channel, so bases are 0 (in) and 0 (out).
+    let path = std::env::temp_dir().join("ag-split-rec-test.wav");
+    let _ = std::fs::remove_file(&path);
+    let path_s = path.to_str().unwrap().to_string();
+
+    // Build once to obtain the persistent recorder control, start it,
+    // then render through a second build sharing the same control map.
+    let mut recorders_probe: HashMap<String, Arc<crate::recorder::RecorderControl>> =
+        HashMap::new();
+    let (_d, layout_probe) = build_description(
+        &preset,
+        48_000,
+        &mut recorders_probe,
+        &mut HashMap::new(),
+        &mut HashMap::new(),
+    )
+    .expect("probe build");
+    let base_in = *layout_probe.channel_input_base.get("vox").unwrap();
+    let ctl = recorders_probe.get("recorder/main").expect("recorder control").clone();
+    let cfg = RecorderConfig {
+        name: "main".into(),
+        sample_rate: 48_000,
+        channels: 2,
+        format: RecorderFormat::WavBwf,
+        bitrate_kbps: 128,
+        vbr: true,
+        split_frames: None,
+        start_epoch_ms: 0,
+    };
+    ctl.start(&path_s, &cfg).expect("recorder start");
+
+    let (out_bufs, layout) = render_preset(
+        &preset,
+        &[(base_in, &left[..]), (base_in + 1, &silence[..])],
+        frames,
+        &mut recorders_probe,
+    );
+    let stats = ctl.stop().expect("recorder stop");
+    assert!(stats.frames > 0, "recorder captured frames: {stats:?}");
+
+    // Passthrough: channel output L carries signal, R silent.
+    let base_out = *layout.channel_output_base.get("vox").unwrap() as usize;
+    let l_rms = rms_of(&out_bufs[base_out][4096..]);
+    let r_rms = rms_of(&out_bufs[base_out + 1][4096..]);
+    eprintln!("split passthrough rms L={l_rms:.4} R={r_rms:.4}");
+    assert!(l_rms > 0.1, "passthrough L must carry signal");
+    assert!(r_rms < 0.001, "passthrough R must be silent, got {r_rms}");
+
+    // Recorder file: ch0 = split tap 1 (signal), ch1 = tap 2 (silent).
+    let data = std::fs::read(&path).unwrap();
+    let data_at = data.windows(4).position(|w| w == b"data").unwrap() + 8;
+    let samples: Vec<f32> = data[data_at..]
+        .chunks_exact(2)
+        .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32767.0)
+        .collect();
+    let ch_rms = |ch: usize| {
+        let vals: Vec<f32> = samples
+            .iter()
+            .skip(4096 * 2 + ch)
+            .step_by(2)
+            .cloned()
+            .collect();
+        rms_of(&vals)
+    };
+    eprintln!("recorder file rms ch0={:.4} ch1={:.4}", ch_rms(0), ch_rms(1));
+    assert!(ch_rms(0) > 0.1, "recorder ch0 (split tap1) must carry signal");
+    assert!(ch_rms(1) < 0.001, "recorder ch1 (split tap2) must be silent");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn combine_mono_taps_into_stereo() {
+    let mut preset = Preset::default();
+    for (name, freq) in [("a", 440.0f32), ("b", 880.0f32)] {
+        let _ = freq;
+        preset.channels.insert(
+            name.into(),
+            ChannelState {
+                channels: 1,
+                input: None,
+                outputs: vec![],
+                midi_input: None,
+                midi_output: None,
+                effects: vec![],
+                fader_db: 0.0,
+            },
+        );
+    }
+    let mut combine = fx("cb", URI_COMBINE_MULTICHANNEL);
+    combine.params.insert("mix".to_string(), 1.0);
+    combine.input_routes.insert("0".into(), vec!["channel/a/output".into()]);
+    combine.input_routes.insert("1".into(), vec!["channel/b/output".into()]);
+    preset.channels.insert(
+        "c".into(),
+        ChannelState {
+            channels: 2,
+            input: None,
+            outputs: vec![],
+            midi_input: None,
+            midi_output: None,
+            effects: vec![combine],
+            fader_db: 0.0,
+        },
+    );
+    let frames = 24_000usize;
+    let sine_a = sine(frames, 440.0, 48_000.0, 0.5);
+    let sine_b = sine(frames, 880.0, 48_000.0, 0.5);
+    let mut recorders_probe: HashMap<String, Arc<crate::recorder::RecorderControl>> =
+        HashMap::new();
+    let (_d, layout_probe) = build_description(
+        &preset,
+        48_000,
+        &mut recorders_probe,
+        &mut HashMap::new(),
+        &mut HashMap::new(),
+    )
+    .expect("probe build");
+    let (out_bufs, layout) = render_preset(
+        &preset,
+        &[
+            (*layout_probe.channel_input_base.get("a").unwrap(), &sine_a[..]),
+            (*layout_probe.channel_input_base.get("b").unwrap(), &sine_b[..]),
+        ],
+        frames,
+        &mut HashMap::new(),
+    );
+    let base_out = *layout.channel_output_base.get("c").unwrap() as usize;
+    let l_rms = rms_of(&out_bufs[base_out][4096..]);
+    let r_rms = rms_of(&out_bufs[base_out + 1][4096..]);
+    eprintln!("combine rms L={l_rms:.4} R={r_rms:.4}");
+    assert!(l_rms > 0.1, "combine L (from a) must carry signal");
+    assert!(r_rms > 0.1, "combine R (from b) must carry signal");
+}
+
+#[test]
+fn recorder_width_mismatch_rejected() {
+    let mut preset = Preset::default();
+    preset.channels.insert(
+        "m".into(),
+        ChannelState {
+            channels: 1,
+            input: None,
+            outputs: vec![],
+            midi_input: None,
+            midi_output: None,
+            effects: vec![],
+            fader_db: 0.0,
+        },
+    );
+    let rec = crate::state::RecorderState {
+        channels: 2,
+        individual_ports: false,
+        inputs: vec!["channel/m/output".into()],
+        input_routes: Default::default(),
+        format: "opus_mp4".into(),
+        bitrate_kbps: 128,
+        vbr: true,
+        split_minutes: 0,
+        target_module: String::new(),
+    };
+    preset.recorders.insert("main".into(), rec);
+    let err = build_description(
+        &preset,
+        48_000,
+        &mut HashMap::new(),
+        &mut HashMap::new(),
+        &mut HashMap::new(),
+    )
+    .expect_err("mono source into stereo recorder must be rejected");
+    eprintln!("width error: {err}");
+    assert!(err.contains("recorder main"), "error names recorder: {err}");
+    assert!(err.contains("expects 2"), "error names widths: {err}");
 }
 
 }

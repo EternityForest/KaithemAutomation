@@ -28,7 +28,7 @@ COPY ./KaithemAutomation/kaithem/data/debian_setup_dependencies.sh \
 
 RUN --mount=type=cache,id=apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=locked \
     --mount=type=cache,id=apt-lists-${TARGETARCH},target=/var/lib/apt/lists,sharing=locked \
-    bash /workspace/debian_setup_dependencies.sh
+    apt-get update && bash /workspace/debian_setup_dependencies.sh
 
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 
