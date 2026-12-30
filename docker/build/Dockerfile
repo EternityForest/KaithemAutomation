@@ -97,7 +97,19 @@ RUN --mount=type=cache,id=root-npm-${TARGETARCH},target=/root/.npm \
     npm run build && \
     rm -f .venv/lib/python3.12/site-packages/pandas/pyproject.toml && \
     UV_LINK_MODE=copy bash scripts/uv_pinned_build.sh && \
-    cp /workspace/KaithemAutomation/dist/*.whl /workspace/build
+    cp /workspace/KaithemAutomation/dist/*.whl /workspace/KaithemAutomation/pinned_requirements.txt /workspace/build/ && \
+    tar --exclude=KaithemAutomation/.venv \
+        --exclude=KaithemAutomation/target \
+        --exclude=KaithemAutomation/node_modules \
+        --exclude=KaithemAutomation/.test_venvs \
+        --exclude=KaithemAutomation/.kaithem-podman-storage \
+        --exclude=KaithemAutomation/.kaithem-podman-storage-in-container \
+        --exclude=KaithemAutomation/docker \
+        --exclude=KaithemAutomation/docker-build \
+        --exclude=KaithemAutomation/dist \
+        --exclude=KaithemAutomation/htmlcov \
+        --exclude='*/__pycache__' --exclude='*/target' --exclude='*/node_modules' \
+        -czf /workspace/build/src.tar.gz KaithemAutomation Dashbeard
 
 
 ENV UV_TOOL_DIR=/opt/uv-tools

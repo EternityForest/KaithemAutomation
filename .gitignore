@@ -5,6 +5,7 @@ kaithem/var/
 build/**
 kaithem.egg-info*
 dist/**
+pinned_requirements.txt
 out/**
 **.snap
 **.coverage

@@ -369,3 +369,6 @@ smooth-range{
   height: calc(var(--control-height) - 3px);
   border:none;
 }
+smooth-range input[type='range'] {
+  border:none;
+}

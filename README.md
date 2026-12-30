@@ -57,8 +57,11 @@ mkdir -p kaithem-test && docker run --rm -v ./kaithem-test:/app-home/ -p 8002:80
 
 
 Assuming you're on Debian or similar and have uv installed,
-you can run it directly from UV tool.
-
+you can run it directly from a source checkout with uv.
+Kaithem is not published as a runnable wheel: install from
+source (below) or use the Docker image. A stub-only types
+wheel for `kaithem.api` exists for plugin authors; it contains
+no runtime code.
 
 See [Install dependencies](./kaithem/data/debian_setup_dependencies.sh) and [Runtime dependencies](./kaithem/data/debian_runtime_dependencies.sh)
 
@@ -67,7 +70,7 @@ See [Install dependencies](./kaithem/data/debian_setup_dependencies.sh) and [Run
 # See links for the list of apt packages you'll need
 sudo apt install ......
 
-uv tool install --force kaithem
+uv tool install --force --with-editable .   # or: uv sync, then run from the venv
 
 # Start it
 kaithem

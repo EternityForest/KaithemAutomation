@@ -1,19 +1,22 @@
 #!/bin/bash
+# Export pinned runtime requirements and build the stub-only kaithem
+# wheel (PEP 561, kaithem.api .pyi files — see
+# scripts/build_api_stub_wheel.py). Kaithem itself is no longer built
+# as a runtime wheel: installs come from a GitHub source checkout
+# (uv sync) or from the Docker image, whose venv platform-build
+# creates directly from this pinned requirements file + source tree.
+# Nothing here is published.
 set -euo pipefail
 
 uv lock --check
 
-
 # CD to the directory one level up from where this script is.
 cd "$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )"/..
 
-cp pyproject.toml pyproject.toml.bak
-cp uv.lock uv.lock.bak
-
-# Export all non-development dependency versions from uv.lock.
-uv export --locked --no-hashes --no-dev --no-emit-workspace \
+# Non-editable export: local crates appear as ./crates/... paths so the
+# Docker platform-build can install them from the copied source tree.
+uv export --locked --no-hashes --no-dev --no-emit-workspace --no-editable \
     --output-file pinned_requirements.txt > /dev/null
-
 
 file="pinned_requirements.txt"
 
@@ -24,75 +27,9 @@ if grep -Eq '==[\d \.]*[0-9][\d \.]*[A-Za-z]' "$file"; then
   exit 1
 fi
 
-
-uv add  -r pinned_requirements.txt
-
-# Remove any stale wheels/sdists from a previous build so uv build doesn't
-# leave behind artifacts whose METADATA references removed dependencies.
+# Remove any stale stub wheels from a previous build.
 rm -f dist/*.whl dist/*.tar.gz
 
-# Build the package.
-uv build
+python3 scripts/build_api_stub_wheel.py
 
-# Restore the original project state.
-mv pyproject.toml.bak pyproject.toml
-mv uv.lock.bak uv.lock
-rm -f pinned_requirements.txt
-
-
-# Check the wheel
-dist_dir="dist"
-venv_dir=".venv_wheel_test"
-expected_bin="kaithem"
-
-
-# === 2️⃣ Find the newest wheel ===
-latest_wheel=$(ls -t "$dist_dir"/*.whl 2>/dev/null | head -n 1 || true)
-if [[ -z "$latest_wheel" ]]; then
-  echo "❌ No wheel found in $dist_dir/"
-  exit 1
-fi
-echo "🧩 Found wheel: $latest_wheel"
-
-# === 3️⃣ Create temporary venv and test install ===
-rm -rf "$venv_dir"
-python3 -m venv "$venv_dir"
-source "$venv_dir/bin/activate"
-
-echo "⚙️  Installing with uv..."
-if ! uv pip install "$latest_wheel"; then
-  echo "❌ Installation from wheel failed!"
-  deactivate
-  rm -rf "$venv_dir"
-  exit 1
-fi
-
-echo "✅ Wheel installed successfully in test venv."
-
-# Optionally: run smoke tests or import check
-if ! python -c "import $(basename "$latest_wheel" | cut -d'-' -f1)" &>/dev/null; then
-  echo "❌ Import test failed — module not importable."
-  deactivate
-  rm -rf "$venv_dir"
-  exit 1
-fi
-echo "✅ Import test passed."
-
-
-# === 5️⃣ Check for expected binary ===
-if [[ ! -x "$venv_dir/bin/$expected_bin" ]]; then
-  echo "❌ Expected binary '$expected_bin' not found in $venv_dir/bin/"
-  echo "Contents of venv/bin:"
-  ls -1 "$venv_dir/bin"
-  deactivate
-  rm -rf "$venv_dir"
-  exit 1
-fi
-echo "✅ Binary '$expected_bin' found."
-
-
-# Clean up
-deactivate
-rm -rf "$venv_dir"
-
-echo "🎉 Sanity checks passed — wheel is good."
+echo "🎉 Pinned requirements exported; stub wheel built in dist/ (not published)."

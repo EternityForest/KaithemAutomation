@@ -63,7 +63,7 @@ The standard way to run this in a real deployment is with the Docker instruction
 
 Most everything is done in Python.  The frontend uses Typescript in Vue and Lit, and there are some modules(called "kegs") that are done in Rust.
 
-The rust modules compile to WebAssembly and as such are cross platform, a separate rust build is not needed for every platform.  The python wheel is entirely cross platform.
+The rust modules compile to WebAssembly and as such are cross platform, a separate rust build is not needed for every platform. The Python code is not distributed as a wheel; it installs from a source checkout or a Docker-built venv (the only wheel built is a stub-only `kaithem.api` types package for plugin authors).
 
 Most frontend pieces compile with vite.  This is a multi page app, the difference pieces get put in various places.
 
@@ -190,8 +190,8 @@ This a tiny python script living in the kaithem-scripts repo that installs with 
 
 ### The Docker build steps
 
-* build (`kaithem-build`): platform-independent python wheel, built on amd64 only, runs on the host.
-* platform-build (`kaithem-platform-build`): runs per platform, installs that wheel into a native `.venv` with all compiled deps. Only build and platform-build need `kaithem/data/debian_setup_dependencies.sh`.
+* build (`kaithem-build`): frontend/docs/kegs builds plus pinned requirements and a stub-only types wheel, built on amd64 only, runs on the host. Also tars the source tree for platform-build.
+* platform-build (`kaithem-platform-build`): runs per platform, installs the pinned requirements and the source tree (including the compiled Rust crates) into a native `.venv`. Only build and platform-build need `kaithem/data/debian_setup_dependencies.sh`.
 * kaithem (app): copies the platform-build venv into the slim runtime image.
 * kaithem-dev: extends build; dev and build only run on the host (amd64).
 * kiosk: Chromium configured for kiosk use.

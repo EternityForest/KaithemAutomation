@@ -81,7 +81,7 @@ interactive = true
 [[actions]]
 name = "Build project"
 category = "Build"
-description = "Full release build: docs + kegs + Vite in parallel, then the frozen wheel (ckbridge actions/build/build-project)"
+description = "Full release build: docs + kegs + Vite in parallel, then pinned requirements + stub-only wheel (ckbridge actions/build/build-project)"
 preconditions = ["Build docs", "Build builtin kegs", "Build Vite"]
 cmd = """
 rm -f .venv/lib/python3.12/site-packages/pandas/pyproject.toml

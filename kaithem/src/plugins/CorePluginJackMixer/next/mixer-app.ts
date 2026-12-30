@@ -2117,7 +2117,7 @@ export class MixerApp extends LitElement {
               await this.addChannel(2);
             }}"
           >
-            <span class="mdi mdi-plus"></span>
+            <i class="mdi mdi-plus"></i>
             Stereo
           </button>
           <button
@@ -2126,7 +2126,7 @@ export class MixerApp extends LitElement {
               await this.addChannel(1);
             }}"
           >
-            <span class="mdi mdi-plus"></span>
+            <i class="mdi mdi-plus"></i>
             Mono
           </button>
           <input
@@ -2144,7 +2144,7 @@ export class MixerApp extends LitElement {
               await this.addRecorder();
             }}"
           >
-            <span class="mdi mdi-plus"></span>
+            <i class="mdi mdi-plus"></i>
             Recorder
           </button>
         </div>
