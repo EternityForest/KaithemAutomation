@@ -25,8 +25,6 @@ default_data = {
         "Administrators": {"permissions": ["__all_permissions__"]},
         "Guests": {
             "permissions": [
-                "view_admin_info",
-                "view_admin_info",
                 "view_status",
                 "enumerate_endpoints",
             ]

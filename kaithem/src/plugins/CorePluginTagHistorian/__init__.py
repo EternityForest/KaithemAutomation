@@ -144,7 +144,7 @@ class TagLogger:
             count = c.fetchone()[0]
 
             # Only delete records in large blocks. To do otherwise would create too much disk wear
-            if count > 8192 if not force else 1024:
+            if count > (1024 if force else 8192):
                 c.execute(
                     "DELETE FROM record WHERE channel=? AND time<?",
                     (
@@ -152,6 +152,7 @@ class TagLogger:
                         ts_to_iso(time.time() - self.history_length),
                     ),
                 )
+                conn.commit()
             conn.close()
 
     def getDataRange(self, minTime, maxTime, maxRecords=10000):

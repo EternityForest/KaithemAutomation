@@ -105,6 +105,12 @@ def resource_page(module, resource):
                 **module_page_context,
             )
 
+        # Edit pages show the raw config, which can include passwords.
+        try:
+            pages.require("system_admin")
+        except PermissionError:
+            return pages.loginredirect(pages.geturl())
+
         # This is for the custom resource types interface stuff.
         return modules_state.resource_types[
             resourceinquestion["resource"]["type"]

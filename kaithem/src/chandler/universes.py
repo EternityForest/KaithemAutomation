@@ -606,12 +606,13 @@ class EnttecUniverse(Universe):
         self.status = "Disconnect"
         self.statusChanged = {}
         # Sender needs the values to be there for setup
-        self.values = numpy.array([0.0] * channels, dtype="f4")
+        self.values = numpy.array([0.0] * (channels + 1), dtype="f4")
         self.sender = makeSender(
             DMXSender, weakref.ref(self), portname, framerate
         )
 
-        Universe.__init__(self, name, channels)
+        # Index 0 is unused, so DMX channel N is at index N
+        Universe.__init__(self, name, channels + 1)
         self.sender.connect()
 
         self.hidden = False
@@ -701,19 +702,14 @@ class DMXSender:
                 pass
             self.port = serial.Serial(p, 57600, timeout=1.0, write_timeout=1.0)
 
-            # This is a flush to try to re-sync receivers
-            #  that don't have any kind of time out detection
-            # We do this by sending a frame where each value
-            # is the packet end code, Hoping that it lines up with
-            # the end of whatever unfinished data we don't know about.
+            # Re-sync receivers that don't time out, and may still be waiting
+            # for the rest of a packet we never finished sending.
+            # Zeros are never a start or end code, so they are ignored between
+            # packets, and an unfinished one gets discarded as invalid.
+            # This must never be something that reaches the lights.
             self.setStatus("Found port, writing sync data", True)
 
-            for i in range(8):
-                self.port.write(message(numpy.array([231] * 120)))
-                time.sleep(0.05)
-            self.port.write(
-                message(numpy.zeros(max(128, len(self.universe().values))))
-            )
+            self.port.write(b"\0" * 600)
             time.sleep(0.1)
             self.port.read(self.port.in_waiting)
             time.sleep(0.05)
@@ -812,7 +808,8 @@ class ArtNetUniverse(Universe):
             ArtNetSender, weakref.ref(self), addr, port, framerate, scheme
         )
 
-        Universe.__init__(self, name, channels)
+        # Index 0 is unused, so DMX channel N is at index N
+        Universe.__init__(self, name, channels + 1)
 
         self.hidden = False
 
@@ -932,6 +929,16 @@ class ArtNetSender:
         with self.lock:
             if data is not None:
                 # DMX starts at 1, don't send element 0 even though it exists.
+                # Clamp, because just converting would wrap 256 around to 0
+                payload = (
+                    numpy.clip(data[1:513], 0, 255)
+                    .astype(numpy.uint8)
+                    .tobytes()
+                )
+                # Art-Net requires an even length
+                if len(payload) % 2:
+                    payload += b"\0"
+
                 p = (
                     b"Art-Net\x00\x00\x50\x00\x0e\0"
                     + struct.pack(
@@ -939,8 +946,8 @@ class ArtNetSender:
                         physical if physical is not None else universe,
                         universe,
                     )
-                    + struct.pack(">H", len(data))
-                    + (data.astype(numpy.uint8).tobytes()[1:])
+                    + struct.pack(">H", len(payload))
+                    + payload
                 )
                 self.data = p
             else:
@@ -960,10 +967,11 @@ class EnttecOpenUniverse(Universe):
         self.status = "Disconnect"
         self.statusChanged = {}
         # Sender needs the values to be there for setup
-        self.values = numpy.array([0.0] * channels, dtype="f4")
+        self.values = numpy.array([0.0] * (channels + 1), dtype="f4")
         self.sender = makeDMXSender(weakref.ref(self), portname, framerate)
 
-        Universe.__init__(self, name, channels)
+        # Index 0 is unused, so DMX channel N is at index N
+        Universe.__init__(self, name, channels + 1)
 
         self.sender.connect()
         self.hidden = False

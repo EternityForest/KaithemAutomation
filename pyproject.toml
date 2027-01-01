@@ -74,9 +74,12 @@ dependencies = [
     # The agentic conversation runtime.  Capabilities are composed from the
     # harness (FileSystem, argument repair, CodeMode); the "openai" extra of
     # slim provides the client the OpenRouter model talks to, and the
-    # "duckduckgo"/"web-fetch" extras back the web tools.
-    "pydantic-ai-harness[coder,code-mode]>=0.66.0",
-    "pydantic-ai-slim[openai,duckduckgo,web-fetch]>=2.66.0",
+    # "web-fetch" extra backs the web fetch tool.
+    "pydantic-ai-harness[coder]>=0.66.0",
+    # What the harness's CodeMode needs.  Its "code-mode" extra would also pull
+    # in a search engine scraper that we must not use.
+    "pydantic-monty>=1.4.0,<2",
+    "pydantic-ai-slim[openai,web-fetch]>=2.66.0",
     "types-jsonschema",
     "stamina>=24.2.0",
     "stream-zip>=0.0.83",

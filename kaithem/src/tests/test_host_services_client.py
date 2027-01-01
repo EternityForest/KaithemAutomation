@@ -85,7 +85,9 @@ def _fake_pam_authenticate(
 
 
 @pytest.fixture
-def linux_plugin_token(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+def linux_plugin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[auth.BaseAuthenticationPlugin]:
     """Fake host-services server so ``admin2`` logs in via the plugin."""
     assert FAKE_USER not in auth.Users, (
         "test precondition: admin2 must not be a configured user"
@@ -175,11 +177,8 @@ def linux_plugin_token(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
     fake_pam.__dict__["authenticate"] = _fake_pam_authenticate
     monkeypatch.setitem(sys.modules, "pam", fake_pam)
 
-    token = getattr(plugin, "token", None)
-    assert isinstance(token, str) and token
-
     try:
-        yield token
+        yield plugin
     finally:
         stop.set()
         thread.join(timeout=5)
@@ -187,12 +186,24 @@ def linux_plugin_token(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
         socket_path.unlink(missing_ok=True)
 
 
-def test_host_services_login_succeeds(linux_plugin_token: str):
+def test_host_services_login_succeeds(
+    linux_plugin: auth.BaseAuthenticationPlugin,
+):
     token = auth.userLogin(FAKE_USER, FAKE_PASSWORD)
-    assert token == linux_plugin_token
+    other = auth.userLogin(FAKE_USER, FAKE_PASSWORD)
+    assert token != "failure" and token != other
+    assert token in linux_plugin.tokens
+
+    # Logging out only ends that one session
+    auth.logout(token)
+    assert token not in linux_plugin.tokens
+    assert other in linux_plugin.tokens
+    auth.logout(other)
 
 
-def test_host_services_login_fails_with_wrong_password(linux_plugin_token: str):
+def test_host_services_login_fails_with_wrong_password(
+    linux_plugin: auth.BaseAuthenticationPlugin,
+):
     assert auth.userLogin(FAKE_USER, "wrong-password") == "failure"
 
 

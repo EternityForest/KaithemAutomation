@@ -52,6 +52,18 @@ Replacing it is the brand new debugger, a true DAP debugger that can debug the k
 * [coffin] BREAKING Global midi tags replaced with Chandler per-group MIDI settings
 * [sparkles] Chandler multilayered audio, multiple audio and screen display events er cue.
 * [coffin] BREAKING chandler MQTT support removed
+* [security] Guests can no longer view admin info on new installs. Viewing or downloading raw resource config, which can include passwords, now always needs system_admin. Existing installs should remove view_admin_info from the Guests group.
+* [security] Wrong passwords now count as failed logins, so the rate limit and the failed login log work.
+* [security] Changing a password ends all of that user's sessions. Logging out now ends the session on the server, and only on that device.
+* [security] BREAKING "Disallow login from IP outside of LAN" is now actually enforced. It is on by default for the Linux system user. VPN addresses such as Tailscale's 100.x range don't count as LAN.
+* [security] 172.16.x.x to 172.31.x.x, as used by Docker, now count as LAN addresses.
+* [bug] BREAKING Tag history older than the configured history length is now really deleted. Export anything you want to keep before updating.
+* [bug] Enttec DMX output no longer flashes the lights when connecting.
+* [bug] DMX channel 512 is now usable. Art-Net packets have the right length, and values over 255 no longer wrap around.
+* [bug] Saving a resource can no longer leave a half written file after a crash or power loss.
+* [bug] The acknowledge_alerts permission now works.
+* [coffin] DuckDuckGo web search tool for AI conversations removed.
+* [sparkles] The map tile server identifies itself to tile providers, and all remote tile downloads share one rate limit.
 
 
 ### 0.98.0

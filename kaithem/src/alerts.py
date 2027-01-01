@@ -60,7 +60,7 @@ def get_alerts_sync_doc() -> syncdb.SyncDatabase:
     if _alerts_sync_doc is None:
         _alerts_sync_doc = syncdb.SyncDatabase.get("/system/active_alerts")
         # Set default permissions - anyone with view_status can read,
-        # users/alerts.acknowledge can write
+        # acknowledge_alerts can write
         _alerts_sync_doc.set_permissions("view_status", "__never__")
     return _alerts_sync_doc
 
@@ -307,7 +307,7 @@ class Alert:
         self._pre_disable_state = ""
 
         self.permissions = permissions + ["view_status"]
-        self.ackPermissions = ackPermissions + ["users/alerts.acknowledge"]
+        self.ackPermissions = ackPermissions + ["acknowledge_alerts"]
         self.silent = silent
 
         self.priority = priority
@@ -599,7 +599,7 @@ def acknowledge_alert(alert_id: str):
     Acknowledge an alert by ID. Requires acknowledge_alerts permission.
     """
     try:
-        pages.require("users/alerts.acknowledge")
+        pages.require("acknowledge_alerts")
     except PermissionError:
         return {"error": "Permission denied"}, 403
 

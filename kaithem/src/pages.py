@@ -350,13 +350,7 @@ def getAcessingUser(asgi=None, quart_req=None) -> str:
     if "Authorization" in headers:
         x = headers["Authorization"].split("Basic ")
         if len(x) > 1:
-            # Get username and password from http header
-            b = base64.b64decode(x[1]).decode()
-            b = b.split(";")
-
-            # Get token using username and password
-            auth.userLogin(b[0], b[1])
-            # Check the credentials of that token
+            # Passwords in the header aren't supported. Only the cookie counts.
             try:
                 return auth.whoHasToken(cookie["kaithem_auth"])
             except KeyError:

@@ -378,7 +378,7 @@ def test_default_and_admin_tool_lists_are_registered():
     assert set(tools_module.DEFAULT_TOOLS) < set(
         tools_module.ADMIN_WORKSPACE_TOOLS
     )
-    assert {"image_gen", "speech", "web_search", "web_fetch"} <= set(
+    assert {"image_gen", "speech", "web_fetch"} <= set(
         tools_module.ADMIN_WORKSPACE_TOOLS
     )
     assert {"song", "video"} <= set(tools_module.ADMIN_WORKSPACE_TOOLS)

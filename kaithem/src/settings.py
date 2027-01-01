@@ -408,15 +408,26 @@ def changepwd(**kwargs):
     if not auth.userLogin(u, kwargs["old"]) == "failure":
         if kwargs["new"] == kwargs["new2"]:
             auth.changePassword(u, kwargs["new"])
+            # That ended every session, so keep this browser logged in
+            auth.assignNewToken(u, False)
         else:
             return quart.redirect("/errors/mismatch")
     else:
         return quart.redirect("/errors/loginerror")
     messagebus.post_message(
-        "/system/auth/user/selfchangedepassword", pages.getAcessingUser()
+        "/system/auth/user/selfchangedepassword", u
     )
 
-    return quart.redirect("/")
+    r = quart.redirect("/")
+    r.set_cookie(
+        "kaithem_auth",
+        auth.Users[u].token or "",
+        samesite="Strict",
+        path="/",
+        httponly=True,
+        secure=False,
+    )
+    return r
 
 
 @legacy_route

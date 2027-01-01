@@ -73,10 +73,6 @@ async def login():
         if not kwargs["password"]:
             kwargs["password"] = "password"  # pragma: allowlist secret
 
-        if auth.getUserSetting(pages.getAcessingUser(), "restrict-lan"):
-            if not util.is_private_ip(quart.request.remote_addr):
-                r = quart.redirect("/errors/localonly")
-
         # Insert a delay that has a random component of up to 256us that is derived from the username
         # and password, to prevent anyone from being able to average it out, as it is the same per
         # query
@@ -97,6 +93,17 @@ async def login():
                     )
 
         if not x == "failure":
+            # Checked only after the password, so that this can't be used to
+            # find out which accounts are restricted.
+            if auth.getUserSetting(kwargs["username"], "restrict-lan"):
+                if not util.is_private_ip(quart.request.remote_addr or ""):
+                    auth.logout(x)
+                    messagebus.post_message(
+                        "/system/auth/loginfail",
+                        [kwargs["username"], quart.request.remote_addr],
+                    )
+                    return quart.redirect("/errors/localonly")
+
             if "maxgotime" in kwargs:
                 if time.time() > float(kwargs["maxgotime"]):
                     r = quart.redirect("/")
@@ -151,16 +158,21 @@ async def login():
 @unauthenticated
 @quart_app.app.route("/login/logout", methods=["POST"])
 def logout():
-    # Delete token on client
     pages.postOnly()
-    if quart.request.cookies["kaithem_auth"] in auth.Tokens:
-        messagebus.post_message(
-            "/system/auth/logout",
-            [
-                auth.whoHasToken(quart.request.cookies["kaithem_auth"]),
-                quart.request.remote_addr,
-            ],
-        )
+    token = quart.request.cookies.get("kaithem_auth", "")
+    if token:
+        try:
+            user = auth.whoHasToken(token)
+        except KeyError:
+            user = None
+
+        # Invalidate it on the server too, not just in this browser
+        auth.logout(token)
+
+        if user:
+            messagebus.post_message(
+                "/system/auth/logout", [user, quart.request.remote_addr]
+            )
     r = quart.redirect("/index")
     r.set_cookie(
         "kaithem_auth",

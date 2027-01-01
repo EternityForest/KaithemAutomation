@@ -2,6 +2,7 @@
 """Filesystem helpers that must stay importable before the app starts."""
 
 import os
+import uuid
 
 
 class PathOutsideBaseError(ValueError):
@@ -26,6 +27,43 @@ def safe_join(base: str, *parts: str) -> str:
             f"Path {candidate!r} is outside of {real_base!r}"
         )
     return candidate
+
+
+def atomic_write(path: str, data: bytes, mode: int = 0o660) -> None:
+    """Replace a file so that a crash or power loss at any point leaves
+    either the complete old version or the complete new one.
+
+    If ``path`` is a symlink, the file it points to is replaced.
+    """
+    path = os.path.realpath(path)
+    parent = os.path.dirname(path)
+    # Same folder, as renaming is only atomic within one filesystem.
+    # Files starting with a dot are ignored by the module loader.
+    temporary = os.path.join(
+        parent, f".{os.path.basename(path)}.{uuid.uuid4().hex}.tmp"
+    )
+    try:
+        with open(temporary, "wb") as f:
+            os.chmod(temporary, mode)
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        if os.path.lexists(temporary):
+            os.unlink(temporary)
+        raise
+
+    # Make the rename itself survive a power loss
+    try:
+        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        # Some network filesystems can't sync directories
+        pass
 
 
 def clear_dir_keep_mounts(path: str) -> None:

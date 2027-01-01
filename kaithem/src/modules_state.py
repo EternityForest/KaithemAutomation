@@ -30,7 +30,7 @@ from kaithem.api.resource_types import (
 )
 from kaithem.src.validation_util import validate_args
 
-from . import context_restrictions, directories, util
+from . import context_restrictions, directories, fsutil, util
 from .util import url
 
 # Dummy keeps linter happy
@@ -292,6 +292,7 @@ def writeResource(
         return
 
     files = serializeResource(resource_name, obj)
+    fn = None
 
     for bn in files:
         if not ".".join(bn.split(".")[:-1]) == resource_name.split("/")[-1]:
@@ -311,17 +312,13 @@ def writeResource(
         if os.path.isfile(fn):
             with open(fn, "rb") as f:
                 if f.read() == data:
-                    return fn
+                    continue
 
         os.makedirs(os.path.dirname(fn), exist_ok=True)
 
-        with open(fn, "wb") as f:
-            util.chmod_private_try(fn, execute=False)
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
+        fsutil.atomic_write(fn, data)
 
-            return fn
+    return fn
 
 
 @validate_args

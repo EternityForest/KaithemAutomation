@@ -32,6 +32,7 @@ from typing import Any, final, override
 import structlog
 import yaml
 from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerificationError
 
 from kaithem.src.validation_util import validate_args
 
@@ -182,6 +183,27 @@ def changeUsername(old: str, new: str) -> None:
         dumpDatabase()
 
 
+def revoke_user_tokens(user: str) -> None:
+    """Log a user out of every session, including ones from before the
+    last restart."""
+    with lock:
+        for i in [i for i in tokenHashes if tokenHashes[i]["username"] == user]:
+            del tokenHashes[i]
+
+        for i in [i for i in Tokens if Tokens[i]["username"] == user]:
+            del Tokens[i]
+
+        if user in Users:
+            Users[user].token = None
+
+        db = sqlite3.connect(tokens_db_fn)
+        try:
+            db.execute("DELETE FROM tokens WHERE username=?", (user,))
+            db.commit()
+        finally:
+            db.close()
+
+
 def changePassword(
     user: str, newpassword: str, useSystem: bool = False
 ) -> None:
@@ -190,8 +212,14 @@ def changePassword(
         raise ValueError("Password cannot be longer than 256 bytes")
 
     with lock:
+        # Whoever knew the old password must not stay logged in.
+        revoke_user_tokens(user)
+
         if useSystem:
             Users[user]["password"] = "system"  # pragma: allowlist secret
+            # Without an algorithm, only the system login plugin handles them
+            Users[user].pop("algorithm", None)
+            Users[user].pop("salt", None)
             dumpDatabase()
             return
 
@@ -223,27 +251,9 @@ def set_user_if_not_exists(username: str, data: User) -> None:
 
 
 def removeUser(user: str) -> None:
-    global tokenHashes
     with lock:
-        x = Users.pop(user)
-        # If the user has a token, delete that too
-        if x.token in Tokens:
-            Tokens.pop(x.token)
-
-        to_rm = []
-        for i in tokenHashes:
-            u = tokenHashes[i]
-            if u["username"] == user:
-                to_rm.append(i)
-        for i in to_rm:
-            del tokenHashes[i]
-
-        db = sqlite3.connect(tokens_db_fn)
-        c = db.cursor()
-        c.execute("DELETE FROM tokens WHERE username=?", (user,))
-        db.commit()
-        db.close()
-
+        revoke_user_tokens(user)
+        Users.pop(user)
         dumpDatabase()
 
 
@@ -465,11 +475,30 @@ class KaithemConfiguredUserAuthenticationPlugin(BaseAuthenticationPlugin):
         return None
 
     @override
+    def logout(self, token: str):
+        with lock:
+            tokenhash = hashToken(token)
+            user = tokenHashes.pop(tokenhash, None)
+            if user is None:
+                return
+
+            Tokens.pop(token, None)
+            if user.token == token:
+                user.token = None
+
+            db = sqlite3.connect(tokens_db_fn)
+            try:
+                db.execute("DELETE FROM tokens WHERE tokenhash=?", (tokenhash,))
+                db.commit()
+            finally:
+                db.close()
+
+    @override
     def password_login(
         self, username: str, password: str, **kwargs: Any
     ) -> str | None:
-        """Reuse the same token for every login over and over even
-        though we have code for multiple tokens per user"""
+        """Every login gets its own token, so that logging out on one
+        device does not log out the others."""
 
         with lock:
             if username in Users and ("password" in Users[username]):
@@ -491,22 +520,23 @@ class KaithemConfiguredUserAuthenticationPlugin(BaseAuthenticationPlugin):
                         ),
                         m,
                     ):
-                        # We can't just always assign a new
-                        # token because then every login would
-                        # make disk activity
-                        if not Users[username].token:
-                            assignNewToken(username, False)
+                        assignNewToken(username, False)
                         x = Users[username].token
                         assert x
                         return x
                 else:
                     ph = PasswordHasher()
-                    if ph.verify(Users[username]["password"], password):
-                        if not Users[username].token:
-                            assignNewToken(username, False)
-                        x = Users[username].token
-                        assert x
-                        return x
+                    try:
+                        ph.verify(Users[username]["password"], password)
+                    except (VerificationError, InvalidHashError):
+                        # argon2 raises on a wrong password.  This has to
+                        # be an ordinary failed login, or the rate limit
+                        # and the failed login log never see it.
+                        return None
+                    assignNewToken(username, False)
+                    x = Users[username].token
+                    assert x
+                    return x
             return None
 
 
@@ -544,6 +574,15 @@ def userLogin(username: str, password: str) -> str:
         if x:
             return x
     return "failure"
+
+
+def logout(token: str) -> None:
+    """Invalidate one session token, whichever plugin issued it."""
+    for i in auth_plugins:
+        try:
+            i.logout(token)
+        except Exception:
+            logger.exception("Error in authentication plugin logout")
 
 
 def checkTokenPermission(token: str, permission: str) -> bool:
@@ -649,6 +688,11 @@ def hashToken(token: str) -> str:
     ).decode()
 
 
+# Kiosks and wall displays stay logged in for a long time while other devices
+# come and go, so this is high enough not to evict them in normal use.
+MAX_TOKENS_PER_USER = 256
+
+
 def assignNewToken(user: str, logout_old: bool = True) -> None:
     """if logout_old is true, Log user out of everything"""
     global tokenHashes
@@ -657,21 +701,7 @@ def assignNewToken(user: str, logout_old: bool = True) -> None:
         x = base64.b64encode(os.urandom(24)).decode()
 
         if logout_old:
-            to_rm = []
-            for i in tokenHashes:
-                u = tokenHashes[i]
-                if u["username"] == user:
-                    to_rm.append(i)
-            for i in to_rm:
-                del tokenHashes[i]
-
-            to_rm = []
-            for i in Tokens:
-                u = Tokens[i]
-                if u["username"] == user:
-                    to_rm.append(i)
-            for i in to_rm:
-                del Tokens[i]
+            revoke_user_tokens(user)
 
         Users[user].token = x
         Tokens[x] = Users[user]
@@ -680,26 +710,22 @@ def assignNewToken(user: str, logout_old: bool = True) -> None:
         db = sqlite3.connect(tokens_db_fn)
         c = db.cursor()
 
-        if logout_old:
-            c.execute("DELETE FROM tokens WHERE username=?", (user,))
-        else:
-            # Delete all but the most recent
-            # 32 tokens for the user, sorting by rowid
-            c.execute(
-                "SELECT rowid FROM tokens WHERE username=? ORDER BY rowid ASC",
-                (user,),
-            )
-            token_rows = c.fetchall()
-            old_tokens = [i[0] for i in token_rows]
-            old_tokens = old_tokens[-32:]
-            if len(old_tokens) > 32:
-                for i in old_tokens:
-                    c.execute("DELETE FROM tokens WHERE rowid=?)", (i,))
-
         c.execute(
             "INSERT INTO tokens VALUES(?,?,?)",
             (user, hashToken(x), "{}"),
         )
+
+        # Keep only the most recent tokens
+        c.execute(
+            "SELECT rowid, tokenhash FROM tokens WHERE username=? "
+            "ORDER BY rowid DESC LIMIT -1 OFFSET ?",
+            (user, MAX_TOKENS_PER_USER),
+        )
+        for rowid, tokenhash in c.fetchall():
+            c.execute("DELETE FROM tokens WHERE rowid=?", (rowid,))
+            tokenHashes.pop(tokenhash, None)
+            for i in [i for i in Tokens if hashToken(i) == tokenhash]:
+                del Tokens[i]
         db.commit()
         db.close()
 

@@ -144,9 +144,14 @@ async def test_fixtures_to_dmx():
             for attempt in stamina.retry_context(on=AssertionError):
                 with attempt:
                     x = b""
-                    time.sleep(0.1)
-                    x += os.read(master_fd, 1024)
-                    assert x.startswith(bytes([0, 39, 89, 96, 0]))
+                    for _ in range(4):
+                        time.sleep(0.1)
+                        x += os.read(master_fd, 1024)
+                    frame = bytes([0, 39, 89, 96, 0])
+                    first = x.index(frame) if frame in x else -1
+                    assert first >= 0
+                    # Start code plus all 512 channels
+                    assert x.find(frame, first + 1) == first + 513
 
     finally:
         os.close(master_fd)
@@ -233,9 +238,8 @@ async def test_artnet_universe():
                 # Physical + SubUniverse, little endian
                 assert struct.unpack("<H", pkt[14:16])[0] == 7
                 # Length field matches the universe channel count
-                assert struct.unpack(">H", pkt[16:18])[0] == len(
-                    universes.universes["artnet_test"]().values
-                )
+                assert struct.unpack(">H", pkt[16:18])[0] == 128
+                assert len(pkt) == 18 + 128
                 # DMX starts at channel 1, so payload[0] is universe index 1
                 payload = pkt[18:]
             return payload

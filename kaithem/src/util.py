@@ -4,6 +4,7 @@ import datetime
 import difflib
 import getpass
 import hashlib
+import ipaddress
 import os
 import re
 import reprlib
@@ -350,30 +351,17 @@ def unique_number():
     return x
 
 
-def is_private_ip(ip):
-    ip = ip.removeprefix("::ffff:")
-    if "." in ip:
-        ip = [int(i) for i in ip.split(".")]
-
-        if ip[0] == 10 or ip[0] == 127:
-            return True
-
-        elif ip[0] == [172]:
-            if ip[1] >= 16 and ip[1] <= 31:
-                return True
-
-        elif ip[0] == 192 and ip[1] == 168:
-            return True
-
+def is_private_ip(ip: str) -> bool:
+    """True for loopback, link local, and private network addresses."""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
         return False
 
-    if ip == "::1":
-        return True
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
 
-    elif ip.startswith(("fc", "fd", "fe80")):
-        return True
-
-    return False
+    return addr.is_private or addr.is_loopback or addr.is_link_local
 
 
 srepr = reprlib.Repr()

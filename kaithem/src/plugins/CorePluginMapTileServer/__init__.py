@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import asyncio
+import importlib.metadata
 import io
 import json
 import os
@@ -13,6 +15,7 @@ import PIL
 import quart
 import structlog
 from scullery import scheduling
+from scullery.ratelimits import RateLimiter
 
 from kaithem.api import settings
 from kaithem.api.decorator_tags import unauthenticated
@@ -29,9 +32,54 @@ def get_avif_fn(x, y, z, map="openstreetmap"):
     return os.path.join(directories.vardir, "maptiles", map, z, x, f"{y}.avif")
 
 
+try:
+    _version = importlib.metadata.version("kaithem")
+except importlib.metadata.PackageNotFoundError:
+    _version = "unknown"
+
+# Tile providers such as OpenStreetMap require every app to identify itself,
+# and block the defaults of HTTP libraries.
+USER_AGENT = (
+    f"KaithemAutomation/{_version} "
+    "(+https://github.com/EternityForest/KaithemAutomation)"
+)
+
+# Map tiles come from donated servers that forbid bulk downloads.  This one
+# limit is shared by every user, layer, and plugin, and is meant to be about
+# what one person can use by scrolling around by hand.  The burst covers a
+# few screens of tiles.  Do not raise it, or fetch tiles without it.
+TILE_FETCHES_PER_SECOND = 2
+TILE_FETCH_BURST = 150
+remote_tile_rate_limit = RateLimiter(
+    hz=TILE_FETCHES_PER_SECOND, burst=TILE_FETCH_BURST
+)
+_rate_limit_lock = threading.Lock()
+
+# How long a tile request may wait for its turn before giving up
+TILE_FETCH_MAX_WAIT = 15
+
+
+class TileRateLimitError(RuntimeError):
+    """Too many remote tiles were requested."""
+
+
+async def _wait_for_rate_limit() -> None:
+    deadline = time.monotonic() + TILE_FETCH_MAX_WAIT
+    while True:
+        with _rate_limit_lock:
+            if remote_tile_rate_limit.limit():
+                return
+        if time.monotonic() >= deadline:
+            raise TileRateLimitError("Too many map tiles requested")
+        await asyncio.sleep(0.25)
+
+
 async def fetch(f) -> bytes:
+    """Fetch a remote tile.  All remote tile access must go through here."""
+    await _wait_for_rate_limit()
+
     async with niquests.AsyncSession() as s:
-        r = await s.get(f)
+        r = await s.get(f, headers={"User-Agent": USER_AGENT})
         r.raise_for_status()
     assert r.content
     return r.content
@@ -240,6 +288,8 @@ async def get_tile(x, y, z, map="openstreetmap"):
                 url = url_template.format(z=z, x=x, y=y)
                 r = await fetch(url)
                 break
+            except TileRateLimitError:
+                raise
             except Exception as e:
                 last_error = e
                 continue
@@ -284,7 +334,14 @@ async def serve_map_tile(z, x, y):
             img.save(b, format="png")
             return quart.Response(b.getvalue(), mimetype="image/png")
 
-        await get_tile(x, y, z, map)
+        try:
+            await get_tile(x, y, z, map)
+        except TileRateLimitError:
+            return quart.Response(
+                "Too many map tiles requested",
+                status=429,
+                headers={"Retry-After": "30"},
+            )
 
         fn = get_fn(x, y, z, map)
         if os.path.exists(get_fn(x, y, z, map)):

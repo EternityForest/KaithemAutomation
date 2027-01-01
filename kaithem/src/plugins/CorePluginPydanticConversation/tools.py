@@ -48,7 +48,6 @@ ADMIN_WORKSPACE_TOOLS: tuple[str, ...] = (
     "song",
     "video",
     "speech",
-    "web_search",
     "web_fetch",
     "code_mode",
 )
@@ -657,12 +656,6 @@ def _build_video(context: ToolContext) -> Tool:
 # -- pydantic-ai provided tools -------------------------------------------
 
 
-def _build_web_search(context: ToolContext) -> Any:
-    from pydantic_ai.capabilities import WebSearch
-
-    return WebSearch(local="duckduckgo")
-
-
 def _build_web_fetch(context: ToolContext) -> Any:
     from pydantic_ai.capabilities import WebFetch
 
@@ -718,14 +711,6 @@ register_tool(
         label="Speech and sound effects",
         description="Generate spoken audio or sound effects as files.",
         factory=_build_speech,
-    )
-)
-register_tool(
-    ToolSpec(
-        name="web_search",
-        label="Web search",
-        description="Search the web with DuckDuckGo.",
-        factory=_build_web_search,
     )
 )
 register_tool(

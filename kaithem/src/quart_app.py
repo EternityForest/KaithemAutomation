@@ -56,6 +56,13 @@ def handle_login_exception():
     return Response(r, status=500)
 
 
+@unauthenticated
+@app.route("/errors/localonly")
+def handle_local_only_login():
+    r = pages.get_template("errors/localonly.html").render()
+    return Response(r, status=403)
+
+
 @app.errorhandler(NotFound)
 def handle_404_exception(e):
     r = pages.get_template("errors/e404.html").render()

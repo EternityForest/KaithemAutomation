@@ -23,17 +23,22 @@ host_service_socket_path = default_socket_path()
 
 class LinuxSystemUserAuthenticationPlugin(BaseAuthenticationPlugin):
     def __init__(self):
-        self.token = base64.b64encode(os.urandom(24)).decode()
+        # One per login, so logging out on one device leaves the others alone
+        self.tokens: set[str] = set()
         self.user = getpass.getuser()
 
     @override
     def logout(self, token: str):
-        if token == self.token:
-            self.token = base64.b64encode(os.urandom(24)).decode()
+        self.tokens.discard(token)
+
+    def _new_token(self) -> str:
+        token = base64.b64encode(os.urandom(24)).decode()
+        self.tokens.add(token)
+        return token
 
     @override
     def token_to_user(self, token: str) -> User | None:
-        if token == self.token:
+        if token in self.tokens:
             return self.get_system_user_db()[self.user]
 
     @override
@@ -47,7 +52,7 @@ class LinuxSystemUserAuthenticationPlugin(BaseAuthenticationPlugin):
                 if os.path.exists(host_service_socket_path):
                     try:
                         if check_password_on_host(username, password):
-                            return self.token
+                            return self._new_token()
                     except Exception:
                         logger.exception("Failed to check password on host")
 
@@ -59,7 +64,7 @@ class LinuxSystemUserAuthenticationPlugin(BaseAuthenticationPlugin):
                     p = pam
                 # pyrefly: ignore [missing-attribute]
                 if p.authenticate(username, password):
-                    return self.token
+                    return self._new_token()
 
 
 def addLinuxSystemUser() -> None:

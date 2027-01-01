@@ -72,7 +72,7 @@ async def uploadresourcetarget(module):
 
 @quart_app.app.route("/modules/module/<module>/download_resource/<obj>")
 def download_resource(module, obj):
-    pages.require("view_admin_info")
+    pages.require("system_admin")
     if (
         modules_state.ActiveModules[module][obj]["resource"]["type"]
         in modules_state.resource_types
@@ -93,7 +93,7 @@ def download_resource(module, obj):
 @quart_app.app.route("/modules/yamldownload/<module>")
 def yamldownload(module):
     try:
-        pages.require("view_admin_info")
+        pages.require("system_admin")
     except PermissionError:
         return pages.loginredirect(pages.geturl())
     fn = util.url(
