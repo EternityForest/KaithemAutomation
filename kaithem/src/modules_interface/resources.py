@@ -41,14 +41,10 @@ logger = structlog.get_logger(__name__)
 @quart_app.app.route("/modules/module/<module>/resource/<path:resource>")
 def resource_page(module, resource):
     try:
-        pages.require("view_admin_info")
+        pages.require("system_admin")
     except PermissionError:
         return pages.loginredirect(pages.geturl())
     kwargs = request.args
-    try:
-        pages.require("view_admin_info")
-    except PermissionError:
-        return pages.loginredirect(pages.geturl())
 
     version = kwargs.get("version", "__live__")
 
@@ -622,7 +618,7 @@ async def update_resource_metadata(module, resource):
 )
 async def resource_metadata_page(module, resource):
     try:
-        pages.require("view_admin_info")
+        pages.require("system_admin")
     except PermissionError:
         return pages.loginredirect(pages.geturl())
     d = dialogs.SimpleDialog(f"Update resource metadata in {module}")
