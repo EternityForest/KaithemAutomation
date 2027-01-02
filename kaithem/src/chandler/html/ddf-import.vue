@@ -35,7 +35,7 @@
 
 <script setup>
 import { ref } from 'vue'
-import { api_link } from "./boardapi.mjs";
+import { api_link, reportFailedWrite } from "./boardapi.mjs";
 
 const selected = ref({})
 const search = ref('')
@@ -51,10 +51,11 @@ const onReaderLoad = (event) => {
 
 const importfixture = () => {
   globalThis.doSerialized(async () => {
-    await fetch("/chandler/api/set-fixture-class-opz/" + encodeURIComponent(selected.value['name']), {
+    const response = await fetch("/chandler/api/set-fixture-class-opz/" + encodeURIComponent(selected.value['name']), {
       method: "PUT",
       body: JSON.stringify(selected.value),
     });
+    reportFailedWrite(response, 'fixture type');
   }).catch(function (error) {
     alert("Could not import fixture: " + error);
   });

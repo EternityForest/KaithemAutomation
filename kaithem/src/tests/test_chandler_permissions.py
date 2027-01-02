@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Chandler operators can run a show, but not change group settings."""
+"""Chandler operators can run a show, but not edit it."""
 
 import json
 import uuid
@@ -78,12 +78,63 @@ def test_operator_cannot_change_group_settings(users, group):
     assert group.priority == 77
 
 
+def test_operator_cannot_edit_cues_fixtures_or_universes(users, group):
+    operator, admin = users
+    cue = group.cues["default"]
+    board = group.board.name
+    fixture = {"channels": [{"name": "red", "type": "red"}]}
+
+    props = f"/chandler/api/set-cue-properties/{cue.id}"
+    fixture_url = f"/chandler/api/set-fixture-class/{board}/permtest"
+    for path, body in (
+        (props, {"notes": "changed"}),
+        (f"/chandler/api/set-cue-value/{cue.id}/default/dmx/1?value=5", None),
+        (
+            f"/chandler/api/set-cue-keypoint-position/{cue.id}"
+            "/default/dmx?position=0",
+            None,
+        ),
+        (
+            f"/chandler/api/set-cue-keypoint-meta/{cue.id}/default/dmx/1?value=5",
+            None,
+        ),
+        (f"/chandler/api/set-cue-effect-meta/{cue.id}/default?value=null", None),
+        (f"/chandler/api/rename-cue/{group.id}/default/other", None),
+        (fixture_url, fixture),
+        (f"/chandler/api/set-fixture-class-opz/{board}", fixture),
+        (f"/chandler/api/rm-fixture-class/{board}/permtest", None),
+        (f"/chandler/api/import-file/{board}", None),
+        (f"/chandler/api/delete-universe/{board}/dmx", None),
+    ):
+        response = _put(path, operator, body)
+        assert response.status_code == 302, path
+        assert "/login" in response.headers["location"], path
+    assert cue.notes != "changed"
+    assert "permtest" not in group.board.fixture_classes
+
+    assert _put(props, admin, {"notes": "changed"}).status_code == 200
+    assert cue.notes == "changed"
+    assert _put(fixture_url, admin, fixture).status_code == 200
+    assert "permtest" in group.board.fixture_classes
+
+
 def test_operator_keeps_live_controls(users, group):
     operator, _ = users
+    cue = group.cues["default"]
     for path, body in (
+        (f"/chandler/api/go-to-cue-by-cue-id/{cue.id}", None),
+        (f"/chandler/api/go-to-cue-by-name/{group.id}/default", None),
         (f"/chandler/api/group-go/{group.id}", None),
         (f"/chandler/api/group-add-time/{group.id}", {"minutes": 1}),
         (f"/chandler/api/refresh-group-cue-providers/{group.id}", None),
         (f"/chandler/api/group-stop/{group.id}", None),
     ):
         assert _put(path, operator, body).status_code == 200, path
+
+    # These go over the websocket, which checks the user by name
+    username = next(u for u in auth.Users if auth.Users[u].token == operator)
+    group.board._onmsg(username, ["setalpha", group.id, 0.5], "test")
+    assert group.alpha == 0.5
+    group.board._onmsg(username, ["shortcut", "no_such_shortcut"], "test")
+    with pytest.raises(PermissionError):
+        group.board._onmsg(username, ["rmcue", cue.id], "test")

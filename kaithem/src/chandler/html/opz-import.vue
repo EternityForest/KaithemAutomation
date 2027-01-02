@@ -48,7 +48,7 @@
 <script setup>
 import { ref, reactive } from 'vue';
 
-import { boardname } from './boardapi.mjs';
+import { boardname, reportFailedWrite } from './boardapi.mjs';
 
 const search = ref('');
 const selected = ref({});
@@ -68,7 +68,7 @@ function onReaderLoad(event) {
 function importfixture() {
   globalThis
     .doSerialized(async () => {
-      await fetch(
+      const response = await fetch(
         '/chandler/api/set-fixture-class-opz/' +
           encodeURIComponent(boardname.value),
         {
@@ -76,6 +76,7 @@ function importfixture() {
           body: JSON.stringify(selected.value),
         }
       );
+      reportFailedWrite(response, 'fixture type');
     })
     .catch(function (error) {
       alert('Could not import fixture: ' + error);
