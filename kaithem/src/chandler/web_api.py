@@ -104,7 +104,7 @@ async def add_chandler_group(board: str, group_name: str):
 )
 async def set_fixture_class(board: str, fixture_type_name: str):
     """Set a fixture class definition."""
-    require("chandler_operator")
+    require("system_admin")
 
     data = json.loads(await request.body)
 
@@ -133,7 +133,7 @@ async def set_fixture_class(board: str, fixture_type_name: str):
 )
 async def set_fixture_class_opz(board: str):
     """Set a fixture class from OPZ/DDF format (simplified channel types)."""
-    require("chandler_operator")
+    require("system_admin")
 
     data = json.loads(await request.body)
 
@@ -178,7 +178,7 @@ async def set_fixture_class_opz(board: str):
 )
 async def rm_fixture_class(board: str, fixture_type_name: str):
     """Remove a fixture class."""
-    require("chandler_operator")
+    require("system_admin")
 
     @quart.ctx.copy_current_request_context
     def f():
@@ -194,7 +194,7 @@ async def rm_fixture_class(board: str, fixture_type_name: str):
 
 @quart_app.route("/chandler/api/import-file/<board>", methods=["PUT", "POST"])
 async def import_setup(board: str):
-    require("chandler_operator")
+    require("system_admin")
 
     form = await quart.request.form
 
@@ -245,7 +245,7 @@ async def set_cue_properties(cue_id: str):
     camelCase top level keys are converted to snake_case to that
     web code can use JS conventions.
     """
-    require("chandler_operator")
+    require("system_admin")
 
     kw = json.loads(await request.body)
 
@@ -302,7 +302,7 @@ async def set_cue_properties(cue_id: str):
 async def set_cue_value_rest(
     cue_id: str, effect: str, universe: str, channel: str
 ):
-    require("chandler_operator")
+    require("system_admin")
     v = json.loads(quart.request.args["value"])
 
     cue = cues[cue_id]
@@ -332,7 +332,7 @@ async def set_cue_value_rest(
     methods=["PUT"],
 )
 async def set_cue_keypoint_position(cue_id: str, effect: str, universe: str):
-    require("chandler_operator")
+    require("system_admin")
     cue = cues[cue_id]
     group = cue.group()
     if group:
@@ -356,13 +356,13 @@ async def set_cue_keypoint_position(cue_id: str, effect: str, universe: str):
 
 
 @quart_app.route(
-    "/chandler/api/set-cue-keypoint-meta/<cue_id>/<effect>/<universe>/<channel>",
+    "/chandler/api/set-cue-keypoint-meta/<cue_id>/<effect>/<universe>/<key>",
     methods=["PUT"],
 )
 async def set_cue_keypoint_meta(
     cue_id: str, effect: str, universe: str, key: str
 ):
-    require("chandler_operator")
+    require("system_admin")
     cue = cues[cue_id]
     group = cue.group()
     if group:
@@ -387,7 +387,7 @@ async def set_cue_keypoint_meta(
     methods=["PUT"],
 )
 async def set_cue_effect_rest(cue_id: str, effect: str):
-    require("chandler_operator")
+    require("system_admin")
     v = json.loads(quart.request.args["value"])
 
     cue = cues[cue_id]

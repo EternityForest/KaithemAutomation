@@ -202,12 +202,23 @@ export function getPluginSchema(type, plugin) {
   }
   return null;
 }
-function groupPropertyErrorText(response, value) {
-  // The server answers a denied request by redirecting to the login page
-  if (response.redirected) {
-    return 'Changing group settings needs the system_admin permission.';
+/* Show an error if a write to the API was not accepted.
+Returns true if it failed. response is undefined if the request itself failed,
+which the caller has already reported.
+*/
+export function reportFailedWrite(response, what) {
+  if (response?.ok && !response.redirected) {
+    return false;
   }
-  return 'Error setting property, possible invalid value: ' + value;
+  if (response) {
+    // The server answers a denied request by redirecting to the login page
+    alert(
+      response.redirected
+        ? 'Editing the show needs the system_admin permission.'
+        : 'Error setting ' + what
+    );
+  }
+  return true;
 }
 
 // Slowly we want to migrate to these two generic setters
@@ -244,13 +255,10 @@ async function setGroupProperty(group, property, value) {
 
     let v = await response;
 
-    if (!v?.ok || v.redirected) {
+    if (reportFailedWrite(v, 'property, possible invalid value: ' + value)) {
       // Nothing was written, so no echo is coming.
       setAwaitMessage(null);
       delete pendingGroupPropertyWrites[group + property];
-      if (v) {
-        alert(groupPropertyErrorText(v, value));
-      }
       return;
     }
     await nextTick();
@@ -290,8 +298,10 @@ export async function restSetCueEffectMeta(cue, effect, value) {
 
     let v = await response;
 
-    if (!v.ok) {
-      alert('Error setting value, possible invalid value: ' + value);
+    if (reportFailedWrite(v, 'value, possible invalid value: ' + value)) {
+      // Nothing was written, so no echo is coming.
+      setAwaitMessage(null);
+      return;
     }
     await awaitMessage();
   });
@@ -335,9 +345,7 @@ async function restSetCueValue(cue, effect, universe, channel, value) {
     let v = await response;
 
     // await awaitMessage();
-    if (!v.ok) {
-      alert('Error setting value, possible invalid value: ' + value);
-    }
+    reportFailedWrite(v, 'value, possible invalid value: ' + value);
   });
 }
 
@@ -377,9 +385,7 @@ export async function restSetCueKeypointMeta(
 
     let v = await response;
 
-    if (!v.ok) {
-      alert('Error setting value, possible invalid value: ' + value);
-    }
+    reportFailedWrite(v, 'value, possible invalid value: ' + value);
   });
 }
 
@@ -407,13 +413,16 @@ async function setCueProperty(cue, property, value) {
       },
     });
 
+    let r;
     try {
-      let r = await p;
-      if (!r.ok) {
-        alert('Error setting property, possible invalid value: ' + value);
-      }
+      r = await p;
     } catch (error) {
       alert('Could not reach server: ' + error);
+    }
+    if (reportFailedWrite(r, 'property, possible invalid value: ' + value)) {
+      // Nothing was written, so no echo is coming.
+      setAwaitMessage(null);
+      return;
     }
 
     cuemeta.value[cue][property] = value;
@@ -449,9 +458,7 @@ function setGroupPropertyDeferred(group, property, value) {
       },
     })
       .then(function (response) {
-        if (!response.ok || response.redirected) {
-          alert(groupPropertyErrorText(response, value));
-        }
+        reportFailedWrite(response, 'property, possible invalid value: ' + value);
       })
       .catch(function (error) {
         alert('Error setting property: ' + error);

@@ -890,6 +890,7 @@ import {
   doSerialized,
   enqueueSerialized,
   noteFixtureClassWrite,
+  reportFailedWrite,
 } from './boardapi.mjs';
 
 import MediaBrowser from './media-browser.vue';
@@ -992,7 +993,7 @@ function delfixturetype() {
     selectedFixtureType.value = '';
     noteFixtureClassWrite(name, null);
     enqueueSerialized(async () => {
-      await fetch(
+      const response = await fetch(
         '/chandler/api/rm-fixture-class/' +
           encodeURIComponent(boardname.value) +
           '/' +
@@ -1001,6 +1002,7 @@ function delfixturetype() {
           method: 'PUT',
         }
       );
+      reportFailedWrite(response, 'fixture type: ' + name);
     }).catch(function (error) {
       alert('Could not remove fixture class: ' + error);
     });
@@ -1025,7 +1027,7 @@ function pushfixture(i) {
   const body = JSON.stringify(data);
   noteFixtureClassWrite(i, JSON.parse(body));
   enqueueSerialized(async () => {
-    await fetch(
+    const response = await fetch(
       '/chandler/api/set-fixture-class/' +
         encodeURIComponent(boardname.value) +
         '/' +
@@ -1035,6 +1037,7 @@ function pushfixture(i) {
         body,
       }
     );
+    reportFailedWrite(response, 'fixture type: ' + i);
   }).catch(function (error) {
     alert('Could not set fixture class: ' + error);
   });

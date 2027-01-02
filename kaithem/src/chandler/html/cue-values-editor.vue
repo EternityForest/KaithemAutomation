@@ -410,7 +410,8 @@ import {
   doSerialized,
   plugin_info,
   getPluginSchema,
-  setCueValue
+  setCueValue,
+  reportFailedWrite,
 } from "./boardapi.mjs";
 
 import { ref } from "vue";
@@ -447,9 +448,7 @@ async function moveKeypoint(cue, effect, universe, pos) {
 
     let v = await response;
 
-    if (!v.ok) {
-      alert("Error setting value, possible invalid value: " + pos);
-    }
+    reportFailedWrite(v, "value, possible invalid value: " + pos);
   });
 }
 
