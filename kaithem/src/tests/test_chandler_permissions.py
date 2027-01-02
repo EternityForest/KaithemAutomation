@@ -98,7 +98,10 @@ def test_operator_cannot_edit_cues_fixtures_or_universes(users, group):
             f"/chandler/api/set-cue-keypoint-meta/{cue.id}/default/dmx/1?value=5",
             None,
         ),
-        (f"/chandler/api/set-cue-effect-meta/{cue.id}/default?value=null", None),
+        (
+            f"/chandler/api/set-cue-effect-meta/{cue.id}/default?value=null",
+            None,
+        ),
         (f"/chandler/api/rename-cue/{group.id}/default/other", None),
         (fixture_url, fixture),
         (f"/chandler/api/set-fixture-class-opz/{board}", fixture),
