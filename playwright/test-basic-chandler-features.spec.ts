@@ -211,7 +211,7 @@ test("test", async ({ page }) => {
 
   await page.getByRole("button", { name: "tst1" }).click();
   await page.getByTestId("add-rm-fixtures-button").click();
-  await page.getByText("Channels").click();
+  await page.getByTestId("details-fixture-channels-summary").click();
 
   await expect(
     page.getByRole("heading", { name: "/test_chandler_tag" })

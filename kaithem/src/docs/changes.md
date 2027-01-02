@@ -27,6 +27,8 @@ Replacing it is the brand new debugger, a true DAP debugger that can debug the k
 
 * [bug] Main page now shows all alerts in any state other than normal.
 * [sparkles] Web based .pptx signage with editing and admin UI.
+* [bug] Local images, audio and video sent to a screen by a cue now load, and the slideshow preview on group cards shows the group's screen.
+* [bug] A cue playing to a screen ID that no longer exists falls back to the group's own screen instead of failing.
 * [sparkles] Log the hash of the codebase and all dirs on path at boot
 * [sparkles] New improved web text editor with folder snapshot/restore and Pydantic powered agentic coding(OpenRouter Key required)
 * [sparkles] New resource type: AI Conversation

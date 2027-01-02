@@ -14,4 +14,8 @@ test('test', async ({ page }) => {
   await page.getByLabel('Password:').fill('bad-pw');
   await page.getByRole('button', { name: 'Login as Registered User' }).click();
   await expect(page.getByRole('heading', { name: 'Error' })).toContainText('Error');
+
+  // A failed login locks the account for 3 seconds, which would break
+  // whichever test runs next
+  await page.waitForTimeout(3500);
 });

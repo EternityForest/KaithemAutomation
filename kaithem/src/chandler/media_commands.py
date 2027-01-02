@@ -84,6 +84,7 @@ class ChannelState:
     name: str
     handle: str
     file: str = ""
+    resolved: str = ""  # local path the file resolved to, if any
     output: str = ""
     raw_volume: float = 1.0
     playing: bool = False
@@ -216,12 +217,11 @@ class MediaCommandInterpreter:
             screen = find_screen_by_id(screen_id)
             if screen is not None:
                 return screen
-            if configured or rest.strip():
-                logger.warning(
-                    "Media output %s: no screen with id %s",
-                    output,
-                    screen_id,
-                )
+            logger.warning(
+                "Media output %s: no screen with id %s",
+                output,
+                screen_id,
+            )
         return self._virtual_screen_obj()
 
     @staticmethod
@@ -403,6 +403,7 @@ class MediaCommandInterpreter:
             ch = self._get_channel(channel_name)
             ch.raw_volume = raw_volume
             ch.file = file_value
+            ch.resolved = ""
             ch.output = output_value
             ch.started_at = started_at
             ch.playing = True
@@ -496,6 +497,8 @@ class MediaCommandInterpreter:
         # path as the file key; the server validates containment.
         if os.path.isfile(resolved):
             url = self._media_url(resolved)
+            with self._lock:
+                ch.resolved = resolved
         end_time, duration, loop_forever, loops = self._predict_end(
             started_at, command, resolved
         )
@@ -765,6 +768,20 @@ class MediaCommandInterpreter:
                 logger.debug("Preload failed for %s", path, exc_info=True)
 
     # -- manual override (iframe endpoint) -----------------------------------
+
+    def playing_path(self, file: str) -> str | None:
+        """Local path of a file some channel is playing on a screen.
+
+        ``file`` may be the name stored in the command or the path it
+        resolved to, which is what the screen's URL carries.
+        """
+        with self._lock:
+            for ch in self._channels.values():
+                if not (ch.playing and ch.resolved):
+                    continue
+                if file in (ch.file, ch.resolved):
+                    return ch.resolved
+        return None
 
     def list_channels(self) -> list[dict[str, Any]]:
         with self._lock:

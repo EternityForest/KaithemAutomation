@@ -69,13 +69,11 @@ test('test', async ({ page }) => {
     .click();
   await page
     .getByRole('row', { name: '220176__gameaudio__confirm-' })
-    .getByRole('button')
-    .nth(1)
+    .getByRole('button', { name: 'New(sound)' })
     .click();
   await page
-    .getByRole('row', { name: '320181__dland__hint.opus Set(' })
-    .getByRole('button')
-    .nth(4)
+    .getByRole('row', { name: '320181__dland__hint.opus' })
+    .getByRole('button', { name: 'New(slide)' })
     .click();
   await page.getByTestId('close-cue-media').click();
   await page.locator('#cuesbox').getByText('track_220176_gameaudio').click();

@@ -26,20 +26,19 @@ input {
       style="margin: 0px; padding: 0px"
       v-if="
         groupData?.slideOverlayUrl ||
-        cue?.slide ||
         cue?.markdown ||
         groupData?.doSlideshowEmbed ||
         groupData?.soundOutput == 'groupwebplayer' ||
-        cue?.soundOutput == 'groupwebplayer'
+        playsOnScreen(cue)
       ">
       <summary class="noselect">
-        <a :href="'./webmediadisplay?group=' + groupData.id">(slideshow)</a>
+        <a :href="'/virtual-screen/viewer/' + groupData.id">(slideshow)</a>
       </summary>
       <div class="preview-frame-wrapper">
         <iframe
           v-if="groupData.doSlideshowEmbed"
           class="preview-frame"
-          :src="'./webmediadisplay?group=' + groupData.id"></iframe>
+          :src="'/virtual-screen/viewer/' + groupData.id"></iframe>
       </div>
     </details>
 
@@ -72,4 +71,10 @@ const props = defineProps({
   groupData: Object,
   cue: Object,
 });
+
+function playsOnScreen(cue) {
+  return (cue?.mediaCommands || []).some(
+    (cmd) => cmd.op === "play" && /^(screen|web):/.test(cmd.output || "")
+  );
+}
 </script>

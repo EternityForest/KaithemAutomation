@@ -165,7 +165,7 @@ teardown = "docker compose -f docker/docker-compose.yaml exec -T kaithem sh -c '
 # ---------------------------------------------------------------- runners
 
 [runners.playwright]
-cmd = "docker compose -f docker/docker-compose.yaml run --rm --remove-orphans --env KAITHEM_REPORTLOG_FILE --env KAITHEM_TEST_SESSIONID playwright npx playwright %c"
+cmd = "docker compose -f docker/docker-compose.yaml run --rm --remove-orphans --env KAITHEM_REPORTLOG_FILE --env KAITHEM_TEST_SESSIONID playwright %c"
 
 [runners.exec-dev]
 cmd = "docker compose -f docker/docker-compose.yaml exec -T kaithem-dev %c"
@@ -175,10 +175,10 @@ cmd = "docker compose -f docker/docker-compose.yaml exec -T kaithem-dev %c"
 [testgroups.playwright]
 runner = "playwright"
 pattern = "playwright/test-*.spec.ts"
-run_one = "test %f --reporter=./playwright/status-reporter.ts,line --workers 1"
+run_one = "npx playwright test %f --reporter=./playwright/status-reporter.ts,line --workers 1"
 # ${PLAYWRIGHT_RUN_ONLY} is expanded by bash (exported by the
 # runner env, or set it in your shell before `ckbridge tests/playwright`).
-run_many = "test ${PLAYWRIGHT_RUN_ONLY} --reporter=./playwright/status-reporter.ts,html,line --workers 1 --max-failures 5"
+run_many = "npx playwright test ${PLAYWRIGHT_RUN_ONLY} --reporter=./playwright/status-reporter.ts,html,line --workers 1 --max-failures 5"
 reportlog_file = "/dev/shm/kaithem-reports/playwright-%sessionid.jsonl"
 cleanup = "rm -f /dev/shm/kaithem-reports/playwright-%sessionid.jsonl"
 depends = ["appserver", "bt"]
@@ -208,8 +208,8 @@ exclusive = true
 [testgroups.playwright-clean]
 runner = "playwright"
 pattern = "playwright/test-*.spec.ts"
-run_one = "test %f --reporter=./playwright/status-reporter.ts,line --workers 1"
-run_many = "test --reporter=./playwright/status-reporter.ts,html,line --workers 1 --max-failures 3"
+run_one = "npx playwright test %f --reporter=./playwright/status-reporter.ts,line --workers 1"
+run_many = "npx playwright test --reporter=./playwright/status-reporter.ts,html,line --workers 1 --max-failures 3"
 reportlog_file = "/dev/shm/kaithem-reports/playwright-clean-%sessionid.jsonl"
 cleanup = "rm -f /dev/shm/kaithem-reports/playwright-clean-%sessionid.jsonl"
 depends = "appserver-clean"
@@ -220,8 +220,8 @@ parallel = false
 [testgroups.playwright-prod]
 runner = "playwright"
 pattern = "playwright/test-*.spec.ts"
-run_one = "test %f --reporter=./playwright/status-reporter.ts,line --workers 1"
-run_many = "test --reporter=./playwright/status-reporter.ts,html,line --workers 1 --max-failures 1"
+run_one = "npx playwright test %f --reporter=./playwright/status-reporter.ts,line --workers 1"
+run_many = "npx playwright test --reporter=./playwright/status-reporter.ts,html,line --workers 1 --max-failures 1"
 reportlog_file = "/dev/shm/kaithem-reports/playwright-prod-%sessionid.jsonl"
 cleanup = "rm -f /dev/shm/kaithem-reports/playwright-prod-%sessionid.jsonl"
 depends = "appserver-prod"
@@ -231,7 +231,7 @@ parallel = false
 
 [testgroups.playwright-bluetooth]
 runner = "playwright"
-run_one = "test playwright/test-bluetooth-console.spec.ts --reporter=./playwright/status-reporter.ts,line --workers 1"
+run_one = "npx playwright test playwright/test-bluetooth-console.spec.ts --reporter=./playwright/status-reporter.ts,line --workers 1"
 reportlog_file = "/dev/shm/kaithem-reports/playwright-bluetooth-%sessionid.jsonl"
 cleanup = "rm -f /dev/shm/kaithem-reports/playwright-bluetooth-%sessionid.jsonl"
 depends = ["appserver-host", "bt"]

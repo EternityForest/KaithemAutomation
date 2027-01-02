@@ -45,166 +45,107 @@ test('test', async ({ page }) => {
 
   await waitForTasks(page);
 
-  // These number controls seem unreliable
-  // Add extra delays in between even though I
-  // don't really know why it's flaky
-  await page.getByLabel('Sound start s into file.').click();
-  await page.getByLabel('Sound start s into file.').fill('1');
-  await expect(page.getByLabel('Sound start s into file.')).toHaveValue('1');
-  await page.getByLabel('Sound start s into file.').blur();
+  await expect(page.getByTestId('media-commands-empty')).toBeVisible();
+
+  const browser = page.getByTestId('media-browser-container');
+  const openFolder = async (...names: string[]) => {
+    for (const name of ['<TOP DIRECTORY>', 'Builtin', ...names]) {
+      await browser.getByText(name, { exact: true }).click();
+    }
+  };
+  const fileRow = (name: string) =>
+    browser.locator('tr').filter({ hasText: name });
+
+  await expect(page.getByLabel('Length after all media ends')).not.toBeChecked();
+  await page.getByLabel('Length after all media ends').check();
   await waitForTasks(page);
 
-  await page.getByLabel('Media Speed').click();
-  await page.getByLabel('Media Speed').fill('1.2');
-  await page.getByLabel('Media Speed').blur();
-  await waitForTasks(page);
-
-
-  await page.getByLabel('Windup').click();
-  await page.getByLabel('Windup').fill('0.1');
-  await page.getByLabel('Windup').blur();
-  await waitForTasks(page);
-
-
-  await page.getByLabel('Winddown').click();
-  await page.getByLabel('Winddown').fill('0.3');
-  await page.getByLabel('Winddown').blur();
-  await waitForTasks(page);
-
-
-  await page.getByLabel('Device Play media file in web').click();
-  await page.getByLabel('Device Play media file in web').fill('groupwebplayer');
-
-
-  await page.getByLabel('Relative length').click({
-    button: 'right',
-  });
-
-  await expect(page.getByLabel('Relative length')).not.toBeChecked();
-  await page.getByLabel('Relative length').check();
-
-  await page.getByLabel('Fade sound after end').click();
-  await page.getByLabel('Fade sound after end').fill('0.6');
-  await page.getByLabel('Fade sound after end').blur();
-  await waitForTasks(page);
-  
-
-  await page.getByLabel('Sound fadein:').click();
-  await page.getByLabel('Sound fadein:').fill('0.7');
-  await page.getByLabel('Sound fadein:').blur();
-  await waitForTasks(page);
-
-  await page.getByLabel('Cue Volume').click();
-  await page.getByLabel('Cue Volume').fill('0.8');
-  await page.getByLabel('Cue Volume').blur();
-  await waitForTasks(page);
-
-  await page.getByLabel('Loops').click();
-  await page.getByLabel('Loops').fill('8');
-  await page.getByLabel('Loops').blur();
-
-  // Make sure no race condition stuff happens righ away here
-  await waitForTasks(page);
-
-  await expect(page.getByLabel('Sound start s into file.')).toHaveValue('1');
-
-  await expect(page.getByLabel('Media Speed')).toHaveValue('1.2');
-
-  await expect(page.getByLabel('Windup')).toHaveValue('0.1');
-
-  await expect(page.getByLabel('Winddown')).toHaveValue('0.3');
-
-  await expect(page.getByLabel('Device Play media file in web')).toHaveValue(
-    'groupwebplayer'
-  );
-  await expect(page.getByLabel('Relative length')).toBeChecked();
-  await expect(page.getByLabel('Fade sound after end')).toHaveValue('0.6');
-  await expect(page.getByLabel('Sound fadein:')).toHaveValue('0.7');
-  await expect(page.getByLabel('Cue Volume')).toHaveValue('0.8');
-  await expect(page.getByLabel('Loops')).toHaveValue('8');
-
-  await sleep(200);
-
-  await page
-    .getByTestId('media-browser-container')
-    .getByText('<TOP DIRECTORY>')
-    .click();
-  await page
-    .getByTestId('media-browser-container')
-    .getByText('Builtin')
-    .click();
-  await page.getByTestId('media-browser-container').getByText('img/').click();
-  await page.getByTestId('media-browser-container').getByText('16x9/').click();
-
-  await page
-    .locator('tr')
-    .filter({ hasText: 'apples-display.avif' })
+  await openFolder('img/', '16x9/');
+  await fileRow('apples-display.avif')
     .getByRole('button', { name: 'Set Label' })
     .click();
-
-  await page
-    .getByTestId('media-browser-container')
-    .getByText('<TOP DIRECTORY>')
-    .click();
-  await page
-    .getByTestId('media-browser-container')
-    .getByText('Builtin')
-    .click();
-  await page
-    .getByTestId('media-browser-container')
-    .getByText('sounds/')
-    .click();
-
-  await page
-    .locator('tr')
-    .filter({ hasText: 'tang.opus' })
-    .getByRole('button', { name: 'Set(Sound)' })
-    .click();
-
-  await page
-    .locator('tr')
-    .filter({ hasText: '320181__dland__hint.opus' })
-    .getByRole('button', { name: 'Set(Slide)' })
-    .click();
-
   await waitForTasks(page);
+
+  const commands = page.getByTestId('media-command-row');
+
+  await openFolder('sounds/');
+  await fileRow('tang.opus')
+    .getByRole('button', { name: 'Add play', exact: true })
+    .click();
+  await expect(commands).toHaveCount(1);
+
+  await fileRow('320181__dland__hint.opus')
+    .getByRole('button', { name: 'Add play (screen)' })
+    .click();
+  await expect(commands).toHaveCount(2);
+
+  // Every optional parameter of the first play command
+  const fields: [string, string][] = [
+    ['Offset', '0.5'],
+    ['Channel', 'music'],
+    ['Output', 'web:'],
+    ['Crossfade', '0.7'],
+    ['Volume', '0.8'],
+    ['Start position', '1'],
+    ['Speed', '1.2'],
+    ['Wind up', '0.1'],
+    ['Wind down', '0.3'],
+    ['Loops', '8'],
+  ];
+  const editor = page.getByTestId('media-command-popover').first();
+
+  await commands.first().getByTestId('edit-media-command').click();
+  for (const [label, value] of fields) {
+    await editor.getByLabel(new RegExp(`^\\s*${label}`)).fill(value);
+    await editor.getByLabel(new RegExp(`^\\s*${label}`)).blur();
+    await waitForTasks(page);
+  }
+  await editor.getByRole('button', { name: 'Close' }).click();
+
+  const checkCue = async () => {
+    await expect(page.getByTestId('cue-label-image-control')).toHaveValue(
+      'img/16x9/apples-display.avif'
+    );
+    await expect(page.getByLabel('Length after all media ends')).toBeChecked();
+
+    await expect(commands).toHaveCount(2);
+    await expect(commands.nth(1)).toContainText('320181__dland__hint.opus');
+    await expect(commands.nth(1)).toContainText('screen:');
+
+    await commands.first().getByTestId('edit-media-command').click();
+    // Relative, so the show still works on another computer
+    await expect(editor.getByLabel('File or URL')).toHaveValue(
+      'sounds/tang.opus'
+    );
+    for (const [label, value] of fields) {
+      await expect(editor.getByLabel(new RegExp(`^\\s*${label}`))).toHaveValue(value);
+    }
+    await editor.getByRole('button', { name: 'Close' }).click();
+  };
+
+  await checkCue();
 
   await page.getByTestId('close-cue-media').click();
   await page.getByTestId('close-group').click();
 
   await waitForTasks(page);
   await sleep(250);
-  // Verify
+
+  // Check that it all comes back from the server
   await page.getByRole('link', { name: '󱒕 Modules' }).click();
   await page.getByRole('link', { name: 'testcue' }).click();
   await page.getByRole('link', { name: '󰏬 Edit' }).click();
   await page.getByRole('button', { name: 'tst' }).click();
   await page.getByTestId('cue-media-dialog-button').click();
   await waitForTasks(page);
-  await expect(page.getByTestId('cue-label-image-control')).toHaveValue(
-    'img/16x9/apples-display.avif'
-  );
+  await checkCue();
 
-  await expect(page.getByTestId('cue-sound-control')).toHaveValue(
-    'sounds/tang.opus'
-  );
+  // Removing one command leaves the other alone
+  await commands.first().getByTestId('edit-media-command').click();
+  await editor.getByTestId('delete-media-command').click();
+  await expect(commands).toHaveCount(1);
+  await expect(commands.first()).toContainText('320181__dland__hint.opus');
 
-  await expect(page.getByTestId('cue-slide-control')).toHaveValue(
-    'sounds/320181__dland__hint.opus'
-  );
-
-  await expect(page.getByLabel('Sound start s into file.')).toHaveValue('1');
-  await expect(page.getByLabel('Media Speed')).toHaveValue('1.2');
-  await expect(page.getByLabel('Windup')).toHaveValue('0.1');
-  await expect(page.getByLabel('Winddown')).toHaveValue('0.3');
-  await expect(page.getByLabel('Device Play media file in web')).toHaveValue(
-    'groupwebplayer'
-  );
-  await expect(page.getByLabel('Relative length')).toBeChecked();
-  await expect(page.getByLabel('Fade sound after end')).toHaveValue('0.6');
-  await expect(page.getByLabel('Sound fadein:')).toHaveValue('0.7');
-  await expect(page.getByLabel('Cue Volume')).toHaveValue('0.8');
-  await expect(page.getByLabel('Loops')).toHaveValue('8');
   await page.getByTestId('close-cue-media').click();
   await page.getByTestId('close-group').click();
 

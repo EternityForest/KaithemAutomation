@@ -60,17 +60,36 @@ test("test", async ({ page }) => {
     .getByText("img/", { exact: true })
        .click();
   
-  await page.getByRole("button", { name: "Set(slide)" }).first().click();
+  await page
+    .getByTestId("media-browser-container")
+    .locator("tr")
+    .filter({ hasText: "banner.avif" })
+    .getByRole("button", { name: "Add play (screen)" })
+    .click();
 
   await page.getByTestId("close-cue-media").click();
   await page.getByTestId("close-group").click();
 
+  // Media commands only run when a cue is entered, so restart the group
+  const card = page.getByRole("article");
+  page.once("dialog", (dialog) => {
+    console.log(`Dialog message: ${dialog.message()}`);
+    dialog.accept().catch(() => {});
+  });
+  await card.getByRole("button", { name: "Stop" }).click();
+  await expect(card.locator("button.success")).toHaveCount(0);
+  await card.getByRole("button", { name: "Go!" }).click();
+  await expect(card.locator("button.success")).toHaveCount(1);
+
   //Use the slideshow preview window
-  await expect(page.getByRole("article")).toContainText("(slideshow)");
+  await expect(card).toContainText("(slideshow)");
   await page.locator("summary").filter({ hasText: "(slideshow)" }).click();
-  await expect(
-    page.frameLocator("article iframe").getByRole("img")
-  ).toBeVisible();
+  const slide = page.frameLocator("article iframe").locator("img");
+  await expect(slide).toBeVisible();
+  // Check that the file really loaded, not just that there is an element
+  await expect
+    .poll(() => slide.evaluate((e: HTMLImageElement) => e.naturalWidth))
+    .toBeGreaterThan(1);
 
   // TODO: Make sure the slide actually changes
 
