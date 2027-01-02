@@ -25,8 +25,6 @@ input {
       v-on:toggle="groupData.doSlideshowEmbed = $event.target.open"
       style="margin: 0px; padding: 0px"
       v-if="
-        groupData?.slideOverlayUrl ||
-        cue?.markdown ||
         groupData?.doSlideshowEmbed ||
         groupData?.soundOutput == 'groupwebplayer' ||
         playsOnScreen(cue)

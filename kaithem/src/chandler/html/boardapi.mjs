@@ -415,36 +415,6 @@ async function setCueProperty(cue, property, value) {
   });
 }
 
-function setCuePropertyDeferred(cue, property, value) {
-  //Set the property in 5 seconds, unless we get another command to set
-  //it to something else.  Used for cue text and stuff that shouldn;t update live
-  // so it doesn't refresh a millon times
-  var x = cueSetData[cue + property];
-  if (x) {
-    clearTimeout(x);
-  }
-
-  cueSetData[cue + property] = setTimeout(function () {
-    var b = {};
-    b[property] = value;
-
-    fetch('/chandler/api/set-cue-properties/' + cue, {
-      method: 'PUT',
-      body: JSON.stringify(b),
-      headers: {
-        'Content-type': 'application/json; charset=UTF-8',
-      },
-    })
-      .then((_response) => {
-        cuemeta.value[cue][property] = value;
-      })
-      .catch(function (error) {
-        alert('Error setting property: ' + error);
-      });
-    delete cueSetData[cue + property];
-  }, 3000);
-}
-
 function setGroupPropertyDeferred(group, property, value) {
   //Set the property in 5 seconds, unless we get another command to set
   //it to something else
@@ -1870,7 +1840,6 @@ export {
   // methods
   setGroupProperty,
   setCueProperty,
-  setCuePropertyDeferred,
   setGroupPropertyDeferred,
   saveToDisk,
   sendGroupEventWithConfirm,

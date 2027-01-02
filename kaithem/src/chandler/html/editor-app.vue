@@ -777,14 +777,6 @@
 
             <button
               type="button"
-              popovertarget="cueTextDialog"
-              data-testid="cue-text-dialog-button">
-              <i class="mdi mdi-text"></i>
-              Text
-            </button>
-
-            <button
-              type="button"
               popovertarget="cueMediaDialog"
               data-testid="cue-media-dialog-button">
               <i class="mdi mdi-music"></i>
@@ -861,42 +853,6 @@
               :editinggroup="editingGroup"
               :soundcards="soundCards"
               :setgroupproperty="setGroupProperty"></cue-media-dialog>
-
-            <div
-              class="window w-full modal"
-              popover
-              id="cueTextDialog"
-              ontoggle="globalThis.handleDialogState(event)">
-              <header>
-                <div class="tool-bar noselect">
-                  <h4>{{ currentcue.name }} Text</h4>
-                  <button
-                    class="nogrow"
-                    type="button"
-                    popovertarget="cueTextDialog"
-                    popovertargetaction="hide">
-                    <i class="mdi mdi-close" data-testid="close-cue-text"></i
-                    >Close
-                  </button>
-                </div>
-              </header>
-
-              <textarea
-                v-model="currentcue.markdown"
-                class="w-full h-16rem"
-                data-testid="cuetext"
-                @input="
-                  setCuePropertyDeferred(
-                    currentcue.id,
-                    'markdown',
-                    $event.target.value
-                  )
-                "
-                @change="
-                  setCueProperty(currentcue.id, 'markdown', $event.target.value)
-                ">
-              </textarea>
-            </div>
 
             <div
               class="window w-full modal"
@@ -1446,23 +1402,6 @@
                 </p>
 
                 <label
-                  ><span
-                    ><i class="mdi mdi-layers-outline"></i> Slideshow
-                    Overlay</span
-                  >
-                  <input
-                    :disabled="no_edit"
-                    v-on:change="
-                      setGroupProperty(
-                        groupname,
-                        'slideOverlayUrl',
-                        $event.target.value
-                      )
-                    "
-                    v-model="editingGroup.slideOverlayUrl" />
-                </label>
-
-                <label
                   title="Create this group's MIDI client and receive MIDI events"
                   ><span><i class="mdi mdi-midi-port"></i>Enable MIDI</span>
                   <input
@@ -1896,7 +1835,6 @@ import {
   //
   setGroupProperty,
   setCueProperty,
-  setCuePropertyDeferred,
   setGroupPropertyDeferred,
   saveToDisk,
   refreshhistory,

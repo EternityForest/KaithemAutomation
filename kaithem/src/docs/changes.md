@@ -27,6 +27,7 @@ Replacing it is the brand new debugger, a true DAP debugger that can debug the k
 
 * [bug] Main page now shows all alerts in any state other than normal.
 * [sparkles] Web based .pptx signage with editing and admin UI.
+* [coffin] Chandler slideshow overlay URL and cue text removed. Older show files still load, but both are dropped when the show is next saved.
 * [bug] Local images, audio and video sent to a screen by a cue now load, and the slideshow preview on group cards shows the group's screen.
 * [bug] A cue playing to a screen ID that no longer exists falls back to the group's own screen instead of failing.
 * [sparkles] Log the hash of the codebase and all dirs on path at boot

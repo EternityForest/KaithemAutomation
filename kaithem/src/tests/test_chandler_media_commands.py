@@ -328,3 +328,15 @@ async def test_screen_can_load_the_local_file_it_was_told_to_play(
         other.write_bytes(b"secret")
         response = await client.get(url.replace("slide.png", "other.png"))
         assert response.status_code == 404
+
+
+def test_show_with_removed_cue_text_and_overlay_still_loads():
+    g = groups.Group(_board, "old_show", slide_overlay_url="http://x.test/")
+    try:
+        cue = g.add_cue("old_cue", markdown="Hello", notes="kept")
+        assert cue.notes == "kept"
+        assert not cue.error_lockout
+        assert "markdown" not in cue.serialize()
+        assert "slide_overlay_url" not in g.toDict()
+    finally:
+        g.close()
