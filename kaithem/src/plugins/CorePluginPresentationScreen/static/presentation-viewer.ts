@@ -57,7 +57,14 @@ const VIDEO_EXTENSIONS = ['.mp4', '.webm', '.mov', '.mkv', '.m4v'];
 type MediaKind = 'video' | 'audio' | 'image' | 'iframe';
 
 function mediaKindFor(url: string): MediaKind {
-  const clean = url.split(/[?#]/)[0].toLowerCase();
+  const parsed = new URL(url, globalThis.location.href);
+  // Chandler serves local files as /chandler/WebMediaServer?file=<path>, so
+  // the extension is in the query there.
+  const clean = (
+    parsed.pathname === '/chandler/WebMediaServer'
+      ? (parsed.searchParams.get('file') ?? '')
+      : parsed.pathname
+  ).toLowerCase();
   if (IMAGE_EXTENSIONS.some((ext) => clean.endsWith(ext))) return 'image';
   if (AUDIO_EXTENSIONS.some((ext) => clean.endsWith(ext))) return 'audio';
   if (VIDEO_EXTENSIONS.some((ext) => clean.endsWith(ext))) return 'video';

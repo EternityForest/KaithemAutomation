@@ -63,8 +63,6 @@ test('test', async ({ page }) => {
 
   await page.getByTestId('group-properties-button').click();
 
-  await page.getByLabel('Slideshow Overlay').click();
-  await page.getByLabel('Slideshow Overlay').fill('overlay');
 
   await page.getByLabel('Connect to MIDI Source').click();
   await page.getByLabel('Connect to MIDI Source').fill('midisrc');
@@ -76,7 +74,6 @@ test('test', async ({ page }) => {
 
   await waitForTasks(page);
 
-  await expect(page.getByLabel('Slideshow Overlay')).toHaveValue('overlay');
   await expect(page.getByLabel('Connect to MIDI Source')).toHaveValue(
     'midisrc'
   );
@@ -124,7 +121,6 @@ test('test', async ({ page }) => {
 
   await expect(page.getByLabel('Alpha', { exact: true })).toHaveValue('0.25');
   await expect(page.getByLabel('Default Alpha')).toHaveValue('0.22');
-  await expect(page.getByLabel('Slideshow Overlay')).toHaveValue('overlay');
   await expect(page.getByLabel('Connect to MIDI Source')).toHaveValue('midisrc');
   await expect(page.getByLabel('Enable MIDI')).toBeChecked();
 
@@ -244,20 +240,6 @@ test('test', async ({ page }) => {
   await page.getByRole('heading', { name: 'Sound' }).click();
   await waitForTasks(page);
 
-  await page.getByLabel('Slideshow Overlay').click({
-    clickCount: 3,
-  });
-  await sleep(1000);
-
-  waitForTasks(page);
-  await page.getByLabel('Slideshow Overlay').fill('');
-  waitForTasks(page);
-
-  await sleep(1000);
-
-  // check this because it flakes a lot
-  await expect(page.getByLabel('Slideshow Overlay')).toBeEmpty();
-
   await page.getByLabel('Connect to MIDI Source').dblclick();
   waitForTasks(page);
 
@@ -296,7 +278,6 @@ test('test', async ({ page }) => {
   await page.getByRole('button', { name: 'ts1' }).click();
   await page.getByTestId('group-properties-button').click();
 
-  await expect(page.getByLabel('Slideshow Overlay')).toBeEmpty();
   await expect(page.getByLabel('Connect to MIDI Source')).toBeEmpty();
   await expect(page.getByLabel('Enable MIDI')).not.toBeChecked();
 

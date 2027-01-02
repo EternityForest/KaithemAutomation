@@ -44,7 +44,6 @@ cue_schema = schemas.get_schema("chandler/cue")
 # These are in the schema but the corresponding entry on the object has
 # an underscore and there's getters and setters.
 stored_as_property = [
-    "markdown",
     "track",
     "sound",
     "slide",
@@ -351,8 +350,6 @@ class Cue:
         self.label_image: str
         self.metadata: dict[str, str | int | float | bool | None]
 
-        self._markdown: str = kw.get("markdown", "").strip()
-
         self._sound = ""
         self._rules: list[scriptbindings.EventBindingPipelineConfig] = []
 
@@ -442,6 +439,14 @@ class Cue:
                         i,
                         copy.deepcopy(cue_schema["properties"][i]["default"]),
                     )
+
+        # Cue text was removed, but older files still have it
+        if str(kw.pop("markdown", "") or "").strip():
+            logging.warning(
+                "Cue %s has cue text, which is no longer supported "
+                "and will be dropped when the show is saved",
+                name,
+            )
 
         for i in kw:
             if i not in cue_schema["properties"]:
@@ -765,17 +770,6 @@ class Cue:
         self.getGroup()._nl_insert_cue_sorted(None)
 
         self.push(["number", "shortcut"])
-
-    @property
-    def markdown(self):
-        return self._markdown
-
-    @markdown.setter
-    def markdown(self, s: str):
-        s = s.strip().replace("\r", "")
-        if not s == self._markdown:
-            self._markdown = s
-            self.push(["markdown"])
 
     @property
     def length(self):

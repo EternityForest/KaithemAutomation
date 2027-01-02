@@ -120,7 +120,6 @@ class MediaLinkManager:
                 max(0, self.group.cue.fade_in or self.group.crossfade),
             ]
         )
-        self.media_link_socket.send(["overlay", self.group.slide_overlay_url])
 
     def stop(self):
         self.media_link_socket.send(["text", ""])
@@ -134,13 +133,6 @@ class MediaLinkManager:
                 cue.slide,
                 self.group.entered_cue,
                 max(0, cue.fade_in or self.group.crossfade),
-            ]
-        )
-
-        self.media_link_socket.send(
-            [
-                "text",
-                cue.markdown,
             ]
         )
 

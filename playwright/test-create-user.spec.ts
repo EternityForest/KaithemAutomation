@@ -48,7 +48,13 @@ test("test", async ({ page }) => {
     console.log(`Dialog message: ${dialog.message()}`);
     dialog.dismiss().catch(() => {});
   });
+  // Guests can't see the modules, or the user list
   await page.getByRole("link", { name: "Modules" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Please Log In" })
+  ).toBeVisible();
+
+  await page.goto("http://localhost:8002/index");
 
   page.once("dialog", (dialog) => {
     console.log(`Dialog message: ${dialog.message()}`);

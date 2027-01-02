@@ -75,11 +75,6 @@ test("test", async ({ page }) => {
   await page.getByRole("button", { name: "Go", exact: true }).first().click();
   await expect(page.getByRole("article")).toContainText("c2");
 
-  // Also some cue text
-  await page.getByTestId("cue-text-dialog-button").click();
-  await page.getByTestId("cuetext").fill("cuetext");
-  await page.getByTestId("close-cue-text").click();
-
   // Make a new cue from the alert sound
   await page.getByTestId("cue-media-dialog-button").click();
   await page.getByRole("list").getByText("Refresh").click();
@@ -211,7 +206,7 @@ test("test", async ({ page }) => {
 
   await page.getByRole("button", { name: "tst1" }).click();
   await page.getByTestId("add-rm-fixtures-button").click();
-  await page.getByText("Channels").click();
+  await page.getByTestId("details-fixture-channels-summary").click();
 
   await expect(
     page.getByRole("heading", { name: "/test_chandler_tag" })
@@ -260,7 +255,6 @@ test("test", async ({ page }) => {
   await page.getByRole("button", { name: "c3 󰤔" }).click();
   await page.getByRole("button", { name: "󰅖 Close" }).click();
   await expect(page.getByRole("article")).toContainText("c3");
-  await expect(page.getByRole("link", { name: "(slideshow)" })).toBeVisible();
   page.once("dialog", (dialog) => {
     console.log(`Dialog message: ${dialog.message()}`);
     dialog.accept().catch(() => {});

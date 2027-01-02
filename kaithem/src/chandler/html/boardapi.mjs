@@ -202,6 +202,14 @@ export function getPluginSchema(type, plugin) {
   }
   return null;
 }
+function groupPropertyErrorText(response, value) {
+  // The server answers a denied request by redirecting to the login page
+  if (response.redirected) {
+    return 'Changing group settings needs the system_admin permission.';
+  }
+  return 'Error setting property, possible invalid value: ' + value;
+}
+
 // Slowly we want to migrate to these two generic setters
 async function setGroupProperty(group, property, value) {
   await doSerialized(async () => {
@@ -236,8 +244,14 @@ async function setGroupProperty(group, property, value) {
 
     let v = await response;
 
-    if (!v.ok) {
-      alert('Error setting property, possible invalid value: ' + value);
+    if (!v?.ok || v.redirected) {
+      // Nothing was written, so no echo is coming.
+      setAwaitMessage(null);
+      delete pendingGroupPropertyWrites[group + property];
+      if (v) {
+        alert(groupPropertyErrorText(v, value));
+      }
+      return;
     }
     await nextTick();
     await new Promise((resolve) =>
@@ -415,36 +429,6 @@ async function setCueProperty(cue, property, value) {
   });
 }
 
-function setCuePropertyDeferred(cue, property, value) {
-  //Set the property in 5 seconds, unless we get another command to set
-  //it to something else.  Used for cue text and stuff that shouldn;t update live
-  // so it doesn't refresh a millon times
-  var x = cueSetData[cue + property];
-  if (x) {
-    clearTimeout(x);
-  }
-
-  cueSetData[cue + property] = setTimeout(function () {
-    var b = {};
-    b[property] = value;
-
-    fetch('/chandler/api/set-cue-properties/' + cue, {
-      method: 'PUT',
-      body: JSON.stringify(b),
-      headers: {
-        'Content-type': 'application/json; charset=UTF-8',
-      },
-    })
-      .then((_response) => {
-        cuemeta.value[cue][property] = value;
-      })
-      .catch(function (error) {
-        alert('Error setting property: ' + error);
-      });
-    delete cueSetData[cue + property];
-  }, 3000);
-}
-
 function setGroupPropertyDeferred(group, property, value) {
   //Set the property in 5 seconds, unless we get another command to set
   //it to something else
@@ -463,9 +447,15 @@ function setGroupPropertyDeferred(group, property, value) {
       headers: {
         'Content-type': 'application/json; charset=UTF-8',
       },
-    }).catch(function (error) {
-      alert('Error setting property: ' + error);
-    });
+    })
+      .then(function (response) {
+        if (!response.ok || response.redirected) {
+          alert(groupPropertyErrorText(response, value));
+        }
+      })
+      .catch(function (error) {
+        alert('Error setting property: ' + error);
+      });
     delete cueSetData[group + property];
   }, 3000);
 }
@@ -1870,7 +1860,6 @@ export {
   // methods
   setGroupProperty,
   setCueProperty,
-  setCuePropertyDeferred,
   setGroupPropertyDeferred,
   saveToDisk,
   sendGroupEventWithConfirm,

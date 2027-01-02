@@ -25,21 +25,18 @@ input {
       v-on:toggle="groupData.doSlideshowEmbed = $event.target.open"
       style="margin: 0px; padding: 0px"
       v-if="
-        groupData?.slideOverlayUrl ||
-        cue?.slide ||
-        cue?.markdown ||
         groupData?.doSlideshowEmbed ||
         groupData?.soundOutput == 'groupwebplayer' ||
-        cue?.soundOutput == 'groupwebplayer'
+        playsOnGroupScreen(groupData, cue)
       ">
       <summary class="noselect">
-        <a :href="'./webmediadisplay?group=' + groupData.id">(slideshow)</a>
+        <a :href="'/virtual-screen/viewer/' + groupData.id">(slideshow)</a>
       </summary>
       <div class="preview-frame-wrapper">
         <iframe
           v-if="groupData.doSlideshowEmbed"
           class="preview-frame"
-          :src="'./webmediadisplay?group=' + groupData.id"></iframe>
+          :src="'/virtual-screen/viewer/' + groupData.id"></iframe>
       </div>
     </details>
 
@@ -72,4 +69,14 @@ const props = defineProps({
   groupData: Object,
   cue: Object,
 });
+
+// The preview is the group's own screen, so media sent to a named screen
+// wouldn't show up in it.
+function playsOnGroupScreen(group, cue) {
+  if (group?.defaultScreen) return false;
+  return (cue?.mediaCommands || []).some(
+    (cmd) =>
+      cmd.op === "play" && /^(screen|web):\s*$/.test(cmd.output || "")
+  );
+}
 </script>

@@ -432,8 +432,11 @@ async def set_group_properties(group_id: str):
 
     camelCase top level keys are converted to snake_case to that
     web code can use JS conventions.
+
+    Needs system_admin, because these are saved show settings and some
+    of them, like cue_providers, choose which folders can be read.
     """
-    require("chandler_operator")
+    require("system_admin")
 
     kw = json.loads(await request.body)
 

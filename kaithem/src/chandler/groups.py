@@ -215,7 +215,6 @@ class Group:
         crossfade: float = 0,
         midi_source: str = "",
         default_next: str = "",
-        slide_overlay_url: str = "",
         music_visualizations: str = "",
         require_confirm: bool = False,
         cue_providers: list[str] | None = [],
@@ -340,7 +339,6 @@ class Group:
         self._virtual_widget.echo = False
         self._virtual_widget.attach2(_handle_virtual_telemetry)
 
-        self.slide_overlay_url: str = slide_overlay_url
 
         # Audio visualizations
         self.music_visualizations = music_visualizations

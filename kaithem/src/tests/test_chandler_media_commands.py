@@ -277,3 +277,94 @@ def test_group_default_screen_attribute():
         assert g.default_screen == ""
         g.default_screen = "main_hall"
         assert g.default_screen == "main_hall"
+
+
+def test_missing_screen_id_falls_back_to_virtual_screen():
+    """A typo or deleted screen must not stop the cue's media."""
+    with TempGroup() as g:
+        interp = g.media_interpreter
+        assert (
+            interp._resolve_screen("screen:no-such-screen")
+            is interp._virtual_screen_obj()
+        )
+
+
+@pytest.mark.asyncio
+async def test_screen_can_load_the_local_file_it_was_told_to_play(
+    monkeypatch, tmp_path
+):
+    """The URL sent to a screen must actually serve the file."""
+    from .helpers import make_client
+
+    path = tmp_path / "slide.png"
+    path.write_bytes(b"\x89PNG fake")
+    screen = _FakeScreen()
+    monkeypatch.setattr(
+        mc.MediaCommandInterpreter, "_virtual_screen_obj", lambda self: screen
+    )
+    client = await make_client()
+
+    with TempGroup() as g:
+        # Reproduces a name relative to a media folder
+        monkeypatch.setattr(
+            g, "resolve_media", lambda f, cue=None: str(tmp_path / f)
+        )
+        g.add_cue(
+            "slide",
+            media_commands=[
+                {"op": "play", "file": "slide.png", "output": "screen:"}
+            ],
+        )
+        g.goto_cue("slide")
+        core.wait_frame()
+
+        url = screen.calls[0][1]
+
+        # Not in a media folder, so it isn't served even while playing
+        response = await client.get(url)
+        assert response.status_code == 404
+
+        monkeypatch.setattr(_board, "media_folders", [str(tmp_path)])
+        response = await client.get(url)
+        assert response.status_code in (200, 206)
+        assert await response.get_data() == b"\x89PNG fake"
+
+        # Nothing else on the computer is reachable this way
+        other = tmp_path / "other.png"
+        other.write_bytes(b"secret")
+        response = await client.get(url.replace("slide.png", "other.png"))
+        assert response.status_code == 404
+
+
+def test_show_with_removed_cue_text_and_overlay_still_loads():
+    g = groups.Group(_board, "old_show", slide_overlay_url="http://x.test/")
+    try:
+        cue = g.add_cue("old_cue", markdown="Hello", notes="kept")
+        assert cue.notes == "kept"
+        assert not cue.error_lockout
+        assert "markdown" not in cue.serialize()
+        assert "slide_overlay_url" not in g.toDict()
+    finally:
+        g.close()
+
+
+def test_failed_screen_play_does_not_stay_playing(monkeypatch, media_file):
+    class BrokenScreen(_FakeScreen):
+        def play_media(self, *a, **k):
+            raise ValueError("bad media")
+
+    screen = BrokenScreen()
+    monkeypatch.setattr(
+        mc.MediaCommandInterpreter, "_virtual_screen_obj", lambda self: screen
+    )
+    with TempGroup() as g:
+        g.add_cue(
+            "broken",
+            media_commands=[
+                {"op": "play", "file": media_file, "output": "screen:"}
+            ],
+        )
+        g.goto_cue("broken")
+        core.wait_frame()
+        assert g.media_interpreter.channel_state("")["playing"] is False
+        assert g.media_interpreter.playing_path(media_file) is None

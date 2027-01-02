@@ -705,10 +705,6 @@ class WebConsole(ChandlerConsole.ChandlerConsole):
             assert gr
             gr.rmCue(c.id)
 
-        elif cmd_name == "setgroupslideoverlay":
-            groups.groups[msg[1]].slide_overlay_url = msg[2]
-            self.push_group_meta(msg[1], keys={"slide_overlay_url"})
-
         elif cmd_name == "setnext":
             if msg[2][:1024]:
                 c = msg[2][:1024].strip()

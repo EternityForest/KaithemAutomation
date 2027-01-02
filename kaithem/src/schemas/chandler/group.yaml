@@ -71,9 +71,6 @@ properties:
   priority:
     type: number
 
-  slide_overlay_url:
-    type: string
-
   sound_output:
     type: string
 
@@ -115,7 +112,6 @@ required:
   - music_visualizations
   - notes
   - priority
-  - slide_overlay_url
   - sound_output
   - utility
   - uuid

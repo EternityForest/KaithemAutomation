@@ -26,6 +26,11 @@ export default defineConfig({
     /* Base URL to use in actions like `await page.goto('/')`. */
     baseURL: 'http://127.0.0.1:8002',
 
+    /* Without these, a missing element is waited for until the whole test
+    times out, and some tests allow 40 minutes. */
+    actionTimeout: 30_000,
+    navigationTimeout: 60_000,
+
     trace: 'retain-on-failure',
     screenshot: "only-on-failure",
   },
