@@ -377,6 +377,8 @@ class MediaCommandInterpreter:
         file_value = self._eval_str(command.get("file"), "")
         if not file_value:
             return
+        # Expressions are only evaluated once per play
+        command = {**command, "file": file_value}
         cue = self.group.cues.get(session.cue_id) if session else None
 
         crossfade_val = self._eval(command.get("crossfade"), None)
@@ -412,10 +414,22 @@ class MediaCommandInterpreter:
             ch.wind_up = self._eval_float(command.get("wind_up"), 0.0)
             ch.wind_down = self._eval_float(command.get("wind_down"), 0.0)
 
-        if scheme == "jack":
-            self._play_jack(ch, command, cue, crossfade, effective, started_at)
-        else:
-            self._play_screen(ch, command, output_value, crossfade, effective, started_at)
+        try:
+            if scheme == "jack":
+                self._play_jack(
+                    ch, command, cue, crossfade, effective, started_at
+                )
+            else:
+                self._play_screen(
+                    ch, command, output_value, crossfade, effective, started_at
+                )
+        except Exception:
+            with self._lock:
+                # Unless a newer play has taken over the channel
+                if ch.started_at == started_at:
+                    ch.playing = False
+                    ch.resolved = ""
+            raise
 
     def _play_jack(self, ch, command, cue, crossfade, effective, started_at):
         resolved = self.group.resolve_media(ch.file, cue)
@@ -475,7 +489,8 @@ class MediaCommandInterpreter:
 
     def _play_screen(self, ch, command, output_value, crossfade, effective, started_at):
         screen = self._resolve_screen(output_value)
-        resolved = ch.file
+        # Not ch.file, a later play on this channel could have changed it
+        resolved = command["file"]
         if not (
             resolved.startswith(("http://", "https://", "/presentation-screen/"))
         ):
@@ -498,7 +513,8 @@ class MediaCommandInterpreter:
         if os.path.isfile(resolved):
             url = self._media_url(resolved)
             with self._lock:
-                ch.resolved = resolved
+                if ch.started_at == started_at:
+                    ch.resolved = resolved
         end_time, duration, loop_forever, loops = self._predict_end(
             started_at, command, resolved
         )

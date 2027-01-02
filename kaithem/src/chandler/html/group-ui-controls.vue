@@ -27,7 +27,7 @@ input {
       v-if="
         groupData?.doSlideshowEmbed ||
         groupData?.soundOutput == 'groupwebplayer' ||
-        playsOnScreen(cue)
+        playsOnGroupScreen(groupData, cue)
       ">
       <summary class="noselect">
         <a :href="'/virtual-screen/viewer/' + groupData.id">(slideshow)</a>
@@ -70,9 +70,13 @@ const props = defineProps({
   cue: Object,
 });
 
-function playsOnScreen(cue) {
+// The preview is the group's own screen, so media sent to a named screen
+// wouldn't show up in it.
+function playsOnGroupScreen(group, cue) {
+  if (group?.defaultScreen) return false;
   return (cue?.mediaCommands || []).some(
-    (cmd) => cmd.op === "play" && /^(screen|web):/.test(cmd.output || "")
+    (cmd) =>
+      cmd.op === "play" && /^(screen|web):\s*$/.test(cmd.output || "")
   );
 }
 </script>

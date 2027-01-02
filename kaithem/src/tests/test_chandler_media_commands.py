@@ -319,6 +319,12 @@ async def test_screen_can_load_the_local_file_it_was_told_to_play(
         core.wait_frame()
 
         url = screen.calls[0][1]
+
+        # Not in a media folder, so it isn't served even while playing
+        response = await client.get(url)
+        assert response.status_code == 404
+
+        monkeypatch.setattr(_board, "media_folders", [str(tmp_path)])
         response = await client.get(url)
         assert response.status_code in (200, 206)
         assert await response.get_data() == b"\x89PNG fake"
@@ -340,3 +346,25 @@ def test_show_with_removed_cue_text_and_overlay_still_loads():
         assert "slide_overlay_url" not in g.toDict()
     finally:
         g.close()
+
+
+def test_failed_screen_play_does_not_stay_playing(monkeypatch, media_file):
+    class BrokenScreen(_FakeScreen):
+        def play_media(self, *a, **k):
+            raise ValueError("bad media")
+
+    screen = BrokenScreen()
+    monkeypatch.setattr(
+        mc.MediaCommandInterpreter, "_virtual_screen_obj", lambda self: screen
+    )
+    with TempGroup() as g:
+        g.add_cue(
+            "broken",
+            media_commands=[
+                {"op": "play", "file": media_file, "output": "screen:"}
+            ],
+        )
+        g.goto_cue("broken")
+        core.wait_frame()
+        assert g.media_interpreter.channel_state("")["playing"] is False
+        assert g.media_interpreter.playing_path(media_file) is None

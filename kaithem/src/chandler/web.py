@@ -244,13 +244,19 @@ async def media():
             if grp is not None:
                 # Only what the group is playing on a screen, or the
                 # active cue's migrated slide command.
-                playing = grp.media_interpreter.playing_path(kwargs["file"])
-                if playing:
-                    return playing
+                f = grp.media_interpreter.playing_path(kwargs["file"])
                 slide = grp.cue.slide if grp.cue else ""
-                if slide and slide == kwargs["file"]:
-                    return grp.resolve_media(kwargs["file"], grp.cue)
-                quart.abort(404)
+                if not f and slide and slide == kwargs["file"]:
+                    f = grp.resolve_media(slide, grp.cue)
+                # Imported cues play files from their provider's folder
+                folders = [
+                    p.dir
+                    for p in grp._cue_provider_objects
+                    if getattr(p, "dir", None)
+                ]
+                if not f or not media_path_allowed(f, folders):
+                    quart.abort(404)
+                return f
             # elif 'group' in kwargs and kwargs['file'] in groups.groups[kwargs['group']].musicVisualizations:
             #     return(kwargs['file'],name= os.path.basename(kwargs['file']))
             else:
