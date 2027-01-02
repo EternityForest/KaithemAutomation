@@ -25,6 +25,7 @@ We have also removed another of the oldest features, the object inspector that a
 Replacing it is the brand new debugger, a true DAP debugger that can debug the kaithem process itself, although it cannot debug the main thread(that would block everything).
 
 
+* [bug] Voice agent no longer repeats every old phrase (and its shortcuts) after an audio dropout late in a long session, or loses a phrase when the audio stops right after it. Needs the moonshine-stt crate rebuilt.
 * [bug] Main page now shows all alerts in any state other than normal.
 * [sparkles] Web based .pptx signage with editing and admin UI.
 * [coffin] Chandler slideshow overlay URL and cue text removed. Older show files still load, but both are dropped when the show is next saved.

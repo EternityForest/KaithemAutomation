@@ -21,6 +21,9 @@
 //!
 //! Diagnostics go to stderr only; stdout is protocol-pure.
 
+mod lines;
+
+use lines::LineTracker;
 use moonshine_rs::ModelArch;
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,8 +38,6 @@ const RING_SAMPLES: usize = 1 << 20;
 const CHUNK_SAMPLES: usize = 4800;
 /// Silence longer than this forces a streaming line to finish.
 const SILENCE_FINALIZE: Duration = Duration::from_millis(700);
-/// Upper bound on lines buffered for finalize-on-silence tracking.
-const MAX_TRACKED_LINES: usize = 64;
 
 /// Streaming Moonshine architectures offered to the user.
 pub const ARCHES: [(ModelArch, &str, &str); 3] = [
@@ -329,7 +330,7 @@ pub fn serve(config: &EngineConfig) -> Result<(), String> {
     );
 
     let mut buffer = vec![0u8; CHUNK_SAMPLES * 4];
-    let mut seen = std::collections::HashMap::<u64, String>::new();
+    let mut lines = LineTracker::default();
     let mut last_audio_at = Instant::now();
     let mut last_keyterms = keyterms_store_get();
 
@@ -369,25 +370,12 @@ pub fn serve(config: &EngineConfig) -> Result<(), String> {
             match stream.poll(false) {
                 Ok(transcript) => {
                     for line in &transcript.lines {
-                        if !(line.is_new || line.is_updated) {
+                        let Some(kind) = lines.event(line.id, &line.text, line.is_complete) else {
                             continue;
-                        }
-                        let text = line.text.trim().to_string();
-                        if text.is_empty() {
-                            continue;
-                        }
-                        let previous = seen.get(&line.id);
-                        if previous == Some(&text) && !line.is_complete {
-                            continue;
-                        }
-                        seen.insert(line.id, text.clone());
-                        if seen.len() > MAX_TRACKED_LINES {
-                            seen.clear();
-                        }
-                        let kind = if line.is_complete { "final" } else { "partial" };
+                        };
                         emit(
                             &stdout,
-                            &serde_json::json!({"type": kind, "id": line.id, "text": text}),
+                            &serde_json::json!({"type": kind, "id": line.id, "text": line.text.trim()}),
                         );
                     }
                 }
@@ -404,17 +392,12 @@ pub fn serve(config: &EngineConfig) -> Result<(), String> {
             match stream.poll(true) {
                 Ok(transcript) => {
                     for line in &transcript.lines {
-                        if !line.is_complete {
+                        let Some(kind) = lines.event(line.id, &line.text, line.is_complete) else {
                             continue;
-                        }
-                        let text = line.text.trim().to_string();
-                        if text.is_empty() || seen.get(&line.id) == Some(&text) {
-                            continue;
-                        }
-                        seen.insert(line.id, text.clone());
+                        };
                         emit(
                             &stdout,
-                            &serde_json::json!({"type": "final", "id": line.id, "text": text}),
+                            &serde_json::json!({"type": kind, "id": line.id, "text": line.text.trim()}),
                         );
                     }
                 }

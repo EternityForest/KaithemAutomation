@@ -258,9 +258,16 @@ def test_moonshine_supervisor_drives_fake_engine(monkeypatch, tmp_path):
     supervisor = MoonshineSTT(config, utterances.append, errors.append)
     supervisor.start()
     try:
+        # Updates are only delivered once the engine is running, and every
+        # one that is delivered makes the fake engine answer. So wait for
+        # the engine, then send exactly one.
         deadline = time.monotonic() + 10
-        while not utterances and time.monotonic() < deadline:
-            updated = VoiceConfig.from_raw(
+        while supervisor._proc is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert supervisor._proc is not None
+
+        supervisor.update_config(
+            VoiceConfig.from_raw(
                 {
                     "jack_input": "fake:in2",
                     "moonshine_model": "tiny-streaming",
@@ -268,9 +275,11 @@ def test_moonshine_supervisor_drives_fake_engine(monkeypatch, tmp_path):
                     "keywords": [{"keyword": "lights", "shortcut": "s"}],
                 }
             )
-            supervisor.update_config(updated)
-            supervisor.set_muted(True)
-            time.sleep(0.1)
+        )
+        supervisor.set_muted(True)
+
+        while not utterances and time.monotonic() < deadline:
+            time.sleep(0.01)
     finally:
         supervisor.stop()
 
