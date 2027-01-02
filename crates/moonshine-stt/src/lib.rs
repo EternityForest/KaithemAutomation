@@ -12,6 +12,7 @@
 //! - `{"type":"partial","id":7,"text":"..."}`
 //! - `{"type":"final","id":7,"text":"..."}`
 //! - `{"type":"error","message":"..."}`
+//! - `{"type":"fatal","message":"..."}` (the engine is exiting)
 //!
 //! stdin protocol (supervisor -> engine), one JSON object per line:
 //! - `{"type":"set_muted","muted":true}`
@@ -131,6 +132,18 @@ impl jack::ProcessHandler for Handler {
     }
 }
 
+/// Notices when the JACK server goes away. Nothing else would: the process
+/// callback just stops being called, which looks the same as silence.
+struct Notifications {
+    jack_lost: Arc<AtomicBool>,
+}
+
+impl jack::NotificationHandler for Notifications {
+    unsafe fn shutdown(&mut self, _status: jack::ClientStatus, _reason: &str) {
+        self.jack_lost.store(true, Ordering::Relaxed);
+    }
+}
+
 fn sanitize_jack_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
@@ -240,8 +253,19 @@ fn keyterms_store_get() -> String {
 }
 
 /// Runs the full engine: JACK capture, Moonshine streaming, JSON-lines I/O.
-/// Blocks until stdin closes / shutdown is requested / parent exits.
+/// Blocks until stdin closes / shutdown is requested / parent exits, or
+/// returns an error if it can no longer listen. Threads may still be running
+/// after an error, so the process is expected to exit.
 pub fn serve(config: &EngineConfig) -> Result<(), String> {
+    let stdout = Arc::new(Mutex::new(std::io::stdout()));
+    let result = run(config, &stdout);
+    if let Err(err) = &result {
+        emit(&stdout, &serde_json::json!({"type": "fatal", "message": err}));
+    }
+    result
+}
+
+fn run(config: &EngineConfig, stdout: &Mutex<std::io::Stdout>) -> Result<(), String> {
     let arch = arch_from_name(&config.arch)?;
     let mut options = moonshine_rs::TranscriberOptions::new();
     if !config.keyterms_csv.is_empty() {
@@ -276,14 +300,15 @@ pub fn serve(config: &EngineConfig) -> Result<(), String> {
     .ok()
     .map(|(link, _status)| link);
     let client_name = client.name().to_string();
+    let jack_lost = Arc::new(AtomicBool::new(false));
+    let notifications = Notifications { jack_lost: Arc::clone(&jack_lost) };
     let _async_client = client
-        .activate_async((), handler)
+        .activate_async(notifications, handler)
         .map_err(|err| format!("activating JACK client: {err}"))?;
 
     let control = Arc::new(Control::new(&config.jack_connect));
     let shutdown = Arc::new(AtomicBool::new(false));
     let stop_reconnect = Arc::new(AtomicBool::new(false));
-    let stdout = Arc::new(Mutex::new(std::io::stdout()));
 
     let reconnect_thread = {
         let control = Arc::clone(&control);
@@ -303,7 +328,7 @@ pub fn serve(config: &EngineConfig) -> Result<(), String> {
     };
 
     emit(
-        &stdout,
+        stdout,
         &serde_json::json!({
             "type": "ready",
             "jack_client": client_name,
@@ -334,14 +359,20 @@ pub fn serve(config: &EngineConfig) -> Result<(), String> {
     let mut last_audio_at = Instant::now();
     let mut last_keyterms = keyterms_store_get();
 
+    let mut failure: Option<String> = None;
+
     while !shutdown.load(Ordering::Relaxed) {
+        if jack_lost.load(Ordering::Relaxed) {
+            failure = Some("JACK server stopped".to_string());
+            break;
+        }
         let now = Instant::now();
         let current_keyterms = keyterms_store_get();
         if current_keyterms != last_keyterms {
             last_keyterms = current_keyterms.clone();
             if let Err(err) = stream.set_keyterms(current_keyterms.as_str()) {
                 emit(
-                    &stdout,
+                    stdout,
                     &serde_json::json!({"type": "error", "message": format!("set_keyterms: {err}")}),
                 );
             }
@@ -361,10 +392,7 @@ pub fn serve(config: &EngineConfig) -> Result<(), String> {
                 samples.to_vec()
             };
             if let Err(err) = stream.add_audio(&samples, sample_rate) {
-                emit(
-                    &stdout,
-                    &serde_json::json!({"type": "error", "message": format!("add_audio: {err}")}),
-                );
+                failure = Some(format!("add_audio: {err}"));
                 break;
             }
             match stream.poll(false) {
@@ -374,14 +402,14 @@ pub fn serve(config: &EngineConfig) -> Result<(), String> {
                             continue;
                         };
                         emit(
-                            &stdout,
+                            stdout,
                             &serde_json::json!({"type": kind, "id": line.id, "text": line.text.trim()}),
                         );
                     }
                 }
                 Err(err) => {
                     emit(
-                        &stdout,
+                        stdout,
                         &serde_json::json!({"type": "error", "message": format!("poll: {err}")}),
                     );
                 }
@@ -396,14 +424,14 @@ pub fn serve(config: &EngineConfig) -> Result<(), String> {
                             continue;
                         };
                         emit(
-                            &stdout,
+                            stdout,
                             &serde_json::json!({"type": kind, "id": line.id, "text": line.text.trim()}),
                         );
                     }
                 }
                 Err(err) => {
                     emit(
-                        &stdout,
+                        stdout,
                         &serde_json::json!({"type": "error", "message": format!("poll(force): {err}")}),
                     );
                 }
@@ -415,6 +443,10 @@ pub fn serve(config: &EngineConfig) -> Result<(), String> {
     }
 
     stop_reconnect.store(true, Ordering::Relaxed);
+    if let Some(failure) = failure {
+        // The stdin thread is still blocked in a read, so don't wait for it.
+        return Err(failure);
+    }
     let _ = stdin_thread.join();
     let _ = reconnect_thread.join();
     Ok(())

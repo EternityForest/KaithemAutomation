@@ -71,6 +71,11 @@ voice-agent {
   opacity: 0.6;
 }
 
+.va-pill-error {
+  border-color: var(--danger-fg);
+  color: var(--danger-fg);
+}
+
 .va-pill-active {
   border-color: var(--accent-color);
   color: var(--accent-color);

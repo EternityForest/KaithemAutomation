@@ -286,3 +286,200 @@ def test_moonshine_supervisor_drives_fake_engine(monkeypatch, tmp_path):
     assert utterances == ["fake utterance"]
     assert errors == []
     assert supervisor._proc is None
+
+
+_FLAKY_ENGINE = """
+import json
+import pathlib
+import sys
+
+log = pathlib.Path(sys.argv[1])
+starts = len(log.read_text().splitlines()) if log.exists() else 0
+with log.open("a") as f:
+    f.write("start\\n")
+
+
+def say(**msg):
+    print(json.dumps(msg), flush=True)
+
+
+if starts == 0:
+    sys.exit(3)
+if starts == 1:
+    # Stopped listening but the process never exits by itself
+    say(type="ready")
+    say(type="fatal", message="JACK server stopped")
+    sys.stdin.read()
+    sys.exit(0)
+say(type="ready")
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg["type"] == "set_muted":
+        say(type="final", text="muted" if msg["muted"] else "unmuted")
+    if msg["type"] == "shutdown":
+        break
+"""
+
+
+def _wait_for(condition, timeout=15):
+    deadline = time.monotonic() + timeout
+    while not condition() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert condition()
+
+
+def _use_engine(monkeypatch, tmp_path, source):
+    script = tmp_path / "engine.py"
+    script.write_text(source)
+    log = tmp_path / "starts"
+    monkeypatch.setattr(
+        voice_agent, "_ensure_moonshine_model", lambda arch: str(tmp_path)
+    )
+    monkeypatch.setattr(
+        voice_agent,
+        "_moonshine_engine_cmd",
+        lambda *args: [sys.executable, str(script), str(log)],
+    )
+    return log
+
+
+def test_engine_restarts_after_crash_and_lost_jack(monkeypatch, tmp_path):
+    """Both ways to stop lead to a restart, and mute survives them."""
+    log = _use_engine(monkeypatch, tmp_path, _FLAKY_ENGINE)
+    utterances = []
+    statuses = []
+    supervisor = MoonshineSTT(
+        VoiceConfig.from_raw({}),
+        utterances.append,
+        lambda message: None,
+        lambda status, message: statuses.append((status, message)),
+    )
+    supervisor.set_muted(True)
+    supervisor.start()
+    try:
+        _wait_for(lambda: utterances)
+    finally:
+        supervisor.stop()
+
+    assert utterances == ["muted"]
+    assert statuses == [
+        ("starting", ""),
+        ("failed", "Engine exited with code 3. Restarting in 1 s"),
+        ("starting", ""),
+        ("running", ""),
+        ("failed", "JACK server stopped. Restarting in 2 s"),
+        ("starting", ""),
+        ("running", ""),
+    ]
+    # Stopping on purpose is not a failure
+    time.sleep(0.2)
+    assert len(statuses) == 7
+    assert log.read_text().count("start") == 3
+
+
+def test_stop_during_restart_delay(monkeypatch, tmp_path):
+    log = _use_engine(monkeypatch, tmp_path, "import sys; sys.exit(1)")
+    statuses = []
+    supervisor = MoonshineSTT(
+        VoiceConfig.from_raw({}),
+        lambda text: None,
+        lambda message: None,
+        lambda status, message: statuses.append(status),
+    )
+    supervisor.start()
+    _wait_for(lambda: "failed" in statuses)
+    supervisor.stop()
+    time.sleep(1.5)
+    assert statuses == ["starting", "failed"]
+    assert not log.exists()
+
+
+def test_model_download_is_retried(monkeypatch, tmp_path):
+    _use_engine(
+        monkeypatch,
+        tmp_path,
+        'import sys; print(\'{"type": "ready"}\', flush=True);'
+        "sys.stdin.read()",
+    )
+    attempts = []
+
+    def fetch(arch):
+        attempts.append(arch)
+        if len(attempts) == 1:
+            raise OSError("no network")
+        return str(tmp_path)
+
+    monkeypatch.setattr(voice_agent, "_ensure_moonshine_model", fetch)
+    statuses = []
+    supervisor = MoonshineSTT(
+        VoiceConfig.from_raw({}),
+        lambda text: None,
+        lambda message: None,
+        lambda status, message: statuses.append((status, message)),
+    )
+    supervisor.start()
+    try:
+        _wait_for(lambda: ("running", "") in statuses)
+    finally:
+        supervisor.stop()
+    assert statuses[1][0] == "failed"
+    assert "no network" in statuses[1][1]
+
+
+def test_bad_utterance_handler_does_not_stop_engine(monkeypatch, tmp_path):
+    _use_engine(
+        monkeypatch,
+        tmp_path,
+        "import sys\n"
+        "for t in ('one', 'two'):\n"
+        '    print(\'{"type": "final", "text": "%s"}\' % t, flush=True)\n'
+        "sys.stdin.read()\n",
+    )
+    heard = []
+
+    def handler(text):
+        heard.append(text)
+        raise ValueError("bad handler")
+
+    supervisor = MoonshineSTT(
+        VoiceConfig.from_raw({}), handler, lambda message: None
+    )
+    supervisor.start()
+    try:
+        _wait_for(lambda: len(heard) == 2)
+    finally:
+        supervisor.stop()
+    assert heard == ["one", "two"]
+
+
+def test_engine_failure_alarm(monkeypatch):
+    """Alarm on a lost engine, hold it through a crash loop, then clear."""
+    monkeypatch.setattr(MoonshineSTT, "start", lambda self: None)
+    runtime = voice_agent.VoiceAgentRuntime("testmod", "alarm", {"data": {}})
+    try:
+        alert = runtime._stt_alert
+        events = []
+        runtime.add_listener(events.append)
+
+        # Never ran yet: JACK may still be starting
+        runtime._on_stt_status("failed", "no JACK")
+        runtime._on_stt_status("failed", "no JACK")
+        assert alert.sm.state == "normal"
+        runtime._on_stt_status("running", "")
+        runtime._on_stt_status("stable", "")
+
+        # It was working, so the first failure counts
+        runtime._on_stt_status("failed", "crashed")
+        _wait_for(lambda: alert.sm.state == "active")
+        assert alert.trip_message == "crashed"
+        assert runtime.snapshot()["stt_status"] == "failed"
+        assert {"error", "stt_status"} <= {e["type"] for e in events}
+
+        runtime._on_stt_status("running", "")
+        assert alert.sm.state == "active"
+        runtime._on_stt_status("stable", "")
+        assert alert.sm.state == "cleared"
+        assert runtime.snapshot()["stt_status"] == "running"
+    finally:
+        runtime.close()
+    assert alert.sm.state == "normal"

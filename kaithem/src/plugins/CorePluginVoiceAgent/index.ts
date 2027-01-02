@@ -30,6 +30,8 @@ import {
   type MuteEvent,
   type SessionEvent,
   type StateEvent,
+  type SttStatus,
+  type SttStatusEvent,
   type TranscriptEvent,
   type TtsModel,
   type VoiceConfigPatch,
@@ -61,6 +63,12 @@ interface Form {
 }
 
 const MAX_LOG_ENTRIES = 200;
+
+const STT_LABELS: Record<SttStatus, string> = {
+  starting: "Speech starting",
+  running: "Speech ready",
+  failed: "Speech down, retrying",
+};
 
 const DEFAULT_MOONSHINE_MODEL = "small-streaming";
 
@@ -292,6 +300,16 @@ export class VoiceAgent extends LitElement {
         this.state = { ...this.state, muted: e.muted };
       }
     });
+    socket.on("stt_status", (event) => {
+      const e = event as SttStatusEvent;
+      if (this.state) {
+        this.state = {
+          ...this.state,
+          stt_status: e.status,
+          stt_message: e.text,
+        };
+      }
+    });
     this.ws = socket;
     void socket.connect().catch((error) => {
       this.addLog("error", "Error", describeError(error));
@@ -454,6 +472,23 @@ export class VoiceAgent extends LitElement {
     `;
   }
 
+  private renderSttStatus(): TemplateResult | typeof nothing {
+    const status = this.state?.stt_status;
+    if (!status || !this.connected) {
+      return nothing;
+    }
+    const style = {
+      starting: "va-pill-off",
+      running: "va-pill-on",
+      failed: "va-pill-error",
+    }[status];
+    return html`<span
+      class="va-pill ${style}"
+      title="${this.state?.stt_message ?? ""}"
+      >${STT_LABELS[status]}</span
+    >`;
+  }
+
   private renderHeader(): TemplateResult {
     const active = this.state?.session_active ?? false;
     const title = this.state?.title || this.resource;
@@ -471,6 +506,7 @@ export class VoiceAgent extends LitElement {
         >
           ${this.connected ? "Connected" : "Disconnected"}
         </span>
+        ${this.renderSttStatus()}
         <button
           type="button"
           ?disabled="${!this.dirty}"

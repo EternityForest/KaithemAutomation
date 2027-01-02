@@ -46,7 +46,7 @@ from quart import Blueprint
 from kaithem.api import resource_types, web
 from kaithem.api.lifespan import at_shutdown
 from kaithem.api.web import dialogs, quart_app
-from kaithem.src import modules_state
+from kaithem.src import alerts, modules_state
 
 logger = structlog.get_logger(__name__)
 
@@ -69,6 +69,13 @@ DEFAULT_MOONSHINE_MODEL = "small-streaming"
 #: Keyterm bias strength handed to the engine (upstream default 2.0;
 #: keep at or below 4.0).
 KEYTERM_BOOST = 2.5
+
+#: Longest wait between attempts to restart a failed engine, in seconds.
+MAX_RESTART_DELAY = 30.0
+
+#: How long an engine must run before it counts as recovered.  Clears the
+#: alarm and resets the restart delay, so a crash loop does neither.
+ENGINE_STABLE_SECONDS = 30.0
 
 DEFAULT_WAKE_TIMEOUT = 3.0
 DEFAULT_OUTPUT_TOKENS = 240
@@ -546,38 +553,41 @@ def _read_engine_output(
     proc: subprocess.Popen[str],
     on_utterance: Callable[[str], None],
     on_error: Callable[[str], None],
-) -> None:
-    """Reader thread body: forward engine JSON lines until EOF."""
+    on_ready: Callable[[], None],
+) -> str:
+    """Forward engine JSON lines until the engine stops.
+
+    Returns the engine's own explanation for stopping, or ``""``.
+    """
     assert proc.stdout is not None
-    try:
-        for line in proc.stdout:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                event = json.loads(line)
-            except ValueError:
-                logger.debug("moonshine-stt (non-JSON): %s", line)
-                continue
-            if not isinstance(event, dict):
-                continue
-            if event.get("type") == "ready":
-                logger.info(
-                    "moonshine-stt ready jack_client=%s port=%s rate=%s",
-                    event.get("jack_client"),
-                    event.get("jack_port"),
-                    event.get("sample_rate"),
-                )
-                continue
-            _handle_engine_event(event, on_utterance, on_error)
-    except (OSError, ValueError):
-        logger.exception("moonshine-stt output reader failed")
-    finally:
-        if proc.poll() is None:
-            logger.warning(
-                "moonshine-stt engine exited unexpectedly rc=%s",
-                proc.returncode,
+    for line in proc.stdout:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            logger.debug("moonshine-stt (non-JSON): %s", line)
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "ready":
+            logger.info(
+                "moonshine-stt ready jack_client=%s port=%s rate=%s",
+                event.get("jack_client"),
+                event.get("jack_port"),
+                event.get("sample_rate"),
             )
+            on_ready()
+            continue
+        if event.get("type") == "fatal":
+            return str(event.get("message") or "engine error")
+        try:
+            _handle_engine_event(event, on_utterance, on_error)
+        except Exception:
+            # A bad shortcut or agent must not take recognition down.
+            logger.exception("Could not handle moonshine-stt event")
+    return ""
 
 
 class MoonshineSTT:
@@ -589,8 +599,17 @@ class MoonshineSTT:
     Moonshine model is fixed at launch, so a model change restarts the
     engine (see :func:`_stt_restart_needed`).
 
+    If the engine stops or fails to start for any reason, it is started
+    again with a growing delay until :meth:`stop` is called.
+
     Callbacks: ``on_utterance(text)`` for each final transcript,
-    ``on_error(message)`` for engine errors.
+    ``on_error(message)`` for engine errors, and ``on_status(status,
+    message)`` where status is one of:
+
+    - ``starting``: loading the model and connecting to JACK
+    - ``running``: listening
+    - ``stable``: has been running long enough to call it recovered
+    - ``failed``: stopped, and will be restarted after a delay
     """
 
     def __init__(
@@ -598,79 +617,122 @@ class MoonshineSTT:
         config: VoiceConfig,
         on_utterance: Callable[[str], None],
         on_error: Callable[[str], None],
+        on_status: Callable[[str, str], None] = lambda status, message: None,
     ) -> None:
         self._config = config
         self._on_utterance = on_utterance
         self._on_error = on_error
+        self._on_status = on_status
         self._proc: subprocess.Popen[str] | None = None
-        self._reader: threading.Thread | None = None
-        self._write_lock = threading.Lock()
+        #: Guards _proc, _config and _muted together with writes to the
+        #: engine, so a change made during a restart is never lost or stale.
+        self._lock = threading.Lock()
         self._muted = False
-        self._stopped = False
+        self._recovered = False
+        self._stop_event = threading.Event()
 
     # -- lifecycle --------------------------------------------------------
 
     def start(self) -> None:
-        """Fetch the model and launch the engine in a background thread."""
+        """Fetch the model and run the engine from a background thread."""
         threading.Thread(
-            target=self._launch, daemon=True, name="moonshine-stt-launch"
+            target=self._supervise, daemon=True, name="moonshine-stt"
         ).start()
 
-    def _launch(self) -> None:
+    def _status(self, status: str, message: str = "") -> None:
+        if self._stop_event.is_set():
+            return
         try:
-            model_dir = _ensure_moonshine_model(self._config.moonshine_model)
-        except Exception as exc:
-            logger.exception(
-                "Could not fetch Moonshine model %s",
-                self._config.moonshine_model,
+            self._on_status(status, message)
+        except Exception:
+            logger.exception("Voice agent status callback failed")
+
+    def _supervise(self) -> None:
+        delay = 1.0
+        while not self._stop_event.is_set():
+            self._status("starting")
+            self._recovered = False
+            try:
+                reason = self._run_engine()
+            except Exception as exc:
+                logger.exception("moonshine-stt engine failed")
+                reason = str(exc) or type(exc).__name__
+            if self._stop_event.is_set():
+                return
+            if self._recovered:
+                delay = 1.0
+            logger.error(
+                "moonshine-stt stopped: %s. Restarting in %d s", reason, delay
             )
-            self._on_error(f"Moonshine model download failed: {exc}")
-            return
-        if self._stopped:
-            return
-        cmd = _moonshine_engine_cmd(
-            model_dir,
-            self._config.moonshine_model,
-            "kaithem-voice",
-            self._config.jack_input,
-            ",".join(self._config.recognition_keywords()),
+            self._status("failed", f"{reason}. Restarting in {delay:.0f} s")
+            self._stop_event.wait(delay)
+            delay = min(delay * 2, MAX_RESTART_DELAY)
+
+    def _run_engine(self) -> str:
+        """Run the engine once, and return why it stopped."""
+        config = self._config
+        try:
+            model_dir = _ensure_moonshine_model(config.moonshine_model)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Moonshine model download failed: {exc}"
+            ) from exc
+        if self._stop_event.is_set():
+            return ""
+        config = self._config
+        proc = subprocess.Popen(
+            _moonshine_engine_cmd(
+                model_dir,
+                config.moonshine_model,
+                "kaithem-voice",
+                config.jack_input,
+                ",".join(config.recognition_keywords()),
+            ),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            bufsize=1,
         )
+
+        def on_stable() -> None:
+            self._recovered = True
+            self._status("stable")
+
+        stable_timer = threading.Timer(ENGINE_STABLE_SECONDS, on_stable)
+        stable_timer.daemon = True
+
+        def on_ready() -> None:
+            self._status("running")
+            stable_timer.start()
+
         try:
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                text=True,
-                bufsize=1,
+            with self._lock:
+                if self._stop_event.is_set():
+                    return ""
+                self._proc = proc
+                self._send_to(proc, {"type": "set_muted", "muted": self._muted})
+                if self._config is not config:
+                    self._send_config(proc, self._config)
+            reason = _read_engine_output(
+                proc, self._on_utterance, self._on_error, on_ready
             )
-        except Exception as exc:
-            logger.exception("Could not launch moonshine-stt engine")
-            self._on_error(f"Moonshine engine failed to start: {exc}")
-            return
-        with self._write_lock:
-            self._proc = proc
-        if self._stopped:
+        finally:
+            stable_timer.cancel()
+            with self._lock:
+                if self._proc is proc:
+                    self._proc = None
             self._terminate(proc)
-            return
-        reader = threading.Thread(
-            target=_read_engine_output,
-            args=(proc, self._on_utterance, self._on_error),
-            daemon=True,
-            name="moonshine-stt-reader",
-        )
-        self._reader = reader
-        reader.start()
-        self._send({"type": "set_muted", "muted": self._muted})
+        return reason or f"Engine exited with code {proc.returncode}"
 
     def stop(self) -> None:
-        self._stopped = True
-        with self._write_lock:
+        self._stop_event.set()
+        with self._lock:
             proc = self._proc
             self._proc = None
-        if proc is None:
-            return
-        self._send_to(proc, {"type": "shutdown"})
-        self._terminate(proc)
+            if proc is not None:
+                self._send_to(proc, {"type": "shutdown"})
+        if proc is not None:
+            self._terminate(proc)
 
     def _terminate(self, proc: subprocess.Popen[str]) -> None:
         try:
@@ -687,26 +749,35 @@ class MoonshineSTT:
             except subprocess.TimeoutExpired:
                 logger.warning("moonshine-stt engine did not exit; killing")
                 proc.kill()
+                proc.wait()
 
     # -- live updates -------------------------------------------------------
 
     def set_muted(self, muted: bool) -> None:
-        self._muted = bool(muted)
-        self._send({"type": "set_muted", "muted": self._muted})
+        with self._lock:
+            self._muted = bool(muted)
+            if self._proc is not None:
+                self._send_to(
+                    self._proc, {"type": "set_muted", "muted": self._muted}
+                )
 
     def update_config(self, config: VoiceConfig) -> None:
         """Push keyterm bias and the JACK connection to the running engine."""
-        self._config = config
-        self._send(
-            {"type": "set_keyterms", "keyterms": config.recognition_keywords()}
-        )
-        self._send({"type": "set_jack_connect", "port": config.jack_input})
+        with self._lock:
+            self._config = config
+            if self._proc is not None:
+                self._send_config(self._proc, config)
 
-    def _send(self, payload: dict[str, Any]) -> None:
-        with self._write_lock:
-            proc = self._proc
-        if proc is not None:
-            self._send_to(proc, payload)
+    def _send_config(
+        self, proc: subprocess.Popen[str], config: VoiceConfig
+    ) -> None:
+        self._send_to(
+            proc,
+            {"type": "set_keyterms", "keyterms": config.recognition_keywords()},
+        )
+        self._send_to(
+            proc, {"type": "set_jack_connect", "port": config.jack_input}
+        )
 
     @staticmethod
     def _send_to(proc: subprocess.Popen[str], payload: dict[str, Any]) -> None:
@@ -733,6 +804,15 @@ class VoiceAgentRuntime(resource_types.ResourceTypeRuntimeObject):
         self._listeners_lock = threading.Lock()
 
         self._stt: MoonshineSTT | None = None
+        self._stt_status = "starting"
+        self._stt_message = ""
+        self._stt_failures = 0
+        self._stt_was_running = False
+        self._stt_alert = alerts.Alert(
+            f"Voice agent {module}/{resource} speech recognition",
+            priority="error",
+            description="Speech recognition stopped working",
+        )
         self._agent_session: Any = None
         self._agent_queue: queue.Queue[Any] = queue.Queue()
         self._tts_engine: Any = None
@@ -802,6 +882,7 @@ class VoiceAgentRuntime(resource_types.ResourceTypeRuntimeObject):
                 config=self.config,
                 on_utterance=self._on_utterance,
                 on_error=self._on_error,
+                on_status=self._on_stt_status,
             )
             self._stt.set_muted(self._muted)
             self._stt.start()
@@ -829,6 +910,24 @@ class VoiceAgentRuntime(resource_types.ResourceTypeRuntimeObject):
 
     def _on_error(self, message: str) -> None:
         self._emit({"type": "error", "text": message})
+
+    def _on_stt_status(self, status: str, message: str) -> None:
+        if status == "stable":
+            self._stt_failures = 0
+            self._stt_alert.release()
+            return
+        if status == "running":
+            self._stt_was_running = True
+        elif status == "failed":
+            self._stt_failures += 1
+            self._emit({"type": "error", "text": message})
+            # JACK or the network may still be coming up when Kaithem does,
+            # so only a repeated failure is an alarm if it never worked.
+            if self._stt_was_running or self._stt_failures >= 3:
+                self._stt_alert.trip(message)
+        self._stt_status = status
+        self._stt_message = message
+        self._emit({"type": "stt_status", "status": status, "text": message})
 
     def _trigger_shortcut(self, code: str) -> None:
         try:
@@ -961,6 +1060,8 @@ class VoiceAgentRuntime(resource_types.ResourceTypeRuntimeObject):
             "keywords": [dict(mapping) for mapping in self.config.keywords],
             "muted": self._muted,
             "session_active": self._router.session_active,
+            "stt_status": self._stt_status,
+            "stt_message": self._stt_message,
         }
 
     @override
@@ -976,6 +1077,9 @@ class VoiceAgentRuntime(resource_types.ResourceTypeRuntimeObject):
         if self._stt is not None:
             self._stt.stop()
             self._stt = None
+        if self._stt_alert.sm.state != "normal":
+            self._stt_alert.release()
+            self._stt_alert.acknowledge()
 
 
 # -- resource type ----------------------------------------------------------

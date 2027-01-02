@@ -28,6 +28,9 @@ export interface KeywordMapping {
   shortcut: string;
 }
 
+/** What the speech recognition engine is doing. */
+export type SttStatus = "starting" | "running" | "failed";
+
 export interface VoiceState {
   title: string;
   jack_input: string;
@@ -41,6 +44,8 @@ export interface VoiceState {
   keywords: KeywordMapping[];
   muted: boolean;
   session_active: boolean;
+  stt_status: SttStatus;
+  stt_message: string;
 }
 
 export type VoiceConfigPatch = Partial<{
@@ -109,6 +114,13 @@ export interface MuteEvent {
   time: number;
 }
 
+export interface SttStatusEvent {
+  type: "stt_status";
+  status: SttStatus;
+  text: string;
+  time: number;
+}
+
 export interface ConfigEvent {
   type: "config";
   state: VoiceState;
@@ -132,6 +144,7 @@ export type VoiceAgentEvent =
   | ErrorEvent
   | SessionEvent
   | MuteEvent
+  | SttStatusEvent
   | ConfigEvent
   | StateEvent
   | PongEvent;
