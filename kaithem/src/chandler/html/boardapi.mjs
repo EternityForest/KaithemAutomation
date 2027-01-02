@@ -202,6 +202,14 @@ export function getPluginSchema(type, plugin) {
   }
   return null;
 }
+function groupPropertyErrorText(response, value) {
+  // The server answers a denied request by redirecting to the login page
+  if (response.redirected) {
+    return 'Changing group settings needs the system_admin permission.';
+  }
+  return 'Error setting property, possible invalid value: ' + value;
+}
+
 // Slowly we want to migrate to these two generic setters
 async function setGroupProperty(group, property, value) {
   await doSerialized(async () => {
@@ -236,8 +244,14 @@ async function setGroupProperty(group, property, value) {
 
     let v = await response;
 
-    if (!v.ok) {
-      alert('Error setting property, possible invalid value: ' + value);
+    if (!v?.ok || v.redirected) {
+      // Nothing was written, so no echo is coming.
+      setAwaitMessage(null);
+      delete pendingGroupPropertyWrites[group + property];
+      if (v) {
+        alert(groupPropertyErrorText(v, value));
+      }
+      return;
     }
     await nextTick();
     await new Promise((resolve) =>
@@ -433,9 +447,15 @@ function setGroupPropertyDeferred(group, property, value) {
       headers: {
         'Content-type': 'application/json; charset=UTF-8',
       },
-    }).catch(function (error) {
-      alert('Error setting property: ' + error);
-    });
+    })
+      .then(function (response) {
+        if (!response.ok || response.redirected) {
+          alert(groupPropertyErrorText(response, value));
+        }
+      })
+      .catch(function (error) {
+        alert('Error setting property: ' + error);
+      });
     delete cueSetData[group + property];
   }, 3000);
 }
