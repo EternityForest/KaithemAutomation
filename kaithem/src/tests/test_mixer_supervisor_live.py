@@ -10,15 +10,7 @@ the level TagPoint, fader tag writes reach the engine, stop() cleans
 up the subprocess.
 """
 
-import os
 import time
-
-import pytest
-
-pytestmark = pytest.mark.skipif(
-    os.environ.get("KAITHEM_MIXER_LIVE_TEST") != "1",
-    reason="set KAITHEM_MIXER_LIVE_TEST=1 with pw-jack available",
-)
 
 
 def test_supervisor_live_board():
